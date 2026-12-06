@@ -1,0 +1,124 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+# CodeRabbit Configuration for Clotube Desktop (com.clotube.desktop)
+# Tailored for Kotlin Coroutines, Compose Multiplatform Desktop, Skiko/D3D11, and LibVLC
+
+language: "en-US"
+
+tone_instructions: >
+  Be concise, direct, and technical. Prioritize Kotlin coroutine concurrency safety,
+  Compose Desktop recomposition/UI regressions, native LibVLC/Skia lifecycle safety,
+  and credential/storage isolation. Skip stylistic nitpicks unless they affect correctness.
+
+reviews:
+  # Balanced signal-to-noise focused on real concurrency, lifecycle, and UI regressions
+  profile: "chill"
+  request_changes_workflow: false
+  high_level_summary: true
+  high_level_summary_placeholder: "@coderabbitai summary"
+  collapse_walkthrough: false
+  sequence_diagrams: false
+  review_status: true
+  commit_status: true
+  fail_commit_status: false
+  abort_on_close: true
+
+  # Keep PR labels untouched unless manually requested
+  suggested_labels: false
+  auto_apply_labels: false
+
+  # Exclude build outputs, local bundles, release notes, and agent workflow metadata
+  path_filters:
+    - "!build/**"
+    - "!.gradle/**"
+    - "!.idea/**"
+    - "!.vscode/**"
+    - "!.kotlin/**"
+    - "!.agents/**"
+    - "!.figma/**"
+    - "!package-resources/**"
+    - "!node_modules/**"
+    - "!dist/**"
+    - "!out/**"
+    - "!**/clotube_source_bundle.md"
+    - "!**/project_source_bundle.md"
+    - "!**/RELEASE_NOTES*.md"
+    - "!**/release_notes*.md"
+    - "!**/*.msi"
+    - "!**/*.exe"
+    - "!**/*.jar"
+    - "!**/*.ico"
+    - "!**/*.png"
+    - "!**/*.jpg"
+    - "!gradle/wrapper/**"
+    - "!gradlew"
+    - "!gradlew.bat"
+
+  # Path-specific review rules targeting Clotube Desktop's architecture
+  path_instructions:
+    - path: "src/main/kotlin/**/*.kt"
+      instructions: |
+        Enforce strict Kotlin concurrency and resource-safety standards for Clotube Desktop:
+        1. Dispatcher & Blocking I/O: Flag any blocking disk I/O (`File.readText`/`writeText`, stream copies), network calls (`HttpURLConnection`, Google Drive `.execute()`), or `ProcessBuilder.waitFor()` executed on `Dispatchers.Main` or inside Compose UI composition/callbacks instead of `Dispatchers.IO`.
+        2. Shared State & Synchronization: Audit all mutations to shared collections, caches, and `StateFlow`/`mutableStateOf` holders. Verify proper synchronization (`synchronized(stateLock)`, `Mutex`, `AtomicBoolean`/`AtomicReference`, `ConcurrentHashMap`) and watch for check-then-act race conditions.
+        3. Structured Concurrency & Cancellation: Flag `GlobalScope` usage, uncaught exceptions in `CoroutineScope(SupervisorJob() + Dispatchers.IO)`, swallowing `CancellationException` inside `catch (e: Exception)` blocks within suspend loops, and leaked background jobs/loops across profile switches (`switchProfile`) or app shutdown (`onCloseRequest`).
+        4. Security & Storage Paths: Flag any hardcoded OAuth secrets, raw `googleusercontent.com` or `drive.google.com` image URLs persisted into local snapshots, or file writes outside `%APPDATA%\Clotube` / `%LOCALAPPDATA%\Clotube`.
+
+    - path: "src/main/kotlin/com/clotube/desktop/ui/**/*.kt"
+      instructions: |
+        Protect Clotube Desktop against Compose Multiplatform UI and GPU regressions:
+        1. Obsidian Cinema Theme & Layout Invariants: Preserve the established dark theme palette (`#07090E`, `#090C12`, `#0D111A`, `#10141F`, `#131824`), hairline borders (`#1B2234`, `#1E2638`), and cyan/sky/cobalt accents (`#00E5FF`, `#38BDF8`, `#2563EB`). Flag unintended layout, color, spacing, or navigation regressions.
+        2. Idle 0% GPU & Frame Pacing: Flag `rememberInfiniteTransition` or uncapped coroutine animation loops that bypass `DesktopFramePacer` and `AppLifecycleManager.isEcoSuspended` (which prevent runaway 1,000+ FPS GPU draw while idle or minimized).
+        3. Recomposition & Gesture Stability: Verify `LazyColumn`/`LazyRow` items use stable unique keys, expensive filtering/sorting is not recomputed per frame without `remember`/`derivedStateOf`, and `pointerInput` / scrub gesture blocks wrap changing state (`currentTimeMs`, `totalDurationMs`, `volume`) in `rememberUpdatedState()`.
+        4. Player & Hero State Latches: Ensure watch-history writes remain blocked until `isVideoFrameReady == true`, monotonic latches (`HeroSlotState`) cannot regress from `ContinueWatching` back to fallback states, and zero-airspace Skia video rendering bindings remain intact.
+
+    - path: "src/main/kotlin/com/clotube/desktop/{media,image,lifecycle}/**/*.kt"
+      instructions: |
+        Audit native interoperability, memory bounds, and frame lifecycle safety:
+        1. LibVLC / Skia / JNA Safety: Check for race conditions between native LibVLC callbacks, off-heap Skia double-buffer bitmap swaps, and player disposal/shutdown (`SIGSEGV` / `EXCEPTION_ACCESS_VIOLATION` risks).
+        2. Bounded Memory & Socket Cleanup: Ensure in-memory thumbnail/bitmap caches stay bounded (LRU + decode-time downsampling), loopback HTTP range proxy sockets close cleanly on exit, and background tickers suspend immediately when `AppLifecycleManager.isEcoSuspended` is true.
+
+    - path: "src/main/kotlin/com/clotube/desktop/{data,auth,update}/**/*.kt"
+      instructions: |
+        Audit Drive sync, profile isolation, and auto-updater reliability:
+        1. Drive Sync & Timestamps: Verify Drive API calls respect shared `Semaphore` concurrency limits, explicit connect/read timeouts, atomic `.tmp` write-then-rename persistence, and epoch millisecond normalization (`< 10_000_000_000L` conversion).
+        2. Multi-Profile & Updater Isolation: Ensure credentials, tokens, and caches remain isolated under `%APPDATA%\Clotube\profiles\<sanitized_email>\` and in-place `.msi` updates preserve user data without requiring UAC elevation.
+
+    - path: "build.gradle.kts"
+      instructions: |
+        Verify JVM/Skiko stability flags (`-XX:+UseG1GC`, `-Xmx960m`, `-Dskiko.renderApi=DIRECT3D`, `-Dcompose.interop.blending=false`), `ProcessResources` exclusions for `client_secrets*.json`, and consistent Windows MSI `upgradeUuid` (`a6873bc0-9c17-4f62-b924-f7b5878d65a2`).
+
+  # Automatic review triggers & release-commit exclusions
+  auto_review:
+    enabled: true
+    auto_incremental_review: true
+    drafts: false
+    # Ignore release bump commits so automated version/MSI releases do not trigger noise
+    ignore_title_keywords:
+      - "chore(release)"
+      - "chore(release):"
+      - "[chore(release)]"
+      - "release:"
+      - "[skip ci]"
+      - "[ci skip]"
+    base_branches:
+      - "main"
+
+  tools:
+    # Disable web/JS/unrelated linters; keep secret scanning enabled
+    gitleaks:
+      enabled: true
+    eslint:
+      enabled: false
+    biome:
+      enabled: false
+    oxc:
+      enabled: false
+    ruff:
+      enabled: false
+    phpstan:
+      enabled: false
+    golangci-lint:
+      enabled: false
+
+chat:
+  auto_reply: true
