@@ -1,6 +1,8 @@
 package com.clotube.desktop.data
 
 import androidx.compose.runtime.mutableIntStateOf
+import com.clotube.desktop.image.ArtworkProvenance
+import com.clotube.desktop.image.DesktopCanonicalImageCache
 import com.clotube.desktop.model.DesktopMediaItem
 import com.clotube.desktop.model.GlobalSearchResult
 import com.clotube.desktop.model.SearchMediaType
@@ -104,6 +106,43 @@ object DesktopWatchlistManager {
             .lowercase()
     }
 
+    private fun foldCrossDeviceKey(raw: String): String {
+        val norm = normalizeTitle(raw)
+        if (norm.isBlank()) return ""
+        return norm
+            .replace("aa", "a")
+            .replace("ee", "i")
+            .replace("oo", "u")
+            .replace("ii", "i")
+    }
+
+    private fun entriesMatchCrossDevice(a: WatchlistEntry, b: WatchlistEntry): Boolean {
+        if (a.id == b.id) return true
+        if (!b.driveId.isNullOrBlank() &&
+            (a.driveId == b.driveId || a.id == b.driveId || a.externalId == b.driveId)
+        ) {
+            return true
+        }
+        if (!b.externalId.isNullOrBlank() &&
+            (a.externalId == b.externalId || a.driveId == b.externalId || a.id == b.externalId)
+        ) {
+            return true
+        }
+        if (a.mediaType != b.mediaType) return false
+
+        val aNorm = a.normalizedTitle.ifBlank { normalizeTitle(a.title) }
+        val bNorm = b.normalizedTitle.ifBlank { normalizeTitle(b.title) }
+        if (aNorm.isNotBlank() && aNorm == bNorm) return true
+
+        val aCatalog = DesktopDriveCatalogMatcher.normalizeTitle(a.title.ifBlank { aNorm })
+        val bCatalog = DesktopDriveCatalogMatcher.normalizeTitle(b.title.ifBlank { bNorm })
+        if (aCatalog.isNotBlank() && aCatalog == bCatalog) return true
+
+        val aFolded = foldCrossDeviceKey(a.title.ifBlank { aNorm })
+        val bFolded = foldCrossDeviceKey(b.title.ifBlank { bNorm })
+        return aFolded.isNotBlank() && aFolded == bFolded
+    }
+
     /**
      * Returns true when [id] is a canonical external catalog identifier (TMDB, Cinemeta, or IMDb)
      * rather than a Google Drive file/folder ID.
@@ -180,6 +219,7 @@ object DesktopWatchlistManager {
         val list = loadLocalSync(email)
         val norm = normalizeTitle(title)
         val catalogNorm = DesktopDriveCatalogMatcher.normalizeTitle(title)
+        val foldedNorm = foldCrossDeviceKey(title)
 
         val match = synchronized(list) {
             list.firstOrNull {
@@ -188,7 +228,8 @@ object DesktopWatchlistManager {
             } ?: list.firstOrNull {
                 !it.isDeleted && (
                     (norm.isNotBlank() && it.normalizedTitle == norm) ||
-                        (catalogNorm.isNotBlank() && DesktopDriveCatalogMatcher.normalizeTitle(it.title) == catalogNorm)
+                        (catalogNorm.isNotBlank() && DesktopDriveCatalogMatcher.normalizeTitle(it.title) == catalogNorm) ||
+                        (foldedNorm.isNotBlank() && foldCrossDeviceKey(it.title.ifBlank { it.normalizedTitle }) == foldedNorm)
                     )
             }
         }
@@ -212,13 +253,15 @@ object DesktopWatchlistManager {
         val list = loadLocalSync(email)
         val norm = normalizeTitle(title)
         val catalogNorm = DesktopDriveCatalogMatcher.normalizeTitle(title)
+        val foldedNorm = foldCrossDeviceKey(title)
 
         val latestMatch = synchronized(list) {
             list.filter { entry ->
                 (!driveId.isNullOrBlank() &&
                     (entry.driveId == driveId || entry.externalId == driveId || entry.id == driveId)) ||
                 (norm.isNotBlank() && entry.normalizedTitle == norm) ||
-                (catalogNorm.isNotBlank() && DesktopDriveCatalogMatcher.normalizeTitle(entry.title) == catalogNorm)
+                (catalogNorm.isNotBlank() && DesktopDriveCatalogMatcher.normalizeTitle(entry.title) == catalogNorm) ||
+                (foldedNorm.isNotBlank() && foldCrossDeviceKey(entry.title.ifBlank { entry.normalizedTitle }) == foldedNorm)
             }.maxByOrNull { it.updatedAt }
         }
         return latestMatch?.isDeleted == true
@@ -663,46 +706,237 @@ object DesktopWatchlistManager {
     }
 
     /**
-     * Called automatically when playback reaches >= 90% completion.
-     * Promotes Watch Later / Rewatch / unmarked titles to WATCHED and links [driveId].
+     * Called automatically when playback reaches >= 90% completion or during history reconciliation.
+     * Promotes Watch Later / unmarked titles to WATCHED and links [driveId], while respecting
+     * newer manual deletions or Rewatch selections.
      * Returns true if the Watchlist was mutated and should be pushed to Google Drive.
      */
     suspend fun autoMarkWatchedIfEligible(
         email: String,
         title: String,
         mediaType: WatchlistMediaType,
-        driveId: String?
+        driveId: String?,
+        completionTimestampMs: Long = System.currentTimeMillis(),
+        posterUrl: String? = null
     ): Boolean = withContext(Dispatchers.IO) {
         if (email.isBlank() || title.isBlank()) return@withContext false
         val list = loadLocalSync(email)
-        val norm = normalizeTitle(title)
-        val catalogNorm = DesktopDriveCatalogMatcher.normalizeTitle(title)
+        val cleanTitle = title.trim()
+        val norm = normalizeTitle(cleanTitle)
+        val catalogNorm = DesktopDriveCatalogMatcher.normalizeTitle(cleanTitle)
+        val foldedNorm = foldCrossDeviceKey(cleanTitle)
+        val cleanDriveId = driveId?.trim()?.takeIf { it.isNotBlank() }
 
-        val existing = synchronized(list) {
-            list.firstOrNull { entry ->
-                !entry.isDeleted && (
-                    (!driveId.isNullOrBlank() &&
-                        (entry.driveId == driveId || entry.externalId == driveId || entry.id == driveId)) ||
+        var mutated = false
+        synchronized(list) {
+            val matchingIndices = list.indices.filter { idx ->
+                val entry = list[idx]
+                val idMatches = cleanDriveId != null &&
+                    (entry.driveId == cleanDriveId || entry.externalId == cleanDriveId || entry.id == cleanDriveId)
+                val titleMatches = entry.mediaType == mediaType && (
                     (norm.isNotBlank() && entry.normalizedTitle == norm) ||
-                    (catalogNorm.isNotBlank() && DesktopDriveCatalogMatcher.normalizeTitle(entry.title) == catalogNorm)
+                        (catalogNorm.isNotBlank() && DesktopDriveCatalogMatcher.normalizeTitle(entry.title) == catalogNorm) ||
+                        (foldedNorm.isNotBlank() && foldCrossDeviceKey(entry.title.ifBlank { entry.normalizedTitle }) == foldedNorm)
+                    )
+                idMatches || titleMatches
+            }
+
+            val existingIdx = matchingIndices.maxByOrNull { list[it].updatedAt }
+            val existing = existingIdx?.let { list[it] }
+
+            if (existing != null) {
+                if (existing.isDeleted && existing.updatedAt >= completionTimestampMs) {
+                    return@synchronized
+                }
+                if (existing.status == WatchlistStatus.REWATCH && existing.updatedAt >= completionTimestampMs) {
+                    return@synchronized
+                }
+                if (!existing.isDeleted &&
+                    existing.status == WatchlistStatus.WATCHED &&
+                    (cleanDriveId == null || existing.driveId == cleanDriveId)
+                ) {
+                    return@synchronized
+                }
+
+                val resolvedDriveId = resolvePreferredDriveId(cleanDriveId, existing.driveId)
+                val preservedExternalId = existing.externalId?.takeIf { it.isNotBlank() }
+                    ?: existing.driveId?.takeIf { isExternalCanonicalId(it) && it != resolvedDriveId }
+                val resolvedTitle = existing.title.takeIf { it.isNotBlank() } ?: cleanTitle
+                val resolvedNorm = normalizeTitle(resolvedTitle).ifBlank { norm }
+                val resolvedPoster = posterUrl?.takeIf { it.isNotBlank() } ?: existing.posterUrl
+                val nextUpdatedAt = maxOf(completionTimestampMs, existing.updatedAt + 1L)
+
+                list[existingIdx] = existing.copy(
+                    title = resolvedTitle,
+                    normalizedTitle = resolvedNorm,
+                    mediaType = mediaType,
+                    status = WatchlistStatus.WATCHED,
+                    driveId = resolvedDriveId,
+                    externalId = preservedExternalId,
+                    posterUrl = resolvedPoster,
+                    updatedAt = nextUpdatedAt,
+                    isDeleted = false
+                )
+                mutated = true
+            } else {
+                val entryId = cleanDriveId ?: UUID.randomUUID().toString()
+                val resolvedExternalId = if (isExternalCanonicalId(cleanDriveId)) cleanDriveId else null
+                list.add(
+                    WatchlistEntry(
+                        id = entryId,
+                        title = cleanTitle,
+                        normalizedTitle = norm,
+                        mediaType = mediaType,
+                        status = WatchlistStatus.WATCHED,
+                        driveId = cleanDriveId,
+                        externalId = resolvedExternalId,
+                        posterUrl = posterUrl?.takeIf { it.isNotBlank() },
+                        addedAt = completionTimestampMs,
+                        updatedAt = completionTimestampMs,
+                        isDeleted = false
+                    )
+                )
+                mutated = true
+            }
+        }
+
+        if (mutated) {
+            saveLocal(email, list)
+        }
+        mutated
+    }
+
+    /**
+     * Reconciles already-completed standalone movies from active & archived watch history into
+     * the Watchlist so cross-device Watched badges stay accurate.
+     */
+    suspend fun reconcileCompletedMoviesFromHistory(email: String): Boolean = withContext(Dispatchers.IO) {
+        if (email.isBlank()) return@withContext false
+
+        val catalogById = DesktopLibraryCache.loadSync(email)?.movies.orEmpty().associateBy { it.id }
+        val entries = DesktopWatchHistoryManager.snapshotEntries()
+        val archivedItems = DesktopWatchHistoryManager.snapshotArchivedItems()
+
+        data class CompletedMovieCandidate(
+            val fileId: String,
+            val title: String,
+            val timestamp: Long
+        )
+
+        val candidatesById = LinkedHashMap<String, CompletedMovieCandidate>()
+
+        val activeIds = entries.keys
+            .filter { it.endsWith("_timestamp") && !it.startsWith("series_resume_") && !it.startsWith("global_") }
+            .map { it.removeSuffix("_timestamp") }
+            .distinct()
+
+        for (fileId in activeIds) {
+            val isSeriesFlag = (entries["${fileId}_is_series"]?.value as? Boolean) == true
+            val seriesId = (entries["${fileId}_series_id"]?.value as? String)?.trim().orEmpty()
+            val seasonNum = (entries["${fileId}_season_num"]?.value as? Number)?.toInt() ?: 0
+            val episodeNum = (entries["${fileId}_episode_num"]?.value as? Number)?.toInt() ?: 0
+            val isSeries = isSeriesFlag || seriesId.isNotBlank() || seasonNum > 0 || episodeNum > 0
+            if (isSeries) continue
+
+            val pos = (entries["${fileId}_pos"]?.value as? Number)?.toLong() ?: 0L
+            val dur = (entries["${fileId}_dur"]?.value as? Number)?.toLong() ?: 0L
+            val frac = (entries["${fileId}_fraction"]?.value as? Number)?.toFloat()
+                ?: if (dur > 0L) (pos.toFloat() / dur.toFloat()).coerceIn(0f, 1f) else 0f
+            val explicitWatched = entries["${fileId}_is_watched"]?.value as? Boolean
+            val isWatched = explicitWatched ?: (frac >= 0.90f)
+            val timestamp = DesktopContinueWatchingSnapshotStore.normalizeEpochMs(
+                (entries["${fileId}_timestamp"]?.value as? Number)?.toLong() ?: 0L
+            )
+            if (!isWatched || timestamp <= 0L) continue
+
+            val historyTitle = (entries["${fileId}_title"]?.value as? String).orEmpty().trim()
+            candidatesById[fileId] = CompletedMovieCandidate(
+                fileId = fileId,
+                title = historyTitle,
+                timestamp = timestamp
+            )
+        }
+
+        for ((fileId, arch) in archivedItems) {
+            val isSeries = !arch.seriesId.isNullOrBlank() || arch.seasonNumber > 0 || arch.episodeNumber > 0
+            if (isSeries || !arch.isWatched) continue
+            val timestamp = DesktopContinueWatchingSnapshotStore.normalizeEpochMs(arch.timestamp)
+            if (timestamp <= 0L) continue
+
+            val existing = candidatesById[fileId]
+            if (existing == null || timestamp > existing.timestamp) {
+                candidatesById[fileId] = CompletedMovieCandidate(
+                    fileId = fileId,
+                    title = existing?.title?.takeIf { it.isNotBlank() } ?: arch.title.trim(),
+                    timestamp = timestamp
                 )
             }
         }
 
-        if (existing?.status == WatchlistStatus.WATCHED) {
-            return@withContext false
+        var anyMutated = false
+        for (candidate in candidatesById.values) {
+            val catalogMovie = catalogById[candidate.fileId]
+            val resolvedTitle = catalogMovie?.title?.trim()?.takeIf { it.isNotBlank() }
+                ?: candidate.title.trim()
+            if (resolvedTitle.isBlank()) continue
+
+            val resolvedPoster = catalogMovie?.thumbnailUrl?.trim()?.takeIf {
+                DesktopCanonicalImageCache.classifyProvenance(it) == ArtworkProvenance.OFFICIAL_CATALOG
+            } ?: DesktopCanonicalImageCache.getCanonicalUrl(
+                DesktopCanonicalImageCache.moviePosterKey(candidate.fileId)
+            )?.takeIf {
+                DesktopCanonicalImageCache.classifyProvenance(it) == ArtworkProvenance.OFFICIAL_CATALOG
+            }
+
+            val mutated = autoMarkWatchedIfEligible(
+                email = email,
+                title = resolvedTitle,
+                mediaType = WatchlistMediaType.MOVIE,
+                driveId = candidate.fileId,
+                completionTimestampMs = candidate.timestamp,
+                posterUrl = resolvedPoster
+            )
+            if (mutated) {
+                anyMutated = true
+            }
         }
 
-        val canonicalTitle = existing?.title?.takeIf { it.isNotBlank() } ?: title
-        upsertEntry(
-            email = email,
-            title = canonicalTitle,
-            mediaType = mediaType,
-            status = WatchlistStatus.WATCHED,
-            driveId = driveId ?: existing?.driveId,
-            posterUrl = existing?.posterUrl
-        )
-        true
+        anyMutated
+    }
+
+    fun hasLocalEntriesNewerThanRemote(email: String, remoteJson: String): Boolean {
+        if (email.isBlank()) return false
+        val local = loadLocalSync(email)
+        val localSnapshot = synchronized(local) { local.toList() }
+        if (localSnapshot.isEmpty()) return false
+        if (remoteJson.isBlank()) return true
+
+        val remoteEntries = parseEntriesFromJson(remoteJson)
+        if (remoteEntries.isEmpty()) return true
+
+        return localSnapshot.any { localEntry ->
+            val matchingRemote = remoteEntries
+                .filter { entriesMatchCrossDevice(localEntry, it) }
+                .maxByOrNull { it.updatedAt }
+            matchingRemote == null || localEntry.updatedAt > matchingRemote.updatedAt
+        }
+    }
+
+    fun hasDifferencesWithRemote(email: String, remoteJson: String): Boolean {
+        if (email.isBlank()) return false
+        if (hasLocalEntriesNewerThanRemote(email, remoteJson)) return true
+        val local = loadLocalSync(email)
+        val localSnapshot = synchronized(local) { local.toList() }
+        val remoteEntries = parseEntriesFromJson(remoteJson)
+        if (localSnapshot.size != remoteEntries.size) return true
+
+        return remoteEntries.any { remoteEntry ->
+            val matchingLocal = localSnapshot.firstOrNull { entriesMatchCrossDevice(it, remoteEntry) }
+            matchingLocal == null ||
+                matchingLocal.status != remoteEntry.status ||
+                matchingLocal.isDeleted != remoteEntry.isDeleted ||
+                matchingLocal.driveId != remoteEntry.driveId
+        }
     }
 
     /**
@@ -721,14 +955,7 @@ object DesktopWatchlistManager {
             synchronized(local) {
                 for (remoteEntry in remoteEntries) {
                     val idx = local.indexOfFirst { localEntry ->
-                        localEntry.id == remoteEntry.id ||
-                            (!remoteEntry.driveId.isNullOrBlank() &&
-                                (localEntry.driveId == remoteEntry.driveId || localEntry.id == remoteEntry.driveId)) ||
-                            (!remoteEntry.externalId.isNullOrBlank() &&
-                                (localEntry.externalId == remoteEntry.externalId || localEntry.driveId == remoteEntry.externalId)) ||
-                            (remoteEntry.normalizedTitle.isNotBlank() &&
-                                localEntry.normalizedTitle == remoteEntry.normalizedTitle &&
-                                localEntry.mediaType == remoteEntry.mediaType)
+                        entriesMatchCrossDevice(localEntry, remoteEntry)
                     }
                     if (idx < 0) {
                         local.add(remoteEntry)

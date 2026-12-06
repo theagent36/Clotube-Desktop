@@ -1,10 +1,20 @@
 package com.clotube.desktop.ui.screens
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.hoverable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsHoveredAsState
 import androidx.compose.foundation.layout.*
@@ -25,6 +35,7 @@ import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.PointerIcon
@@ -41,7 +52,9 @@ import com.clotube.desktop.data.*
 import com.clotube.desktop.image.DesktopCanonicalImageCache
 import com.clotube.desktop.image.rememberCanonicalArtwork
 import com.clotube.desktop.model.DesktopMediaItem
+import com.clotube.desktop.network.DesktopNetworkMonitor
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 private enum class WatchlistFilter(val label: String) {
@@ -82,12 +95,22 @@ fun FigmaWatchlistContent(
     var isSearchFocused by remember { mutableStateOf(false) }
     var showAddDialog by remember { mutableStateOf(false) }
     var editingEntry by remember { mutableStateOf<WatchlistEntry?>(null) }
+    var isRefreshingWatchlist by remember { mutableStateOf(false) }
+    var refreshFeedback by remember { mutableStateOf<Pair<String, Boolean>?>(null) }
 
     var watchedExpanded by remember { mutableStateOf(true) }
     var watchLaterExpanded by remember { mutableStateOf(true) }
     var rewatchExpanded by remember { mutableStateOf(true) }
 
     val coroutineScope = rememberCoroutineScope()
+    val isOnline by DesktopNetworkMonitor.isOnline.collectAsState()
+
+    LaunchedEffect(refreshFeedback) {
+        if (refreshFeedback != null) {
+            delay(2500L)
+            refreshFeedback = null
+        }
+    }
 
     val driveTitleSet = remember(movies, series) {
         (movies + series).map { DesktopWatchlistManager.normalizeTitle(it.title) }.toSet()
@@ -175,31 +198,150 @@ fun FigmaWatchlistContent(
                 )
             }
 
-            Button(
-                onClick = { showAddDialog = true },
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = Color.White,
-                    contentColor = Color(0xFF090A0F)
-                ),
-                shape = RoundedCornerShape(8.dp),
-                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
-                modifier = Modifier
-                    .height(40.dp)
-                    .pointerHoverIcon(PointerIcon.Hand)
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                Icon(
-                    imageVector = Icons.Rounded.Add,
-                    contentDescription = "Add title",
-                    tint = Color(0xFF090A0F),
-                    modifier = Modifier.size(17.dp)
-                )
-                Spacer(modifier = Modifier.width(6.dp))
-                Text(
-                    text = "Add Title",
-                    color = Color(0xFF090A0F),
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.Bold
-                )
+                AnimatedVisibility(
+                    visible = refreshFeedback != null,
+                    enter = fadeIn(animationSpec = tween(200)),
+                    exit = fadeOut(animationSpec = tween(300))
+                ) {
+                    val feedback = refreshFeedback
+                    if (feedback != null) {
+                        val (message, isError) = feedback
+                        val accent = if (isError) Color(0xFFEF4444) else Color(0xFF10B981)
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = accent.copy(alpha = 0.12f),
+                            border = BorderStroke(1.dp, accent.copy(alpha = 0.35f)),
+                            modifier = Modifier.height(32.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp)
+                            ) {
+                                Icon(
+                                    imageVector = if (isError) Icons.Rounded.ErrorOutline else Icons.Rounded.CheckCircle,
+                                    contentDescription = message,
+                                    tint = accent,
+                                    modifier = Modifier.size(13.dp)
+                                )
+                                Text(
+                                    text = message,
+                                    color = accent,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1
+                                )
+                            }
+                        }
+                    }
+                }
+
+                val refreshInteractionSource = remember { MutableInteractionSource() }
+                val isRefreshHovered by refreshInteractionSource.collectIsHoveredAsState()
+                val iconRotation = if (isRefreshingWatchlist) {
+                    val infiniteTransition = rememberInfiniteTransition(label = "watchlistRefreshSpin")
+                    val angle by infiniteTransition.animateFloat(
+                        initialValue = 0f,
+                        targetValue = 360f,
+                        animationSpec = infiniteRepeatable(
+                            animation = tween(durationMillis = 850, easing = LinearEasing),
+                            repeatMode = RepeatMode.Restart
+                        ),
+                        label = "watchlistRefreshAngle"
+                    )
+                    angle
+                } else {
+                    0f
+                }
+
+                Surface(
+                    shape = RoundedCornerShape(8.dp),
+                    color = if (isRefreshHovered && !isRefreshingWatchlist) Color(0xFF1A2233) else Color(0xFF141A26),
+                    border = BorderStroke(
+                        width = 1.dp,
+                        color = if (isRefreshHovered && !isRefreshingWatchlist) Color(0xFF334155) else Color(0xFF222B3D)
+                    ),
+                    modifier = Modifier
+                        .height(40.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                        .hoverable(refreshInteractionSource)
+                        .clickable(
+                            enabled = !isRefreshingWatchlist,
+                            interactionSource = refreshInteractionSource,
+                            indication = null
+                        ) {
+                            if (isRefreshingWatchlist) return@clickable
+                            coroutineScope.launch {
+                                if (!isOnline) {
+                                    refreshFeedback = "Offline" to true
+                                    return@launch
+                                }
+                                isRefreshingWatchlist = true
+                                refreshFeedback = null
+                                val success = try {
+                                    DesktopWatchlistSync.refreshWatchlistFromDrive(userEmail, accessToken)
+                                } catch (_: Exception) {
+                                    false
+                                }
+                                isRefreshingWatchlist = false
+                                refreshFeedback = if (success) "Synced" to false else "Sync failed" to true
+                            }
+                        }
+                        .pointerHoverIcon(if (isRefreshingWatchlist) PointerIcon.Default else PointerIcon.Hand)
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 14.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(7.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Refresh,
+                            contentDescription = "Refresh watchlist",
+                            tint = if (isRefreshingWatchlist || isRefreshHovered) Color(0xFF60A5FA) else Color(0xFFCBD5E1),
+                            modifier = Modifier
+                                .size(16.dp)
+                                .graphicsLayer { rotationZ = iconRotation }
+                        )
+                        Text(
+                            text = if (isRefreshingWatchlist) "Syncing..." else "Refresh",
+                            color = if (isRefreshingWatchlist) Color(0xFF93C5FD) else Color(0xFFE2E8F0),
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1
+                        )
+                    }
+                }
+
+                Button(
+                    onClick = { showAddDialog = true },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = Color.White,
+                        contentColor = Color(0xFF090A0F)
+                    ),
+                    shape = RoundedCornerShape(8.dp),
+                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
+                    modifier = Modifier
+                        .height(40.dp)
+                        .pointerHoverIcon(PointerIcon.Hand)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Add,
+                        contentDescription = "Add title",
+                        tint = Color(0xFF090A0F),
+                        modifier = Modifier.size(17.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = "Add Title",
+                        color = Color(0xFF090A0F),
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
             }
         }
 

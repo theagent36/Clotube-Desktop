@@ -185,7 +185,7 @@ fun App(
                 if (DesktopNetworkMonitor.isOnline.value) {
                     withContext(Dispatchers.IO) {
                         DesktopWatchHistorySync.syncFromCloud(force = true)
-                        DesktopWatchlistSync.pullRemoteWatchlist(email, token)
+                        DesktopWatchlistSync.syncBidirectional(email, token, force = false)
                     }
                     DesktopWatchHistorySync.startAutoRecoveryWorker(email) {
                         DesktopAuthManager.getCredential(email)?.accessToken ?: token
@@ -209,6 +209,7 @@ fun App(
             if (DesktopNetworkMonitor.isOnline.value) {
                 withContext(Dispatchers.IO) {
                     DesktopWatchHistorySync.syncFromCloud(force = false)
+                    DesktopWatchlistSync.pullRemoteWatchlist(email, token, force = false)
                 }
             }
         }
@@ -423,6 +424,7 @@ fun App(
                             rescanTrigger++
                             coroutineScope.launch(Dispatchers.IO) {
                                 DesktopWatchHistorySync.syncFromCloud(force = true)
+                                DesktopWatchlistSync.syncBidirectional(activeEmail, authState.accessToken, force = true)
                             }
                         },
                         onSignOut = {

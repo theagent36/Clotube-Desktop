@@ -25,7 +25,7 @@ object DesktopUpdateManager {
         "https://api.github.com/repos/theagent36/Clotube-Desktop/releases/latest"
 
     // Fallback version used only when running via `.\gradlew.bat run` (where jpackage.app-version is null)
-    private const val DEV_FALLBACK_VERSION = "2.1.6"
+    private const val DEV_FALLBACK_VERSION = "2.1.7"
 
     private const val MAX_DOWNLOAD_ATTEMPTS = 5
     private const val CONNECT_TIMEOUT_SEC = 30L
@@ -72,34 +72,30 @@ object DesktopUpdateManager {
     }
 
     private fun getEmbeddedLatestRelease(version: String): CachedReleaseNoteEntry {
-        val targetVersion = if (version.isBlank() || version in listOf("2.0.9", "2.1.1", "2.1.2", "2.1.3", "2.1.4", "2.1.5", "2.1.6")) "2.1.6" else version
-        val title = if (targetVersion == "2.1.6") {
-            "Clotube Desktop v2.1.6 - Hero Framing, About Credit & Full Release"
+        val targetVersion = if (version.isBlank() || version in listOf("2.0.9", "2.1.1", "2.1.2", "2.1.3", "2.1.4", "2.1.5", "2.1.6", "2.1.7")) "2.1.7" else version
+        val title = if (targetVersion == "2.1.7") {
+            "Clotube Desktop v2.1.7 - Bidirectional Watchlist Sync & Manual Refresh"
         } else {
             "What's New in Clotube v$targetVersion"
         }
 
         val body = """
-            ### Hero Banner Framing & About Section Polish
-            - **Right-Aligned Hero Artwork & Face-Safe Framing:** Constrained hero banner artwork to the right 62% of **Home**, **Movies**, and **Series** with a multi-stop horizontal fade into `#0B0F17`, keeping titles, episode metadata, and action buttons 100% legible while preventing top-edge cropping on portrait headshots and landscape thumbnails.
-            - **Developer Attribution in Settings:** Added **"Made by Angshuman Mondal"** with a direct clickable link to `github.com/theagent36` inside **Settings → About**.
+            ### Bidirectional Watchlist Sync & Cross-Device Parity
+            - **Automatic Watched Sync on Movie Completion:** Finishing a standalone movie (>= 90% watched) now immediately marks it **Watched** in the Watchlist and pushes `clotube_watchlist.json` to Google Drive with automatic OAuth token refresh, preventing stale `Watch Later` badges on Android and preventing TV episodes from colliding with movie entries.
+            - **Startup, Focus, Rescan & Shutdown Reconciliation:** Added bidirectional Watchlist synchronization on startup and manual rescan, cooldown-protected pulls on window focus, history reconciliation for already-completed movies, blocking flush on window close, and cross-device vowel-folded title matching.
 
-            ### Zero-Cache Direct-to-Drive Watch History & Cross-Device V2 Sync
-            - **Pure RAM State & Drive V2 Parity:** Eliminated local disk watch-history JSON caches and synced active and archived playback state directly with `clotube/History/clotube_active_sync.json` and `clotube/History/clotube_archive.json` (`v = 2`, `active`, `resume`, `watchedIds`).
-            - **Dedicated Watchlist & Off-Drive Additions:** Track movies and series independently of Google Drive file IDs with Studio Obsidian status chips (**All**, **Watched**, **Watch Later**, **Rewatch**, **Not in Drive**), `+ Add Title` for off-Drive titles, right-click status tagging, and global search badges.
+            ### Watchlist Header Refresh & Isolated Drive Pulls
+            - **Dedicated Watchlist Refresh Button:** Added a **Refresh** button beside `+ Add Title` on the Watchlist screen that pulls only `clotube/History/clotube_watchlist.json` from Google Drive without triggering library or watch-history rescans.
+            - **Stale File Recovery & Live Sync Status:** Added `404` file-ID cache recovery, offline detection, non-blocking off-Drive poster resolution, and an inline `Synced` / `Offline` feedback pill.
 
-            ### Resilient 3-Tier IPv4 In-App Auto-Updater & Release Notes
-            - **IPv4-First 3-Tier Download Pipeline:** Eliminated `0.0 MB` download stalls using IPv4-enforced `curl.exe` with HTTP Range resume, an `HTTP/1.1` `HttpClient` with active stall watchdog, and a `.NET WebClient` fallback.
-            - **Zero-Popup Background Installer & What's New Modal:** Uses a silent GUI-subsystem `wscript.exe` runner with zero `cmd.exe` console windows or UAC prompts, paired with a Studio Obsidian **What's New** release notes showcase.
-
-            ### VLC-Style Subtitle Scaling, Fullscreen Stability & UI Cleanup
-            - **Real-Time `Ctrl + Scroll` Subtitle Zoom:** Resize subtitles dynamically between **25% and 300%** (`±5%` steps) with a live OSD percentage badge, default scale presets in **Settings → Audio & Subtitles**, and a native Windows 11 dark-mode external subtitle file picker (`.srt`, `.ass`, `.vtt`, `.sub`, `.ssa`).
-            - **Fullscreen Episode-Switching & Offline Resilience:** Fixed native LibVLC teardown/init races and keyboard focus loss during fullscreen `Next Episode` transitions, added a pure-black player loading fade-out, live **Online / Offline** network indicator, and streamlined navigation.
+            ### Hero Banner Framing, Auto-Updater & Playback Stability
+            - **Right-Aligned Hero Artwork & Studio Polish:** Preserved face-safe hero banner framing on **Home**, **Movies**, and **Series**, plus the **Settings → About** credit link.
+            - **Resilient 3-Tier IPv4 Updater & LibVLC Engine:** Retains the IPv4-enforced 3-tier `.msi` downloader, silent `wscript.exe` installer runner, and VLC-style `Ctrl + Scroll` subtitle scaling.
         """.trimIndent()
 
         return CachedReleaseNoteEntry(
             version = targetVersion,
-            tagName = if (targetVersion == "2.1.6") "v2.1.6" else "v$targetVersion",
+            tagName = if (targetVersion == "2.1.7") "v2.1.7" else "v$targetVersion",
             title = title,
             body = body
         )

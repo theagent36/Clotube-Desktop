@@ -983,6 +983,9 @@ object DesktopWatchHistorySync {
         if (DesktopWatchHistoryManager.snapshotEntries().isEmpty() &&
             DesktopWatchHistoryManager.getLatestTimestampMs() <= 0L
         ) {
+            if (email.isNotBlank()) {
+                DesktopWatchlistSync.flushBlockingOnWindowClose(email)
+            }
             return
         }
         if (!isInternetAvailable()) return
@@ -992,6 +995,9 @@ object DesktopWatchHistorySync {
                     executeDirectUpload(DesktopSyncPriority.CRITICAL_WATCH_STATE, updateArchive = false)
                 }
             }
+        }
+        if (email.isNotBlank()) {
+            DesktopWatchlistSync.flushBlockingOnWindowClose(email)
         }
     }
 

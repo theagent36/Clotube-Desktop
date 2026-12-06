@@ -557,15 +557,20 @@ object DesktopWatchHistoryManager {
             }
         }
 
-        if (isWatched && effectiveEmail.isNotBlank() && title.isNotBlank()) {
+        if (isWatched && !isSeries && effectiveEmail.isNotBlank() && title.isNotBlank()) {
             runCatching {
                 DesktopWatchHistorySync.syncScope.launch {
-                    DesktopWatchlistManager.autoMarkWatchedIfEligible(
+                    val mutated = DesktopWatchlistManager.autoMarkWatchedIfEligible(
                         email = effectiveEmail,
                         title = title,
-                        mediaType = if (isSeries) WatchlistMediaType.SERIES else WatchlistMediaType.MOVIE,
-                        driveId = if (isSeries && seriesId.isNotBlank()) seriesId else fileId
+                        mediaType = WatchlistMediaType.MOVIE,
+                        driveId = fileId,
+                        completionTimestampMs = now
                     )
+                    if (mutated) {
+                        DesktopWatchlistSync.markPendingPush()
+                        DesktopWatchlistSync.pushLocalWatchlistNonCancellable(effectiveEmail, accessToken)
+                    }
                 }
             }
         }
