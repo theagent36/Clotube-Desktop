@@ -7,6 +7,9 @@ import com.google.gson.JsonObject
 import com.google.gson.JsonParser
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -14,6 +17,8 @@ import java.net.HttpURLConnection
 import java.net.URI
 import java.net.URL
 import java.net.URLEncoder
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.util.concurrent.ConcurrentHashMap
 import java.util.regex.Pattern
 
@@ -105,10 +110,73 @@ object DesktopOnlineMetadataResolver {
     private const val TMDB_IMAGE_BASE = "https://image.tmdb.org/t/p/w780"
 
     // -------------------------------------------------------------------------
-    // PERSISTENT TMDB DISK CACHE
+    // PERSISTENT TMDB & ONLINE METADATA DISK CACHE
     // -------------------------------------------------------------------------
-    private val tmdbCacheFile = File("cache", "tmdb_metadata_cache.json")
+    private val metadataCacheDir: File by lazy {
+        File(DesktopProfileManager.appDataRoot, "cache").apply {
+            if (!exists()) mkdirs()
+        }
+    }
+    private val tmdbCacheFile: File by lazy {
+        File(metadataCacheDir, "tmdb_metadata_cache.json")
+    }
+    private val onlineMetadataCacheFile: File by lazy {
+        File(metadataCacheDir, "metadata.json")
+    }
     private val tmdbGson = com.google.gson.GsonBuilder().setPrettyPrinting().create()
+
+    private const val METADATA_TTL_MS = 7L * 24 * 60 * 60 * 1000L
+
+    private data class TimedMovieMetadata(
+        val meta: MovieMetadata,
+        val resolvedAtMs: Long
+    )
+    private data class TimedSeriesMetadata(
+        val meta: SeriesOnlineMeta,
+        val resolvedAtMs: Long
+    )
+    private data class PersistentOnlineMetadataCache(
+        val movies: Map<String, TimedMovieMetadata> = emptyMap(),
+        val series: Map<String, TimedSeriesMetadata> = emptyMap()
+    )
+
+    private val movieResolvedAtMs = ConcurrentHashMap<String, Long>()
+    private val seriesResolvedAtMs = ConcurrentHashMap<String, Long>()
+    private val metadataPersistLock = Any()
+    private val metadataFileWriteLock = Any()
+    private var metadataPersistJob: Job? = null
+
+    init {
+        try {
+            if (onlineMetadataCacheFile.exists() && onlineMetadataCacheFile.length() > 0L) {
+                val json = onlineMetadataCacheFile.readText(Charsets.UTF_8)
+                val parsed = tmdbGson.fromJson(json, PersistentOnlineMetadataCache::class.java)
+                val now = System.currentTimeMillis()
+                parsed?.movies?.forEach { (key, entry) ->
+                    val meta = entry?.meta
+                    if (key.isNotBlank() &&
+                        meta != null &&
+                        now - entry.resolvedAtMs <= METADATA_TTL_MS &&
+                        !isGenericGenre(meta.genre)
+                    ) {
+                        movieCache[key] = meta
+                        movieResolvedAtMs[key] = entry.resolvedAtMs
+                    }
+                }
+                parsed?.series?.forEach { (key, entry) ->
+                    val meta = entry?.meta
+                    if (key.isNotBlank() &&
+                        meta != null &&
+                        now - entry.resolvedAtMs <= METADATA_TTL_MS
+                    ) {
+                        seriesCache[key] = meta
+                        seriesResolvedAtMs[key] = entry.resolvedAtMs
+                    }
+                }
+            }
+        } catch (_: Exception) {
+        }
+    }
 
     private data class TmdbPersistentCache(
         val showIds: MutableMap<String, Long> = mutableMapOf(),
@@ -142,8 +210,10 @@ object DesktopOnlineMetadataResolver {
         }
     }
 
+    private val metadataIoScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+
     private fun persistTmdbCacheAsync() {
-        CoroutineScope(Dispatchers.IO).launch {
+        metadataIoScope.launch {
             try {
                 val export = TmdbPersistentCache(
                     showIds = HashMap(tmdbShowIdCache),
@@ -154,6 +224,64 @@ object DesktopOnlineMetadataResolver {
                 }
                 tmdbCacheFile.writeText(tmdbGson.toJson(export), Charsets.UTF_8)
             } catch (_: Exception) {}
+        }
+    }
+
+    private fun persistOnlineMetadataCacheAsync() {
+        synchronized(metadataPersistLock) {
+            metadataPersistJob?.cancel()
+            metadataPersistJob = metadataIoScope.launch {
+                delay(500L)
+                try {
+                    val now = System.currentTimeMillis()
+                    val moviesSnapshot = buildMap {
+                        movieCache.forEach { (key, meta) ->
+                            if (!isGenericGenre(meta.genre)) {
+                                val resolvedAt = movieResolvedAtMs[key] ?: now
+                                if (now - resolvedAt <= METADATA_TTL_MS) {
+                                    put(key, TimedMovieMetadata(meta = meta, resolvedAtMs = resolvedAt))
+                                }
+                            }
+                        }
+                    }
+                    val seriesSnapshot = buildMap {
+                        seriesCache.forEach { (key, meta) ->
+                            if (meta.tvMazeId > 0L || meta.posterUrl.isNotBlank()) {
+                                val resolvedAt = seriesResolvedAtMs[key] ?: now
+                                if (now - resolvedAt <= METADATA_TTL_MS) {
+                                    put(key, TimedSeriesMetadata(meta = meta, resolvedAtMs = resolvedAt))
+                                }
+                            }
+                        }
+                    }
+
+                    synchronized(metadataFileWriteLock) {
+                        val targetFile = onlineMetadataCacheFile
+                        targetFile.parentFile?.mkdirs()
+                        val tmpFile = File(targetFile.parentFile, "${targetFile.name}.tmp")
+                        val payload = PersistentOnlineMetadataCache(
+                            movies = moviesSnapshot,
+                            series = seriesSnapshot
+                        )
+                        tmpFile.writeText(tmdbGson.toJson(payload), Charsets.UTF_8)
+                        try {
+                            Files.move(
+                                tmpFile.toPath(),
+                                targetFile.toPath(),
+                                StandardCopyOption.REPLACE_EXISTING,
+                                StandardCopyOption.ATOMIC_MOVE
+                            )
+                        } catch (_: Throwable) {
+                            Files.move(
+                                tmpFile.toPath(),
+                                targetFile.toPath(),
+                                StandardCopyOption.REPLACE_EXISTING
+                            )
+                        }
+                    }
+                } catch (_: Exception) {
+                }
+            }
         }
     }
 
@@ -191,9 +319,10 @@ object DesktopOnlineMetadataResolver {
         val encoded = URLEncoder.encode(sanitized, "UTF-8")
         val endpoint = "https://api.tvmaze.com/singlesearch/shows?q=$encoded&embed=episodes"
 
+        var conn: HttpURLConnection? = null
         try {
             val url = URI(endpoint).toURL()
-            val conn = (url.openConnection() as HttpURLConnection).apply {
+            conn = (url.openConnection() as HttpURLConnection).apply {
                 requestMethod = "GET"
                 connectTimeout = 4000
                 readTimeout = 4000
@@ -273,6 +402,8 @@ object DesktopOnlineMetadataResolver {
             }
         } catch (e: Exception) {
             System.err.println("[MetadataResolver] Batch lookup error for $seriesTitle: ${e.message}")
+        } finally {
+            conn?.disconnect()
         }
 
         return BatchSeriesMetadata(
@@ -385,10 +516,23 @@ object DesktopOnlineMetadataResolver {
 
     val CURATED_MOVIES: Map<String, MovieMetadata> get() = CURATED_TITLES
 
+    fun isGenericGenre(genre: String?): Boolean {
+        if (genre.isNullOrBlank()) return true
+        val normalized = genre.trim().lowercase()
+        return normalized == "drama • cinema" ||
+            normalized == "movie • cinema" ||
+            normalized == "action • cinema" ||
+            normalized == "cinema"
+    }
+
     fun clearCache() {
         movieCache.clear()
         seriesCache.clear()
+        movieResolvedAtMs.clear()
+        seriesResolvedAtMs.clear()
+        episodeCache.clear()
         showEpisodesCache.clear()
+        richDetailsCache.clear()
     }
 
     fun resolveMovieSync(rawFileName: String): MovieMetadata {
@@ -415,7 +559,7 @@ object DesktopOnlineMetadataResolver {
         return MovieMetadata(
             officialTitle = cleanTitle,
             releaseYear = releaseYear ?: "",
-            genre = "Drama • Cinema",
+            genre = "",
             language = deduceLanguageFromTitle(cleanTitle)
         )
     }
@@ -450,12 +594,16 @@ object DesktopOnlineMetadataResolver {
 
     suspend fun resolveMovie(rawFileName: String): MovieMetadata = withContext(Dispatchers.IO) {
         val trimmed = rawFileName.trim()
-        movieCache[trimmed]?.let { return@withContext it }
+        movieCache[trimmed]?.takeIf { !isGenericGenre(it.genre) }?.let { return@withContext it }
 
         val syncMeta = resolveMovieSync(trimmed)
         val isCurated = CURATED_TITLES.values.any { it.officialTitle == syncMeta.officialTitle }
         if (isCurated && syncMeta.posterUrl.isNotBlank() && isPosterUrlReachable(syncMeta.posterUrl)) {
             movieCache[trimmed] = syncMeta
+            if (!isGenericGenre(syncMeta.genre)) {
+                movieResolvedAtMs[trimmed] = System.currentTimeMillis()
+                persistOnlineMetadataCacheAsync()
+            }
             return@withContext syncMeta
         }
 
@@ -465,7 +613,7 @@ object DesktopOnlineMetadataResolver {
         var matchedTitle: String? = syncMeta.officialTitle.ifBlank { null }
         var matchedPoster = if (isPosterUrlReachable(syncMeta.posterUrl)) syncMeta.posterUrl else ""
         var matchedYear = syncMeta.releaseYear.ifBlank { releaseYear ?: "" }
-        var matchedGenre: String? = if (syncMeta.genre != "Drama • Cinema") syncMeta.genre else null
+        var matchedGenre: String? = if (!isGenericGenre(syncMeta.genre)) syncMeta.genre else null
         var matchedLanguage: String? = if (syncMeta.language.isNotBlank() && syncMeta.language != "Unknown") syncMeta.language else null
         var matchedImdbId: String = ""
 
@@ -483,7 +631,7 @@ object DesktopOnlineMetadataResolver {
             }
         }
 
-        // 2. Step B: TMDB exact /find/{imdb_id} (if IMDb ID found) OR /search/movie
+        // 2. Step B1: TMDB exact /find/{imdb_id} (if IMDb ID found)
         if (matchedImdbId.startsWith("tt")) {
             val tmdbByImdb = fetchFromTmdbByImdbId(matchedImdbId)
             if (tmdbByImdb != null) {
@@ -495,13 +643,32 @@ object DesktopOnlineMetadataResolver {
                     matchedPoster = tmdbByImdb.posterUrl
                 }
                 if (matchedYear.isBlank() && tmdbByImdb.releaseYear.isNotBlank()) matchedYear = tmdbByImdb.releaseYear
-                if (matchedGenre.isNullOrBlank() && tmdbByImdb.genre.isNotBlank() && tmdbByImdb.genre != "Drama") {
+                if (matchedGenre.isNullOrBlank() && tmdbByImdb.genre.isNotBlank()) {
                     matchedGenre = tmdbByImdb.genre
                 }
             }
         }
 
-        if (matchedLanguage.isNullOrBlank() || matchedLanguage == "Unknown" || matchedPoster.isBlank()) {
+        // Step B2: Stremio Cinemeta — Direct IMDb Genres
+        if (matchedGenre.isNullOrBlank() && matchedImdbId.startsWith("tt")) {
+            val meta = fetchFromCinemeta(matchedImdbId)
+            if (meta?.genres?.isNotBlank() == true) {
+                val normalized = meta.genres
+                    .split("•", ",")
+                    .map { it.trim() }
+                    .filter { it.isNotBlank() }
+                    .take(3)
+                    .joinToString(" • ")
+                    .replace(Regex("(?i)\\s*•\\s*cinema\\b"), "")
+                    .trim()
+                if (normalized.isNotBlank() && !isGenericGenre(normalized)) {
+                    matchedGenre = normalized
+                }
+            }
+        }
+
+        // Step B3: TMDB /search/movie
+        if (matchedGenre.isNullOrBlank() || matchedLanguage.isNullOrBlank() || matchedLanguage == "Unknown" || matchedPoster.isBlank()) {
             for (candidate in searchCandidates) {
                 val tmdb = fetchFromTmdbMovie(candidate, releaseYear ?: matchedYear)
                 if (tmdb != null) {
@@ -513,10 +680,10 @@ object DesktopOnlineMetadataResolver {
                         matchedPoster = tmdb.posterUrl
                     }
                     if (matchedYear.isBlank() && tmdb.releaseYear.isNotBlank()) matchedYear = tmdb.releaseYear
-                    if (matchedGenre.isNullOrBlank() && tmdb.genre.isNotBlank() && tmdb.genre != "Drama") {
+                    if (matchedGenre.isNullOrBlank() && tmdb.genre.isNotBlank()) {
                         matchedGenre = tmdb.genre
                     }
-                    if (matchedLanguage != null && matchedPoster.isNotBlank()) break
+                    if (!matchedGenre.isNullOrBlank() && matchedLanguage != null && matchedPoster.isNotBlank()) break
                 }
             }
         }
@@ -535,8 +702,9 @@ object DesktopOnlineMetadataResolver {
                     matchedPoster = wiki.posterUrl
                 }
                 if (matchedYear.isBlank() && wiki.releaseYear.isNotBlank()) matchedYear = wiki.releaseYear
-                if (matchedGenre.isNullOrBlank() && wiki.genre.isNotBlank() && wiki.genre != "Drama") {
-                    matchedGenre = wiki.genre
+                val cleanWikiGenre = wiki.genre.replace(Regex("(?i)\\s*•\\s*cinema\\b"), "").trim()
+                if (matchedGenre.isNullOrBlank() && cleanWikiGenre.isNotBlank() && !isGenericGenre(cleanWikiGenre)) {
+                    matchedGenre = cleanWikiGenre
                 }
             }
         }
@@ -550,14 +718,17 @@ object DesktopOnlineMetadataResolver {
                     matchedPoster = itunes.posterUrl
                 }
                 if (matchedYear.isBlank() && itunes.releaseYear.isNotBlank()) matchedYear = itunes.releaseYear
-                if (matchedGenre.isNullOrBlank() && itunes.genre.isNotBlank() && itunes.genre != "Drama") {
-                    matchedGenre = itunes.genre
+                val cleanItunesGenre = itunes.genre.replace(Regex("(?i)\\s*•\\s*cinema\\b"), "").trim()
+                if (matchedGenre.isNullOrBlank() && cleanItunesGenre.isNotBlank() && !isGenericGenre(cleanItunesGenre)) {
+                    matchedGenre = cleanItunesGenre
                 }
             }
         }
 
         val finalTitle = matchedTitle ?: cleanQuery
-        val finalGenre = matchedGenre?.ifBlank { null } ?: syncMeta.genre
+        val finalGenre = matchedGenre?.ifBlank { null }
+            ?: syncMeta.genre.takeIf { !isGenericGenre(it) }
+            ?: ""
         val finalLanguage = matchedLanguage?.takeIf { it != "Unknown" } ?: deduceLanguageFromTitle(finalTitle)
 
         val result = MovieMetadata(
@@ -569,6 +740,10 @@ object DesktopOnlineMetadataResolver {
             imdbId = matchedImdbId
         )
         movieCache[trimmed] = result
+        if (!isGenericGenre(result.genre)) {
+            movieResolvedAtMs[trimmed] = System.currentTimeMillis()
+            persistOnlineMetadataCacheAsync()
+        }
         result
     }
 
@@ -824,17 +999,18 @@ object DesktopOnlineMetadataResolver {
         val cleanTitle = cleanHtml(officialTitle).trim()
         if (cleanTitle.isBlank()) return ""
 
+        var searchConn: HttpURLConnection? = null
         try {
             val encodedQuery = URLEncoder.encode(cleanTitle, "UTF-8")
             val searchUrl = "https://en.wikipedia.org/w/api.php?action=opensearch&search=$encodedQuery&limit=5&namespace=0&format=json"
-            val conn = (URI(searchUrl).toURL().openConnection() as HttpURLConnection).apply {
+            searchConn = (URI(searchUrl).toURL().openConnection() as HttpURLConnection).apply {
                 requestMethod = "GET"
                 connectTimeout = 4000
                 readTimeout = 4000
                 setRequestProperty("User-Agent", "Clotube-Windows/1.0 (contact@clotube.app)")
             }
-            if (conn.responseCode == 200) {
-                val jsonText = conn.inputStream.bufferedReader().use { it.readText() }
+            if (searchConn.responseCode == 200) {
+                val jsonText = searchConn.inputStream.bufferedReader().use { it.readText() }
                 val rootArray = JsonParser.parseString(jsonText).asJsonArray
                 if (rootArray.size() >= 2) {
                     val titlesArray = rootArray.get(1).asJsonArray
@@ -849,8 +1025,10 @@ object DesktopOnlineMetadataResolver {
                     }
                 }
             }
-            conn.disconnect()
-        } catch (_: Exception) {}
+        } catch (_: Exception) {
+        } finally {
+            searchConn?.disconnect()
+        }
 
         if (releaseYear.isNotBlank()) {
             candidates.add("$cleanTitle ($releaseYear film)")
@@ -859,10 +1037,11 @@ object DesktopOnlineMetadataResolver {
         candidates.add(cleanTitle)
 
         for (candidate in candidates.distinct()) {
+            var conn: HttpURLConnection? = null
             try {
                 val encodedArticle = URLEncoder.encode(candidate.replace(" ", "_"), "UTF-8")
                 val summaryUrl = "https://en.wikipedia.org/api/rest_v1/page/summary/$encodedArticle"
-                val conn = (URI(summaryUrl).toURL().openConnection() as HttpURLConnection).apply {
+                conn = (URI(summaryUrl).toURL().openConnection() as HttpURLConnection).apply {
                     requestMethod = "GET"
                     connectTimeout = 4000
                     readTimeout = 4000
@@ -874,17 +1053,17 @@ object DesktopOnlineMetadataResolver {
                     val summaryJson = JsonParser.parseString(jsonText).asJsonObject
                     val type = summaryJson.get("type")?.asString ?: ""
                     if (type.equals("disambiguation", ignoreCase = true)) {
-                        conn.disconnect()
                         continue
                     }
                     val extract = summaryJson.get("extract")?.takeIf { !it.isJsonNull }?.asString?.trim() ?: ""
                     if (extract.isNotBlank() && !extract.contains("may refer to:", ignoreCase = true)) {
-                        conn.disconnect()
                         return extract
                     }
                 }
-                conn.disconnect()
-            } catch (_: Exception) {}
+            } catch (_: Exception) {
+            } finally {
+                conn?.disconnect()
+            }
         }
         return ""
     }
@@ -918,19 +1097,20 @@ object DesktopOnlineMetadataResolver {
         // -------------------------------------------------------------
         // Provider 1: IMDb Suggestion API + IMDb Title Page scraping
         // -------------------------------------------------------------
+        var suggestionConn: HttpURLConnection? = null
         try {
             val slug = cleanQuery.lowercase().replace(Regex("[^a-z0-9]+"), "_").trim('_')
             if (slug.isNotBlank()) {
                 val firstChar = slug.first()
                 val endpoint = "https://v3.sg.media-imdb.com/suggestion/$firstChar/$slug.json"
-                val conn = (URI(endpoint).toURL().openConnection() as HttpURLConnection).apply {
+                suggestionConn = (URI(endpoint).toURL().openConnection() as HttpURLConnection).apply {
                     requestMethod = "GET"
                     connectTimeout = 4000
                     readTimeout = 4000
                     setRequestProperty("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
                 }
-                if (conn.responseCode == HttpURLConnection.HTTP_OK) {
-                    val jsonText = conn.inputStream.bufferedReader().use { it.readText() }
+                if (suggestionConn.responseCode == HttpURLConnection.HTTP_OK) {
+                    val jsonText = suggestionConn.inputStream.bufferedReader().use { it.readText() }
                     val root = JsonParser.parseString(jsonText).asJsonObject
                     val results = root.getAsJsonArray("d")
                     if (results != null && results.size() > 0) {
@@ -971,10 +1151,11 @@ object DesktopOnlineMetadataResolver {
                         }
                     }
                 }
-                conn.disconnect()
             }
         } catch (e: Exception) {
             System.err.println("[IMDb Details] Suggestion lookup failed: ${e.message}")
+        } finally {
+            suggestionConn?.disconnect()
         }
 
         var ratingValue = ""
@@ -985,9 +1166,10 @@ object DesktopOnlineMetadataResolver {
         var castList = mutableListOf<MovieCastMember>()
 
         if (imdbId.startsWith("tt")) {
+            var pageConn: HttpURLConnection? = null
             try {
                 val pageUrl = "https://www.imdb.com/title/$imdbId/"
-                val conn = (URI(pageUrl).toURL().openConnection() as HttpURLConnection).apply {
+                pageConn = (URI(pageUrl).toURL().openConnection() as HttpURLConnection).apply {
                     requestMethod = "GET"
                     connectTimeout = 6000
                     readTimeout = 6000
@@ -995,8 +1177,8 @@ object DesktopOnlineMetadataResolver {
                     setRequestProperty("Accept-Language", "en-US,en;q=0.9")
                     setRequestProperty("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
                 }
-                if (conn.responseCode == HttpURLConnection.HTTP_OK) {
-                    val html = conn.inputStream.bufferedReader().use { it.readText() }
+                if (pageConn.responseCode == HttpURLConnection.HTTP_OK) {
+                    val html = pageConn.inputStream.bufferedReader().use { it.readText() }
 
                     // 1. Parse <script type="application/ld+json">
                     val ldJsonMatcher = Pattern.compile("<script\\s+type=[\"']application/ld\\+json[\"']>(.*?)</script>", Pattern.DOTALL).matcher(html)
@@ -1113,9 +1295,10 @@ object DesktopOnlineMetadataResolver {
                         } catch (_: Exception) {}
                     }
                 }
-                conn.disconnect()
             } catch (e: Exception) {
                 System.err.println("[IMDb Details] HTML extraction failed: ${e.message}")
+            } finally {
+                pageConn?.disconnect()
             }
         }
 
@@ -1140,169 +1323,185 @@ object DesktopOnlineMetadataResolver {
         if (shouldQueryTmdb) {
             try {
                 if (imdbId.startsWith("tt")) {
-                    val findUrl = "https://api.themoviedb.org/3/find/$imdbId?api_key=$TMDB_API_KEY&external_source=imdb_id"
-                    val conn = (URI(findUrl).toURL().openConnection() as HttpURLConnection).apply {
-                        requestMethod = "GET"
-                        connectTimeout = 4000
-                        readTimeout = 4000
-                    }
-                    if (conn.responseCode == 200) {
-                        val text = conn.inputStream.bufferedReader().use { it.readText() }
-                        val root = JsonParser.parseString(text).asJsonObject
-                        val mResults = root.getAsJsonArray("movie_results")
-                        if (mResults != null && mResults.size() > 0) {
-                            tmdbMovieId = mResults.get(0).asJsonObject.get("id")?.asLong ?: -1L
+                    var findConn: HttpURLConnection? = null
+                    try {
+                        val findUrl = "https://api.themoviedb.org/3/find/$imdbId?api_key=$TMDB_API_KEY&external_source=imdb_id"
+                        findConn = (URI(findUrl).toURL().openConnection() as HttpURLConnection).apply {
+                            requestMethod = "GET"
+                            connectTimeout = 4000
+                            readTimeout = 4000
                         }
+                        if (findConn.responseCode == 200) {
+                            val text = findConn.inputStream.bufferedReader().use { it.readText() }
+                            val root = JsonParser.parseString(text).asJsonObject
+                            val mResults = root.getAsJsonArray("movie_results")
+                            if (mResults != null && mResults.size() > 0) {
+                                tmdbMovieId = mResults.get(0).asJsonObject.get("id")?.asLong ?: -1L
+                            }
+                        }
+                    } finally {
+                        findConn?.disconnect()
                     }
-                    conn.disconnect()
                 }
 
                 if (tmdbMovieId <= 0L && targetYear.isNotBlank()) {
-                    val sQuery = URLEncoder.encode(officialTitle.ifBlank { cleanQuery }, "UTF-8")
-                    val sUrl = "https://api.themoviedb.org/3/search/movie?api_key=$TMDB_API_KEY&query=$sQuery&primary_release_year=$targetYear"
-                    val conn = (URI(sUrl).toURL().openConnection() as HttpURLConnection).apply {
-                        requestMethod = "GET"
-                        connectTimeout = 4000
-                        readTimeout = 4000
-                    }
-                    if (conn.responseCode == 200) {
-                        val text = conn.inputStream.bufferedReader().use { it.readText() }
-                        val root = JsonParser.parseString(text).asJsonObject
-                        val results = root.getAsJsonArray("results")
-                        if (results != null && results.size() > 0) {
-                            tmdbMovieId = results.get(0).asJsonObject.get("id")?.asLong ?: -1L
+                    var searchYearConn: HttpURLConnection? = null
+                    try {
+                        val sQuery = URLEncoder.encode(officialTitle.ifBlank { cleanQuery }, "UTF-8")
+                        val sUrl = "https://api.themoviedb.org/3/search/movie?api_key=$TMDB_API_KEY&query=$sQuery&primary_release_year=$targetYear"
+                        searchYearConn = (URI(sUrl).toURL().openConnection() as HttpURLConnection).apply {
+                            requestMethod = "GET"
+                            connectTimeout = 4000
+                            readTimeout = 4000
                         }
+                        if (searchYearConn.responseCode == 200) {
+                            val text = searchYearConn.inputStream.bufferedReader().use { it.readText() }
+                            val root = JsonParser.parseString(text).asJsonObject
+                            val results = root.getAsJsonArray("results")
+                            if (results != null && results.size() > 0) {
+                                tmdbMovieId = results.get(0).asJsonObject.get("id")?.asLong ?: -1L
+                            }
+                        }
+                    } finally {
+                        searchYearConn?.disconnect()
                     }
-                    conn.disconnect()
                 }
 
                 if (tmdbMovieId <= 0L) {
-                    val sQuery = URLEncoder.encode(officialTitle.ifBlank { cleanQuery }, "UTF-8")
-                    val sUrl = "https://api.themoviedb.org/3/search/movie?api_key=$TMDB_API_KEY&query=$sQuery"
-                    val conn = (URI(sUrl).toURL().openConnection() as HttpURLConnection).apply {
-                        requestMethod = "GET"
-                        connectTimeout = 4000
-                        readTimeout = 4000
-                    }
-                    if (conn.responseCode == 200) {
-                        val text = conn.inputStream.bufferedReader().use { it.readText() }
-                        val root = JsonParser.parseString(text).asJsonObject
-                        val results = root.getAsJsonArray("results")
-                        if (results != null && results.size() > 0) {
-                            tmdbMovieId = results.get(0).asJsonObject.get("id")?.asLong ?: -1L
+                    var searchConn2: HttpURLConnection? = null
+                    try {
+                        val sQuery = URLEncoder.encode(officialTitle.ifBlank { cleanQuery }, "UTF-8")
+                        val sUrl = "https://api.themoviedb.org/3/search/movie?api_key=$TMDB_API_KEY&query=$sQuery"
+                        searchConn2 = (URI(sUrl).toURL().openConnection() as HttpURLConnection).apply {
+                            requestMethod = "GET"
+                            connectTimeout = 4000
+                            readTimeout = 4000
                         }
+                        if (searchConn2.responseCode == 200) {
+                            val text = searchConn2.inputStream.bufferedReader().use { it.readText() }
+                            val root = JsonParser.parseString(text).asJsonObject
+                            val results = root.getAsJsonArray("results")
+                            if (results != null && results.size() > 0) {
+                                tmdbMovieId = results.get(0).asJsonObject.get("id")?.asLong ?: -1L
+                            }
+                        }
+                    } finally {
+                        searchConn2?.disconnect()
                     }
-                    conn.disconnect()
                 }
 
                 if (tmdbMovieId > 0L) {
-                    val detailsUrl = "https://api.themoviedb.org/3/movie/$tmdbMovieId?api_key=$TMDB_API_KEY&append_to_response=credits,external_ids"
-                    val conn = (URI(detailsUrl).toURL().openConnection() as HttpURLConnection).apply {
-                        requestMethod = "GET"
-                        connectTimeout = 5000
-                        readTimeout = 5000
-                    }
-                    if (conn.responseCode == 200) {
-                        val text = conn.inputStream.bufferedReader().use { it.readText() }
-                        val root = JsonParser.parseString(text).asJsonObject
-
-                        val overview = root.get("overview")?.takeIf { !it.isJsonNull }?.asString?.trim() ?: ""
-                        if (plotSummary.isBlank() && overview.isNotBlank()) {
-                            plotSummary = overview
+                    var detailsConn: HttpURLConnection? = null
+                    try {
+                        val detailsUrl = "https://api.themoviedb.org/3/movie/$tmdbMovieId?api_key=$TMDB_API_KEY&append_to_response=credits,external_ids"
+                        detailsConn = (URI(detailsUrl).toURL().openConnection() as HttpURLConnection).apply {
+                            requestMethod = "GET"
+                            connectTimeout = 5000
+                            readTimeout = 5000
                         }
+                        if (detailsConn.responseCode == 200) {
+                            val text = detailsConn.inputStream.bufferedReader().use { it.readText() }
+                            val root = JsonParser.parseString(text).asJsonObject
 
-                        val voteAvg = root.get("vote_average")?.takeIf { !it.isJsonNull }?.asDouble ?: 0.0
-                        val voteCnt = root.get("vote_count")?.takeIf { !it.isJsonNull }?.asLong ?: 0L
-                        if (ratingValue.isBlank() && voteAvg > 0.0) {
-                            ratingValue = "%.1f".format(voteAvg)
-                            if (voteCnt > 0L) {
-                                ratingCount = formatCompactVotes(voteCnt)
+                            val overview = root.get("overview")?.takeIf { !it.isJsonNull }?.asString?.trim() ?: ""
+                            if (plotSummary.isBlank() && overview.isNotBlank()) {
+                                plotSummary = overview
                             }
-                        }
 
-                        val rDate = root.get("release_date")?.takeIf { !it.isJsonNull }?.asString ?: ""
-                        if (releaseYear.isBlank() && rDate.length >= 4) {
-                            releaseYear = rDate.take(4)
-                        }
-
-                        if (genres.isBlank() && root.has("genres")) {
-                            val gArray = root.getAsJsonArray("genres")
-                            if (gArray != null) {
-                                genres = gArray.mapNotNull {
-                                    if (it.isJsonObject) it.asJsonObject.get("name")?.asString else null
-                                }.take(3).joinToString(" • ")
+                            val voteAvg = root.get("vote_average")?.takeIf { !it.isJsonNull }?.asDouble ?: 0.0
+                            val voteCnt = root.get("vote_count")?.takeIf { !it.isJsonNull }?.asLong ?: 0L
+                            if (ratingValue.isBlank() && voteAvg > 0.0) {
+                                ratingValue = "%.1f".format(voteAvg)
+                                if (voteCnt > 0L) {
+                                    ratingCount = formatCompactVotes(voteCnt)
+                                }
                             }
-                        }
 
-                        if (posterUrl.isBlank()) {
-                            val pPath = root.get("poster_path")?.takeIf { !it.isJsonNull }?.asString ?: ""
-                            if (pPath.isNotBlank()) {
-                                posterUrl = "$TMDB_IMAGE_BASE$pPath"
+                            val rDate = root.get("release_date")?.takeIf { !it.isJsonNull }?.asString ?: ""
+                            if (releaseYear.isBlank() && rDate.length >= 4) {
+                                releaseYear = rDate.take(4)
                             }
-                        }
 
-                        val extIds = root.getAsJsonObject("external_ids")
-                        val extImdb = extIds?.get("imdb_id")?.takeIf { !it.isJsonNull }?.asString ?: ""
-                        if (imdbId.isBlank() && extImdb.startsWith("tt")) {
-                            imdbId = extImdb
-                        }
+                            if (genres.isBlank() && root.has("genres")) {
+                                val gArray = root.getAsJsonArray("genres")
+                                if (gArray != null) {
+                                    genres = gArray.mapNotNull {
+                                        if (it.isJsonObject) it.asJsonObject.get("name")?.asString else null
+                                    }.take(3).joinToString(" • ")
+                                }
+                            }
 
-                        val credits = root.getAsJsonObject("credits")
-                        if (credits != null) {
-                            if (director.isBlank() && credits.has("crew")) {
-                                val crewArray = credits.getAsJsonArray("crew")
-                                if (crewArray != null) {
-                                    val directors = mutableListOf<String>()
-                                    for (i in 0 until crewArray.size()) {
-                                        val member = crewArray.get(i).asJsonObject
-                                        val job = member.get("job")?.asString ?: ""
-                                        if (job.equals("Director", ignoreCase = true)) {
-                                            val dName = member.get("name")?.asString ?: ""
-                                            if (dName.isNotBlank() && dName !in directors) {
-                                                directors.add(dName)
+                            if (posterUrl.isBlank()) {
+                                val pPath = root.get("poster_path")?.takeIf { !it.isJsonNull }?.asString ?: ""
+                                if (pPath.isNotBlank()) {
+                                    posterUrl = "$TMDB_IMAGE_BASE$pPath"
+                                }
+                            }
+
+                            val extIds = root.getAsJsonObject("external_ids")
+                            val extImdb = extIds?.get("imdb_id")?.takeIf { !it.isJsonNull }?.asString ?: ""
+                            if (imdbId.isBlank() && extImdb.startsWith("tt")) {
+                                imdbId = extImdb
+                            }
+
+                            val credits = root.getAsJsonObject("credits")
+                            if (credits != null) {
+                                if (director.isBlank() && credits.has("crew")) {
+                                    val crewArray = credits.getAsJsonArray("crew")
+                                    if (crewArray != null) {
+                                        val directors = mutableListOf<String>()
+                                        for (i in 0 until crewArray.size()) {
+                                            val member = crewArray.get(i).asJsonObject
+                                            val job = member.get("job")?.asString ?: ""
+                                            if (job.equals("Director", ignoreCase = true)) {
+                                                val dName = member.get("name")?.asString ?: ""
+                                                if (dName.isNotBlank() && dName !in directors) {
+                                                    directors.add(dName)
+                                                }
                                             }
                                         }
-                                    }
-                                    if (directors.isNotEmpty()) {
-                                        director = directors.joinToString(", ")
-                                    }
-                                }
-                            }
-
-                            if (credits.has("cast")) {
-                                val cArray = credits.getAsJsonArray("cast")
-                                if (cArray != null) {
-                                    val sortedCast = (0 until cArray.size())
-                                        .map { cArray.get(it).asJsonObject }
-                                        .sortedBy { it.get("order")?.asInt ?: 999 }
-                                        .take(20)
-
-                                    val tmdbCast = mutableListOf<MovieCastMember>()
-                                    for (cObj in sortedCast) {
-                                        val cName = cObj.get("name")?.asString ?: ""
-                                        val cChar = cObj.get("character")?.asString ?: ""
-                                        val cPath = cObj.get("profile_path")?.takeIf { !it.isJsonNull }?.asString ?: ""
-                                        val cPhoto = if (cPath.isNotBlank()) "https://image.tmdb.org/t/p/w185$cPath" else ""
-                                        val cId = cObj.get("id")?.asString ?: ""
-                                        if (cName.isNotBlank()) {
-                                            tmdbCast.add(
-                                                MovieCastMember(
-                                                    id = cId,
-                                                    name = cName,
-                                                    character = cChar,
-                                                    photoUrl = cPhoto
-                                                )
-                                            )
+                                        if (directors.isNotEmpty()) {
+                                            director = directors.joinToString(", ")
                                         }
                                     }
-                                    if (tmdbCast.isNotEmpty()) {
-                                        castList = mergeCastLists(castList, tmdbCast, maxCast = 20).toMutableList()
+                                }
+
+                                if (credits.has("cast")) {
+                                    val cArray = credits.getAsJsonArray("cast")
+                                    if (cArray != null) {
+                                        val sortedCast = (0 until cArray.size())
+                                            .map { cArray.get(it).asJsonObject }
+                                            .sortedBy { it.get("order")?.asInt ?: 999 }
+                                            .take(20)
+
+                                        val tmdbCast = mutableListOf<MovieCastMember>()
+                                        for (cObj in sortedCast) {
+                                            val cName = cObj.get("name")?.asString ?: ""
+                                            val cChar = cObj.get("character")?.asString ?: ""
+                                            val cPath = cObj.get("profile_path")?.takeIf { !it.isJsonNull }?.asString ?: ""
+                                            val cPhoto = if (cPath.isNotBlank()) "https://image.tmdb.org/t/p/w185$cPath" else ""
+                                            val cId = cObj.get("id")?.asString ?: ""
+                                            if (cName.isNotBlank()) {
+                                                tmdbCast.add(
+                                                    MovieCastMember(
+                                                        id = cId,
+                                                        name = cName,
+                                                        character = cChar,
+                                                        photoUrl = cPhoto
+                                                    )
+                                                )
+                                            }
+                                        }
+                                        if (tmdbCast.isNotEmpty()) {
+                                            castList = mergeCastLists(castList, tmdbCast, maxCast = 20).toMutableList()
+                                        }
                                     }
                                 }
                             }
                         }
+                    } finally {
+                        detailsConn?.disconnect()
                     }
-                    conn.disconnect()
                 }
             } catch (e: Exception) {
                 System.err.println("[TMDB Fallback] Failed for $officialTitle: ${e.message}")
@@ -1455,7 +1654,7 @@ object DesktopOnlineMetadataResolver {
                             TMDB_GENRE_MAP[idElement.asInt]?.let { genresList.add(it) }
                         }
                     }
-                    val cleanGenre = if (genresList.isNotEmpty()) genresList.take(3).joinToString(" • ") else "Drama"
+                    val cleanGenre = if (genresList.isNotEmpty()) genresList.take(3).joinToString(" • ") else ""
 
                     return MovieMetadata(
                         officialTitle = officialTitle,
@@ -1542,7 +1741,7 @@ object DesktopOnlineMetadataResolver {
                             TMDB_GENRE_MAP[idElement.asInt]?.let { genresList.add(it) }
                         }
                     }
-                    val cleanGenre = if (genresList.isNotEmpty()) genresList.take(3).joinToString(" • ") else "Drama"
+                    val cleanGenre = if (genresList.isNotEmpty()) genresList.take(3).joinToString(" • ") else ""
 
                     return MovieMetadata(
                         officialTitle = officialTitle,
@@ -1628,7 +1827,7 @@ object DesktopOnlineMetadataResolver {
                                 officialTitle = displayTitle,
                                 posterUrl = posterUrl,
                                 releaseYear = releaseYear,
-                                genre = parsedGenre.ifBlank { "Drama" },
+                                genre = parsedGenre,
                                 language = parsedLanguage
                             )
                         }
@@ -1681,7 +1880,7 @@ object DesktopOnlineMetadataResolver {
                     val officialTitle = bestMatch.get("trackName")?.asString?.trim() ?: query
                     val rawThumb = bestMatch.get("artworkUrl100")?.asString ?: ""
                     val highResPoster = rawThumb.replace("100x100bb.jpg", "600x600bb.jpg")
-                    val rawGenre = bestMatch.get("primaryGenreName")?.asString ?: "Drama"
+                    val rawGenre = bestMatch.get("primaryGenreName")?.asString ?: ""
                     val cleanGenre = rawGenre.replace("&", "•").replace("/", "•").trim()
                     val year = bestMatch.get("releaseDate")?.asString?.take(4) ?: ""
 
@@ -1977,10 +2176,11 @@ object DesktopOnlineMetadataResolver {
 
         seriesCache[cleanQuery.lowercase()]?.let { return@withContext it }
 
+        var conn: HttpURLConnection? = null
         try {
             val encoded = URLEncoder.encode(cleanQuery, "UTF-8")
             val endpoint = "https://api.tvmaze.com/search/shows?q=$encoded"
-            val conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
+            conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
                 requestMethod = "GET"
                 connectTimeout = 8000
                 readTimeout = 8000
@@ -2086,12 +2286,16 @@ object DesktopOnlineMetadataResolver {
                             synopsis = synopsis
                         )
                         seriesCache[cleanQuery.lowercase()] = meta
+                        seriesResolvedAtMs[cleanQuery.lowercase()] = System.currentTimeMillis()
+                        persistOnlineMetadataCacheAsync()
                         return@withContext meta
                     }
                 }
             }
         } catch (e: Exception) {
             System.err.println("[DesktopOnlineMetadataResolver] Failed to resolve series for $rawTitle: ${e.message}")
+        } finally {
+            conn?.disconnect()
         }
 
         val fallback = fallbackSeries(cleanQuery)
@@ -2119,7 +2323,12 @@ object DesktopOnlineMetadataResolver {
         } else {
             fallback
         }
-        seriesCache[cleanQuery.lowercase()] = resolvedFallback
+        val seriesKey = cleanQuery.lowercase()
+        seriesCache[seriesKey] = resolvedFallback
+        if (resolvedFallback.tvMazeId > 0L || resolvedFallback.posterUrl.isNotBlank()) {
+            seriesResolvedAtMs[seriesKey] = System.currentTimeMillis()
+            persistOnlineMetadataCacheAsync()
+        }
         resolvedFallback
     }
 
@@ -2133,9 +2342,10 @@ object DesktopOnlineMetadataResolver {
         showEpisodesCache[tvMazeShowId]?.let { return@withContext it }
 
         val map = mutableMapOf<Pair<Int, Int>, EpisodeOnlineMeta>()
+        var conn: HttpURLConnection? = null
         try {
             val endpoint = "https://api.tvmaze.com/shows/$tvMazeShowId/episodes?specials=1"
-            val conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
+            conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
                 requestMethod = "GET"
                 connectTimeout = 10000
                 readTimeout = 10000
@@ -2187,6 +2397,8 @@ object DesktopOnlineMetadataResolver {
             }
         } catch (e: Exception) {
             System.err.println("[DesktopOnlineMetadataResolver] Failed bulk episode fetch for show $tvMazeShowId: ${e.message}")
+        } finally {
+            conn?.disconnect()
         }
 
         showEpisodesCache[tvMazeShowId] = map
@@ -2276,9 +2488,10 @@ object DesktopOnlineMetadataResolver {
 
             // If bulk map didn't have it, try single episode by number
             if (tvMazeMeta == null) {
+                var conn: HttpURLConnection? = null
                 try {
                     val endpoint = "https://api.tvmaze.com/shows/$effectiveShowId/episodebynumber?season=$seasonNumber&number=$episodeNumber"
-                    val conn = (URI(endpoint).toURL().openConnection() as HttpURLConnection).apply {
+                    conn = (URI(endpoint).toURL().openConnection() as HttpURLConnection).apply {
                         connectTimeout = 5000
                         readTimeout = 5000
                         setRequestProperty("User-Agent", "Clotube-Desktop/1.0")
@@ -2313,7 +2526,10 @@ object DesktopOnlineMetadataResolver {
                             )
                         }
                     }
-                } catch (_: Exception) {}
+                } catch (_: Exception) {
+                } finally {
+                    conn?.disconnect()
+                }
             }
         }
 

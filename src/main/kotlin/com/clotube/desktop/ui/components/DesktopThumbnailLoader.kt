@@ -6,6 +6,7 @@ import androidx.compose.ui.graphics.toComposeImageBitmap
 import com.clotube.desktop.data.DesktopProfileManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.jetbrains.skia.*
@@ -64,6 +65,7 @@ private val urlHashCache = ConcurrentHashMap<String, String>()
 
 // High-throughput 12-worker dispatcher for parallel downloads
 private val imageFetchDispatcher = Dispatchers.IO.limitedParallelism(12)
+private val thumbnailIoScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
 private val isEvictionScheduled = AtomicBoolean(false)
 
 /**
@@ -72,6 +74,7 @@ private val isEvictionScheduled = AtomicBoolean(false)
 fun clearThumbnailMemoryCache() {
     thumbnailMemoryCache.clear()
     failedUrlCache.clear()
+    urlHashCache.clear()
     println("[DesktopThumbnailLoader] In-memory thumbnail cache purged.")
 }
 
@@ -132,39 +135,45 @@ fun downloadToDiskSilently(
             return
         }
 
-        val originalImage = Image.makeFromEncoded(rawBytes)
-        val origW = originalImage.width
-        val origH = originalImage.height
-        val maxDim = size.maxDimension
+        val jpegBytes: ByteArray? = Image.makeFromEncoded(rawBytes).use { originalImage ->
+            val origW = originalImage.width
+            val origH = originalImage.height
+            val maxDim = size.maxDimension
 
-        val downsampledImage: Image = if (origW > maxDim || origH > maxDim) {
-            val scale = min(maxDim.toFloat() / origW, maxDim.toFloat() / origH)
-            val targetW = (origW * scale).toInt().coerceAtLeast(1)
-            val targetH = (origH * scale).toInt().coerceAtLeast(1)
+            if (origW > maxDim || origH > maxDim) {
+                val scale = min(maxDim.toFloat() / origW, maxDim.toFloat() / origH)
+                val targetW = (origW * scale).toInt().coerceAtLeast(1)
+                val targetH = (origH * scale).toInt().coerceAtLeast(1)
 
-            val surface = Surface.makeRasterN32Premul(targetW, targetH)
-            surface.canvas.drawImageRect(
-                originalImage,
-                Rect.makeWH(origW.toFloat(), origH.toFloat()),
-                Rect.makeWH(targetW.toFloat(), targetH.toFloat())
-            )
-            surface.makeImageSnapshot()
-        } else {
-            originalImage
+                Surface.makeRasterN32Premul(targetW, targetH).use { surface ->
+                    surface.canvas.drawImageRect(
+                        originalImage,
+                        Rect.makeWH(origW.toFloat(), origH.toFloat()),
+                        Rect.makeWH(targetW.toFloat(), targetH.toFloat())
+                    )
+                    surface.makeImageSnapshot().use { downsampledImage ->
+                        downsampledImage.encodeToData(EncodedImageFormat.JPEG, size.jpegQuality)?.use { jpegData ->
+                            jpegData.bytes
+                        }
+                    }
+                }
+            } else {
+                originalImage.encodeToData(EncodedImageFormat.JPEG, size.jpegQuality)?.use { jpegData ->
+                    jpegData.bytes
+                }
+            }
         }
 
-        val jpegData = downsampledImage.encodeToData(EncodedImageFormat.JPEG, size.jpegQuality)
-        if (jpegData != null) {
-            val bytes = jpegData.bytes
+        if (jpegBytes != null) {
             val targetFile = getDiskCacheFile(targetUrl, size)
-            targetFile.writeBytes(bytes)
+            targetFile.writeBytes(jpegBytes)
 
             // Cross-key cache: link both keys to this file so fallbacks resolve instantly
             if (!primaryUrl.isNullOrBlank() && primaryUrl != targetUrl) {
-                getDiskCacheFile(primaryUrl, size).writeBytes(bytes)
+                getDiskCacheFile(primaryUrl, size).writeBytes(jpegBytes)
             }
             if (!fallbackUrl.isNullOrBlank() && fallbackUrl != targetUrl) {
-                getDiskCacheFile(fallbackUrl, size).writeBytes(bytes)
+                getDiskCacheFile(fallbackUrl, size).writeBytes(jpegBytes)
             }
         }
     } catch (_: Exception) {
@@ -191,7 +200,7 @@ fun rememberThumbnailBitmap(
 
     // Schedule one-time startup maintenance
     if (isEvictionScheduled.compareAndSet(false, true)) {
-        CoroutineScope(Dispatchers.IO).launch {
+        thumbnailIoScope.launch {
             pruneDiskCache()
         }
     }
@@ -279,22 +288,14 @@ private fun loadFromDiskCache(url: String?, size: ThumbnailSize): ImageBitmap? {
         val file = getDiskCacheFile(url, size)
         if (file.exists() && file.length() > 0) {
             val bytes = file.readBytes()
-            val skiaImage = Image.makeFromEncoded(bytes)
-            skiaImage.toComposeImageBitmap()
+            Image.makeFromEncoded(bytes).use { skiaImage ->
+                skiaImage.toComposeImageBitmap()
+            }
         } else {
             null
         }
     } catch (_: Exception) {
         null
-    }
-}
-
-private fun saveToDiskCacheAsync(url: String, size: ThumbnailSize, bytes: ByteArray) {
-    CoroutineScope(Dispatchers.IO).launch {
-        try {
-            val file = getDiskCacheFile(url, size)
-            file.writeBytes(bytes)
-        } catch (_: Exception) {}
     }
 }
 
@@ -307,40 +308,49 @@ private fun fetchAndProcessImage(
 ): ImageBitmap? {
     val rawBytes = downloadBytesWithRedirects(downloadUrl, accessToken) ?: return null
     return try {
-        val originalImage = Image.makeFromEncoded(rawBytes)
-        val origW = originalImage.width
-        val origH = originalImage.height
+        val (composeBitmap, jpegBytes) = Image.makeFromEncoded(rawBytes).use { originalImage ->
+            val origW = originalImage.width
+            val origH = originalImage.height
+            val maxDim = size.maxDimension
 
-        val maxDim = size.maxDimension
-        val downsampledImage: Image = if (origW > maxDim || origH > maxDim) {
-            val scale = min(maxDim.toFloat() / origW, maxDim.toFloat() / origH)
-            val targetW = (origW * scale).toInt().coerceAtLeast(1)
-            val targetH = (origH * scale).toInt().coerceAtLeast(1)
+            if (origW > maxDim || origH > maxDim) {
+                val scale = min(maxDim.toFloat() / origW, maxDim.toFloat() / origH)
+                val targetW = (origW * scale).toInt().coerceAtLeast(1)
+                val targetH = (origH * scale).toInt().coerceAtLeast(1)
 
-            val surface = Surface.makeRasterN32Premul(targetW, targetH)
-            surface.canvas.drawImageRect(
-                originalImage,
-                Rect.makeWH(origW.toFloat(), origH.toFloat()),
-                Rect.makeWH(targetW.toFloat(), targetH.toFloat())
-            )
-            surface.makeImageSnapshot()
-        } else {
-            originalImage
+                Surface.makeRasterN32Premul(targetW, targetH).use { surface ->
+                    surface.canvas.drawImageRect(
+                        originalImage,
+                        Rect.makeWH(origW.toFloat(), origH.toFloat()),
+                        Rect.makeWH(targetW.toFloat(), targetH.toFloat())
+                    )
+                    surface.makeImageSnapshot().use { downsampledImage ->
+                        val bmp = downsampledImage.toComposeImageBitmap()
+                        val bytes = downsampledImage.encodeToData(EncodedImageFormat.JPEG, size.jpegQuality)?.use { it.bytes }
+                        bmp to bytes
+                    }
+                }
+            } else {
+                val bmp = originalImage.toComposeImageBitmap()
+                val bytes = originalImage.encodeToData(EncodedImageFormat.JPEG, size.jpegQuality)?.use { it.bytes }
+                bmp to bytes
+            }
         }
 
-        val composeBitmap = downsampledImage.toComposeImageBitmap()
-
         // Asynchronous disk write: Return to UI immediately without waiting for disk I/O
-        CoroutineScope(Dispatchers.IO).launch {
-            val jpegData = downsampledImage.encodeToData(EncodedImageFormat.JPEG, size.jpegQuality)
-            if (jpegData != null) {
-                val bytes = jpegData.bytes
-                saveToDiskCacheAsync(downloadUrl, size, bytes)
+        if (jpegBytes != null) {
+            thumbnailIoScope.launch {
+                fun writeCache(url: String) {
+                    try {
+                        getDiskCacheFile(url, size).writeBytes(jpegBytes)
+                    } catch (_: Exception) {}
+                }
+                writeCache(downloadUrl)
                 if (!primaryUrl.isNullOrBlank() && primaryUrl != downloadUrl) {
-                    saveToDiskCacheAsync(primaryUrl, size, bytes)
+                    writeCache(primaryUrl)
                 }
                 if (!fallbackUrl.isNullOrBlank() && fallbackUrl != downloadUrl) {
-                    saveToDiskCacheAsync(fallbackUrl, size, bytes)
+                    writeCache(fallbackUrl)
                 }
             }
         }

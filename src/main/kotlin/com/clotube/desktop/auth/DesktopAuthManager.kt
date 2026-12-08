@@ -264,15 +264,19 @@ object DesktopAuthManager {
             val credential = flow.loadCredential("user") ?: return null
 
             val expiresIn = credential.expiresInSeconds
-            if (expiresIn == null || expiresIn <= 300) {
-                val refreshed = credential.refreshToken()
-                if (refreshed && credential.accessToken != null) {
-                    val current = cachedAuthState
-                    if (current != null && current.isSignedIn && current.userEmail.equals(targetEmail, ignoreCase = true)) {
-                        val updated = current.copy(accessToken = credential.accessToken)
-                        cachedAuthState = updated
-                        DesktopProfileManager.getAuthStateFile(targetEmail).writeText(gson.toJson(updated), Charsets.UTF_8)
+            if (expiresIn == null || expiresIn <= 300L) {
+                try {
+                    val refreshed = credential.refreshToken()
+                    if (refreshed && !credential.accessToken.isNullOrBlank()) {
+                        val current = cachedAuthState
+                        if (current != null && current.isSignedIn && current.userEmail.equals(targetEmail, ignoreCase = true)) {
+                            val updated = current.copy(accessToken = credential.accessToken)
+                            cachedAuthState = updated
+                            DesktopProfileManager.getAuthStateFile(targetEmail).writeText(gson.toJson(updated), Charsets.UTF_8)
+                        }
                     }
+                } catch (e: Exception) {
+                    System.err.println("[DesktopAuthManager] Warning: Proactive token refresh failed for $targetEmail, falling back to existing credential: ${e.message}")
                 }
             }
             credential

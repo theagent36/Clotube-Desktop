@@ -88,6 +88,11 @@ import kotlin.math.abs
 import kotlin.math.min
 import kotlin.math.roundToInt
 
+private val SharedInvisibleSeriesCursor: Cursor by lazy {
+    val transparentImg = BufferedImage(1, 1, BufferedImage.TYPE_INT_ARGB)
+    Toolkit.getDefaultToolkit().createCustomCursor(transparentImg, Point(0, 0), "invisibleSeriesCursor")
+}
+
 private fun applyPlayerWindowCursor(targetCursor: Cursor) {
     try {
         for (win in Window.getWindows()) {
@@ -516,12 +521,9 @@ private fun DesktopSeriesPlayerContent(
         }
     }
 
-    val invisibleCursor = remember {
-        val transparentImg = BufferedImage(1, 1, BufferedImage.TYPE_INT_ARGB)
-        Toolkit.getDefaultToolkit().createCustomCursor(transparentImg, Point(0, 0), "invisibleSeriesCursor")
-    }
+    val invisibleCursor = SharedInvisibleSeriesCursor
     val defaultCursor = remember { Cursor.getDefaultCursor() }
-    val hiddenPointerIcon = remember(invisibleCursor) { PointerIcon(invisibleCursor) }
+    val hiddenPointerIcon = remember { PointerIcon(invisibleCursor) }
 
     val isCursorHidden = !controlsVisible &&
         isVideoFrameReady &&
@@ -712,6 +714,24 @@ private fun DesktopSeriesPlayerContent(
                         KeyEvent.VK_F -> {
                             onToggleFullscreen()
                             true
+                        }
+                        KeyEvent.VK_M -> {
+                            if (p != null) {
+                                p.toggleMute()
+                                true
+                            } else false
+                        }
+                        KeyEvent.VK_UP -> {
+                            if (p != null) {
+                                p.adjustVolume(5)
+                                true
+                            } else false
+                        }
+                        KeyEvent.VK_DOWN -> {
+                            if (p != null) {
+                                p.adjustVolume(-5)
+                                true
+                            } else false
                         }
                         KeyEvent.VK_ESCAPE -> {
                             if (activePopup != SeriesPlayerPopupType.NONE) {

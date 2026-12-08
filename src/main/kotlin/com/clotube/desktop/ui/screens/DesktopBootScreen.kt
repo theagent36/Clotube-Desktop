@@ -40,8 +40,13 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.clotube.desktop.data.DesktopContinueWatchingSnapshotStore
+import com.clotube.desktop.data.DesktopProfileManager
+import com.clotube.desktop.image.ArtworkProvenance
+import com.clotube.desktop.image.DesktopCanonicalImageCache
 import com.clotube.desktop.media.VlcWarmupManager
 import com.clotube.desktop.ui.components.ClotubeGlyphIcon
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -67,6 +72,72 @@ fun DesktopBootScreen(
     var showFirstBootSetup by remember { mutableStateOf(false) }
 
     LaunchedEffect(Unit) {
+        // Non-blocking fire-and-forget pre-warm of Continue Watching thumbnails into RAM
+        launch(Dispatchers.IO) {
+            try {
+                val activeEmail = DesktopProfileManager.getActiveEmail()
+                    ?.takeIf { it.isNotBlank() }
+                    ?: DesktopProfileManager.listSavedProfiles().firstOrNull()?.email?.takeIf { it.isNotBlank() }
+                if (!activeEmail.isNullOrBlank()) {
+                    val heroSnap = DesktopContinueWatchingSnapshotStore.readSnapshot(activeEmail)
+                    val shelfSnap = DesktopContinueWatchingSnapshotStore.readShelfSnapshot(activeEmail)
+
+                    val targets = mutableListOf<Triple<String, String, String?>>()
+                    if (heroSnap != null && !heroSnap.confirmedEmpty && heroSnap.mediaId.isNotBlank()) {
+                        val heroKey = DesktopCanonicalImageCache.heroKey(heroSnap.mediaId)
+                        val heroUrl = heroSnap.canonicalArtworkUrl.trim()
+                        if (DesktopCanonicalImageCache.classifyProvenance(heroUrl) == ArtworkProvenance.OFFICIAL_CATALOG) {
+                            targets.add(Triple(heroKey, heroUrl, null))
+                        } else {
+                            DesktopCanonicalImageCache.getCachedOrDiskBitmapSync(heroKey)
+                        }
+                    }
+
+                    val shelfItems = shelfSnap?.items.orEmpty()
+                    var warmedCount = 0
+                    for (item in shelfItems) {
+                        if (warmedCount >= 6) break
+                        if (item.mediaId.isBlank()) continue
+                        val primaryUrl = item.thumbnailUrl.trim()
+                        val fallbackUrl = item.fallbackThumbnailUrl.trim()
+                        val officialUrl = when {
+                            DesktopCanonicalImageCache.classifyProvenance(primaryUrl) == ArtworkProvenance.OFFICIAL_CATALOG -> primaryUrl
+                            DesktopCanonicalImageCache.classifyProvenance(fallbackUrl) == ArtworkProvenance.OFFICIAL_CATALOG -> fallbackUrl
+                            else -> ""
+                        }
+                        val heroKey = DesktopCanonicalImageCache.heroKey(item.mediaId)
+                        if (officialUrl.isNotBlank()) {
+                            val safeFallback = fallbackUrl.takeIf {
+                                it.isNotBlank() &&
+                                    it != officialUrl &&
+                                    DesktopCanonicalImageCache.classifyProvenance(it) == ArtworkProvenance.OFFICIAL_CATALOG
+                            }
+                            targets.add(Triple(heroKey, officialUrl, safeFallback))
+                            warmedCount++
+                        } else {
+                            DesktopCanonicalImageCache.getCachedOrDiskBitmapSync(heroKey)
+                        }
+                    }
+
+                    // Pass 1: Pre-decode already-cached disk images into RAM immediately
+                    for ((key, url, _) in targets) {
+                        DesktopCanonicalImageCache.getCachedOrDiskBitmapSync(key, url)
+                    }
+                    // Pass 2: Fetch & decode any official artwork not yet on disk
+                    for ((key, url, fb) in targets) {
+                        if (DesktopCanonicalImageCache.getCachedBitmap(key) == null) {
+                            DesktopCanonicalImageCache.loadOrGet(
+                                canonicalKey = key,
+                                candidateUrl = url,
+                                fallbackUrl = fb
+                            )
+                        }
+                    }
+                }
+            } catch (_: Throwable) {
+            }
+        }
+
         // Initial black pause
         delay(150L)
 

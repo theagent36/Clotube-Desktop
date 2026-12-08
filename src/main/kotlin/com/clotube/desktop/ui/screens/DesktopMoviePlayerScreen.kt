@@ -97,6 +97,7 @@ import uk.co.caprica.vlcj.player.base.MediaPlayer
 import uk.co.caprica.vlcj.player.base.MediaPlayerEventAdapter
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -119,6 +120,13 @@ import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
 import kotlin.math.min
 import kotlin.math.roundToInt
+
+private val SharedInvisibleCursor: Cursor by lazy {
+    val transparentImg = BufferedImage(1, 1, BufferedImage.TYPE_INT_ARGB)
+    Toolkit.getDefaultToolkit().createCustomCursor(transparentImg, Point(0, 0), "invisibleCursor")
+}
+
+private val MovieProgressSaveScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
 
 private fun applyPlayerWindowCursor(targetCursor: Cursor) {
     try {
@@ -344,9 +352,6 @@ fun DesktopMoviePlayerScreen(
         }
     }
 
-    // Process-level scope: persists even after this screen leaves the composition
-    val progressSaveScope = remember { kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO + kotlinx.coroutines.SupervisorJob()) }
-
     // Periodic Progress Recording (every 5 seconds during playback, and on pause)
     val saveMovieProgress = {
         val p = activePlayer
@@ -397,23 +402,30 @@ fun DesktopMoviePlayerScreen(
         }
     }
 
+    val latestCanRecordPlaybackProgress by rememberUpdatedState(canRecordPlaybackProgress)
+    val latestSaveMovieProgress by rememberUpdatedState(saveMovieProgress)
+
     DisposableEffect(activePlayer) {
         val p = activePlayer
+        val boundMovieId = currentPlayingMovie.id
+        val boundMovieTitle = currentPlayingMovie.title
         val endListener = if (p != null) {
             object : MediaPlayerEventAdapter() {
                 override fun finished(mp: MediaPlayer) {
-                    progressSaveScope.launch(Dispatchers.IO) {
-                        val completedDur = lastKnownDurationMs.takeIf { it > 0L }
-                            ?: p.totalDurationMs.takeIf { it > 0L }
-                            ?: 7200_000L
+                    val email = userEmail
+                    val token = accessToken
+                    val completedDur = lastKnownDurationMs.takeIf { it > 0L }
+                        ?: p.totalDurationMs.takeIf { it > 0L }
+                        ?: 7200_000L
+                    MovieProgressSaveScope.launch(Dispatchers.IO) {
                         DesktopWatchHistoryManager.recordPlaybackProgress(
-                            email = userEmail,
-                            fileId = currentPlayingMovie.id,
-                            title = currentPlayingMovie.title,
+                            email = email,
+                            fileId = boundMovieId,
+                            title = boundMovieTitle,
                             positionMs = completedDur,
                             durationMs = completedDur,
                             isSeries = false,
-                            accessToken = accessToken,
+                            accessToken = token,
                             allowZeroOverwrite = true
                         )
                         DesktopWatchHistorySync.pushHistoryAsync(force = true)
@@ -430,8 +442,8 @@ fun DesktopMoviePlayerScreen(
             if (attached && p != null && endListener != null) {
                 p.removeSafeEventListener(endListener)
             }
-            if (canRecordPlaybackProgress) {
-                saveMovieProgress()
+            if (latestCanRecordPlaybackProgress) {
+                latestSaveMovieProgress()
             }
             DesktopWatchHistorySync.pushHistoryAsync(force = true)
             p?.release()
@@ -489,12 +501,9 @@ fun DesktopMoviePlayerScreen(
     // =========================================================================
     // INVISIBLE CURSOR ARCHITECTURE
     // =========================================================================
-    val invisibleCursor = remember {
-        val transparentImg = BufferedImage(1, 1, BufferedImage.TYPE_INT_ARGB)
-        Toolkit.getDefaultToolkit().createCustomCursor(transparentImg, Point(0, 0), "invisibleCursor")
-    }
+    val invisibleCursor = SharedInvisibleCursor
     val defaultCursor = remember { Cursor.getDefaultCursor() }
-    val hiddenPointerIcon = remember(invisibleCursor) { PointerIcon(invisibleCursor) }
+    val hiddenPointerIcon = remember { PointerIcon(invisibleCursor) }
 
     val isCursorHidden = areVideoControlsReady &&
         isVideoFrameReady &&
@@ -590,6 +599,18 @@ fun DesktopMoviePlayerScreen(
                         }
                         KeyEvent.VK_F -> {
                             onToggleFullscreen()
+                            true
+                        }
+                        KeyEvent.VK_M -> {
+                            p.toggleMute()
+                            true
+                        }
+                        KeyEvent.VK_UP -> {
+                            p.adjustVolume(5)
+                            true
+                        }
+                        KeyEvent.VK_DOWN -> {
+                            p.adjustVolume(-5)
                             true
                         }
                         KeyEvent.VK_ESCAPE -> {

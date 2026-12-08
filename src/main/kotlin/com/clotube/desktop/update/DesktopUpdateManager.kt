@@ -25,7 +25,7 @@ object DesktopUpdateManager {
         "https://api.github.com/repos/theagent36/Clotube-Desktop/releases/latest"
 
     // Fallback version used only when running via `.\gradlew.bat run` (where jpackage.app-version is null)
-    private const val DEV_FALLBACK_VERSION = "2.1.7"
+    private const val DEV_FALLBACK_VERSION = "2.1.8"
 
     private const val MAX_DOWNLOAD_ATTEMPTS = 5
     private const val CONNECT_TIMEOUT_SEC = 30L
@@ -72,30 +72,28 @@ object DesktopUpdateManager {
     }
 
     private fun getEmbeddedLatestRelease(version: String): CachedReleaseNoteEntry {
-        val targetVersion = if (version.isBlank() || version in listOf("2.0.9", "2.1.1", "2.1.2", "2.1.3", "2.1.4", "2.1.5", "2.1.6", "2.1.7")) "2.1.7" else version
-        val title = if (targetVersion == "2.1.7") {
-            "Clotube Desktop v2.1.7 - Bidirectional Watchlist Sync & Manual Refresh"
+        val targetVersion = if (version.isBlank() || version in listOf("2.0.9", "2.1.1", "2.1.2", "2.1.3", "2.1.4", "2.1.5", "2.1.6", "2.1.7", "2.1.8")) "2.1.8" else version
+        val title = if (targetVersion == "2.1.8") {
+            "Memory & Native Resource Stability Overhaul"
         } else {
             "What's New in Clotube v$targetVersion"
         }
 
         val body = """
-            ### Bidirectional Watchlist Sync & Cross-Device Parity
-            - **Automatic Watched Sync on Movie Completion:** Finishing a standalone movie (>= 90% watched) now immediately marks it **Watched** in the Watchlist and pushes `clotube_watchlist.json` to Google Drive with automatic OAuth token refresh, preventing stale `Watch Later` badges on Android and preventing TV episodes from colliding with movie entries.
-            - **Startup, Focus, Rescan & Shutdown Reconciliation:** Added bidirectional Watchlist synchronization on startup and manual rescan, cooldown-protected pulls on window focus, history reconciliation for already-completed movies, blocking flush on window close, and cross-device vowel-folded title matching.
+            ### Memory & Native Resource Stability
+            - **Off-Heap Skia Memory Disposal:** Properly closed native Skia `Image`, `Surface`, and `Data` allocations across `DesktopThumbnailLoader` and `DesktopCanonicalImageCache` immediately after decode and downsampling, eliminating silent off-heap RAM growth during library browsing and prefetching.
+            - **Zero OS Thread Leaks During Playback:** Replaced per-play unclosed `ScheduledExecutorService` creation in `DirectMemoryVideoPlayer` with a shared daemon thread pool and synchronized `WindowsScreenWakeLock` updates under the native lifecycle lock.
+            - **Rapid Episode-Switch Hardening:** Fixed an edge case in `DesktopSeriesDetailScreen` where rapidly clicking episodes or pressing `N` could orphan an active LibVLC player instance before teardown completed.
+            - **Windows GDI Cursor Handle Fix:** Hoisted custom invisible cursor creation in both the Movie and Series players to shared singletons, preventing native Win32 `HCURSOR` handle leaks across player mounts and fullscreen toggles.
 
-            ### Watchlist Header Refresh & Isolated Drive Pulls
-            - **Dedicated Watchlist Refresh Button:** Added a **Refresh** button beside `+ Add Title` on the Watchlist screen that pulls only `clotube/History/clotube_watchlist.json` from Google Drive without triggering library or watch-history rescans.
-            - **Stale File Recovery & Live Sync Status:** Added `404` file-ID cache recovery, offline detection, non-blocking off-Drive poster resolution, and an inline `Synced` / `Offline` feedback pill.
-
-            ### Hero Banner Framing, Auto-Updater & Playback Stability
-            - **Right-Aligned Hero Artwork & Studio Polish:** Preserved face-safe hero banner framing on **Home**, **Movies**, and **Series**, plus the **Settings → About** credit link.
-            - **Resilient 3-Tier IPv4 Updater & LibVLC Engine:** Retains the IPv4-enforced 3-tier `.msi` downloader, silent `wscript.exe` installer runner, and VLC-style `Ctrl + Scroll` subtitle scaling.
+            ### Networking & Account-Switch Hygiene
+            - **Clean Proxy & Metadata Connection Teardown:** Added proper worker executor shutdown and dead-connection cleanup in `LocalStreamServer`, plus guaranteed `HttpURLConnection.disconnect()` cleanup across all metadata resolvers.
+            - **Complete Sign-Out Cache Clearing:** Wired `DesktopGlobalSearchEngine`, `DesktopOnlineMetadataResolver`, and thumbnail URL hash caches to clear cleanly on sign-out and profile switches.
         """.trimIndent()
 
         return CachedReleaseNoteEntry(
             version = targetVersion,
-            tagName = if (targetVersion == "2.1.7") "v2.1.7" else "v$targetVersion",
+            tagName = if (targetVersion == "2.1.8") "v2.1.8" else "v$targetVersion",
             title = title,
             body = body
         )

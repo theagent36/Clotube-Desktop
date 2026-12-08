@@ -435,8 +435,6 @@ fun DesktopSeriesDetailScreen(
         }
     }
 
-    val progressSaveScope = remember { kotlinx.coroutines.CoroutineScope(Dispatchers.IO + kotlinx.coroutines.SupervisorJob()) }
-
     // 2. Periodic Progress Recording
     fun saveActiveEpisodeProgress(allowZeroOverwrite: Boolean = false) {
         val ep = activeEpisode ?: return
@@ -479,8 +477,15 @@ fun DesktopSeriesDetailScreen(
 
         val outgoing = player
         player = null
-        if (outgoing != null) {
-            pendingReleasePlayer = outgoing
+        val stalePending = pendingReleasePlayer
+        pendingReleasePlayer = outgoing
+        if (stalePending != null && stalePending !== outgoing) {
+            Thread({
+                try { stalePending.release() } catch (_: Throwable) {}
+            }, "Clotube-SeriesDetail-StaleRelease").apply {
+                isDaemon = true
+                start()
+            }
         }
 
         val requiresSync = episodeRequiresDriveSync(targetEpisode)

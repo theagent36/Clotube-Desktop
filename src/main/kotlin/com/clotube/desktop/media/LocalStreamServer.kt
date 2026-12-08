@@ -13,6 +13,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 object LocalStreamServer {
     private var server: HttpServer? = null
+    private var workerExecutor: java.util.concurrent.ExecutorService? = null
     private val shutdownHookRegistered = AtomicBoolean(false)
     var serverPort: Int = 0
         private set
@@ -22,11 +23,13 @@ object LocalStreamServer {
         if (server != null) return serverPort
         try {
             val s = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
-            s.executor = Executors.newCachedThreadPool { runnable ->
+            val executor = Executors.newCachedThreadPool { runnable ->
                 Thread(runnable, "LocalStreamServer-Worker").apply {
                     isDaemon = true
                 }
             }
+            workerExecutor = executor
+            s.executor = executor
             s.createContext("/stream") { exchange ->
                 handleStream(exchange)
             }
@@ -46,6 +49,8 @@ object LocalStreamServer {
             println("[LocalStreamServer] Listening on http://127.0.0.1:$serverPort")
             return serverPort
         } catch (e: Exception) {
+            workerExecutor?.shutdownNow()
+            workerExecutor = null
             System.err.println("[LocalStreamServer] Failed to start: ${e.message}")
             return 0
         }
@@ -56,6 +61,8 @@ object LocalStreamServer {
         try {
             val activeServer = server ?: return
             activeServer.stop(0)
+            workerExecutor?.shutdownNow()
+            workerExecutor = null
             server = null
             serverPort = 0
             println("[LocalStreamServer] Stopped successfully.")
@@ -97,7 +104,12 @@ object LocalStreamServer {
                 instanceFollowRedirects = false
             }
 
-            val status = conn.responseCode
+            val status = try {
+                conn.responseCode
+            } catch (e: Exception) {
+                try { conn.disconnect() } catch (_: Exception) {}
+                throw e
+            }
             if (status in listOf(301, 302, 303, 307, 308) && redirectCount < 5) {
                 val newLocation = conn.getHeaderField("Location")
                 conn.disconnect()
@@ -211,18 +223,27 @@ object LocalStreamServer {
 
                     var reconnected = false
                     for (attempt in 1..20) {
+                        if (server == null || Thread.currentThread().isInterrupted) break
+                        var retryConn: HttpURLConnection? = null
                         try {
                             Thread.sleep(1500L)
-                            val retryConn = openDriveConnection(fileId, retryToken, resumeRange, exchange.requestMethod)
+                            retryConn = openDriveConnection(fileId, retryToken, resumeRange, exchange.requestMethod)
                             if (retryConn.responseCode in 200..299) {
-                                currentInput = retryConn.inputStream
+                                val nextInput = retryConn.inputStream
+                                try { conn?.disconnect() } catch (_: Exception) {}
+                                currentInput = nextInput
                                 conn = retryConn
+                                retryConn = null
                                 reconnected = true
                                 break
-                            } else {
-                                retryConn.disconnect()
                             }
-                        } catch (_: Exception) {}
+                        } catch (_: InterruptedException) {
+                            Thread.currentThread().interrupt()
+                            break
+                        } catch (_: Exception) {
+                        } finally {
+                            try { retryConn?.disconnect() } catch (_: Exception) {}
+                        }
                     }
                     if (!reconnected) break
                 }

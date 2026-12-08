@@ -408,24 +408,27 @@ object DesktopCanonicalImageCache {
     private fun decodeBytesSafely(bytes: ByteArray?, maxDimension: Int): ImageBitmap? {
         if (bytes == null || bytes.isEmpty()) return null
         return try {
-            val originalImage = SkiaImage.makeFromEncoded(bytes)
-            val origW = originalImage.width
-            val origH = originalImage.height
-            val finalImage = if (origW > maxDimension || origH > maxDimension) {
-                val scale = min(maxDimension.toFloat() / origW, maxDimension.toFloat() / origH)
-                val targetW = (origW * scale).toInt().coerceAtLeast(1)
-                val targetH = (origH * scale).toInt().coerceAtLeast(1)
-                val surface = Surface.makeRasterN32Premul(targetW, targetH)
-                surface.canvas.drawImageRect(
-                    originalImage,
-                    Rect.makeWH(origW.toFloat(), origH.toFloat()),
-                    Rect.makeWH(targetW.toFloat(), targetH.toFloat())
-                )
-                surface.makeImageSnapshot()
-            } else {
-                originalImage
+            SkiaImage.makeFromEncoded(bytes).use { originalImage ->
+                val origW = originalImage.width
+                val origH = originalImage.height
+                if (origW > maxDimension || origH > maxDimension) {
+                    val scale = min(maxDimension.toFloat() / origW, maxDimension.toFloat() / origH)
+                    val targetW = (origW * scale).toInt().coerceAtLeast(1)
+                    val targetH = (origH * scale).toInt().coerceAtLeast(1)
+                    Surface.makeRasterN32Premul(targetW, targetH).use { surface ->
+                        surface.canvas.drawImageRect(
+                            originalImage,
+                            Rect.makeWH(origW.toFloat(), origH.toFloat()),
+                            Rect.makeWH(targetW.toFloat(), targetH.toFloat())
+                        )
+                        surface.makeImageSnapshot().use { resizedImage ->
+                            resizedImage.toComposeImageBitmap()
+                        }
+                    }
+                } else {
+                    originalImage.toComposeImageBitmap()
+                }
             }
-            finalImage.toComposeImageBitmap()
         } catch (_: Throwable) {
             null
         }

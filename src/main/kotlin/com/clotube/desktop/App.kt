@@ -9,6 +9,7 @@ import androidx.compose.ui.Modifier
 import com.clotube.desktop.auth.DesktopAuthManager
 import com.clotube.desktop.data.DesktopContinueWatchingSnapshotStore
 import com.clotube.desktop.data.DesktopDriveScanner
+import com.clotube.desktop.data.DesktopGlobalSearchEngine
 import com.clotube.desktop.data.DesktopLibraryCache
 import com.clotube.desktop.data.DesktopOnlineMetadataResolver
 import com.clotube.desktop.data.DesktopThumbnailPrefetcher
@@ -101,10 +102,11 @@ fun App(
     // If blank/unreachable posters or outdated classifications (e.g. Deadpool & Wolverine), re-resolve via IMDb/TMDB
     LaunchedEffect(activeEmail, movies.isNotEmpty()) {
         val email = activeEmail
-        if (email.isNotBlank() && movies.isNotEmpty() && DesktopNetworkMonitor.isOnline.value) {
-            withContext(Dispatchers.IO) {
-                var cacheModified = false
-                val updatedMovies = movies.map { movie ->
+        val initialMoviesSnapshot = movies
+        if (email.isNotBlank() && initialMoviesSnapshot.isNotEmpty() && DesktopNetworkMonitor.isOnline.value) {
+            val enrichedById = withContext(Dispatchers.IO) {
+                val updates = mutableMapOf<String, DesktopMediaItem>()
+                for (movie in initialMoviesSnapshot) {
                     val poster = movie.thumbnailUrl ?: ""
                     val needsPosterRecheck = poster.isBlank() || (poster.contains("m.media-amazon.com") && !DesktopOnlineMetadataResolver.isPosterUrlReachable(poster))
                     val titleLower = movie.title.lowercase()
@@ -113,8 +115,9 @@ fun App(
                             (movie.language.equals("Hindi", ignoreCase = true) && (titleLower.contains("deadpool") || titleLower.contains("dune") || titleLower.contains("top gun"))) ||
                             (movie.language.equals("Bengali", ignoreCase = true) && titleLower.contains("deadpool")) ||
                             (movie.language.equals("English", ignoreCase = true) && DesktopOnlineMetadataResolver.deduceLanguageFromTitle(movie.title) != "English")
+                    val needsGenreRefresh = DesktopOnlineMetadataResolver.isGenericGenre(movie.genre)
 
-                    if (needsPosterRecheck || isPotentiallyMisclassified) {
+                    if (needsPosterRecheck || isPotentiallyMisclassified || needsGenreRefresh) {
                         if (needsPosterRecheck) {
                             invalidateFailedUrl(poster)
                         }
@@ -138,38 +141,51 @@ fun App(
                             newYear = meta.releaseYear
                             changed = true
                         }
-                        if (meta.genre.isNotBlank() && movie.genre == "Drama • Cinema") {
+                        if (meta.genre.isNotBlank() && !DesktopOnlineMetadataResolver.isGenericGenre(meta.genre) && DesktopOnlineMetadataResolver.isGenericGenre(movie.genre)) {
                             newGenre = meta.genre
                             changed = true
                         }
-                        if (meta.language.isNotBlank() && meta.language != movie.language) {
+                        if (isPotentiallyMisclassified && meta.language.isNotBlank() && meta.language != movie.language) {
                             newLanguage = meta.language
                             changed = true
                         }
 
                         if (changed) {
-                            cacheModified = true
-                            movie.copy(
+                            updates[movie.id] = movie.copy(
                                 title = newTitle,
                                 releaseYear = newYear,
                                 genre = newGenre,
                                 thumbnailUrl = newPoster,
                                 language = newLanguage
                             )
-                        } else {
-                            movie
                         }
-                    } else {
-                        movie
                     }
                 }
-                if (cacheModified) {
-                    movies = updatedMovies
-                    registerCatalogOfficialArtwork(updatedMovies, series)
-                    HeroSlotStateMachine.onCatalogFeaturedAvailable(
-                        selectFeaturedCatalogItem(updatedMovies, series)
-                    )
-                    DesktopLibraryCache.save(email, updatedMovies, series)
+                updates
+            }
+            if (enrichedById.isNotEmpty() && activeEmail.equals(email, ignoreCase = true)) {
+                val mergedMovies = movies.map { current ->
+                    val resolved = enrichedById[current.id]
+                    if (resolved != null) {
+                        current.copy(
+                            title = resolved.title,
+                            releaseYear = resolved.releaseYear,
+                            genre = resolved.genre,
+                            thumbnailUrl = resolved.thumbnailUrl,
+                            language = resolved.language
+                        )
+                    } else {
+                        current
+                    }
+                }
+                val latestSeries = series
+                movies = mergedMovies
+                registerCatalogOfficialArtwork(mergedMovies, latestSeries)
+                HeroSlotStateMachine.onCatalogFeaturedAvailable(
+                    selectFeaturedCatalogItem(mergedMovies, latestSeries)
+                )
+                withContext(Dispatchers.IO) {
+                    DesktopLibraryCache.save(email, mergedMovies, latestSeries)
                 }
             }
         }
@@ -359,6 +375,8 @@ fun App(
                             val newState = DesktopAuthManager.startDesktopOAuthFlow()
                             clearThumbnailMemoryCache()
                             DesktopCanonicalImageCache.clearMemory()
+                            DesktopGlobalSearchEngine.clearCache()
+                            DesktopOnlineMetadataResolver.clearCache()
                             DesktopContinueWatchingSnapshotStore.clearMemoryForProfileSwitch()
                             HeroSlotStateMachine.resetForProfileSwitch(newState.userEmail)
                             authState = newState
@@ -368,6 +386,8 @@ fun App(
                     onSelectProfile = { selectedEmail ->
                         clearThumbnailMemoryCache()
                         DesktopCanonicalImageCache.clearMemory()
+                        DesktopGlobalSearchEngine.clearCache()
+                        DesktopOnlineMetadataResolver.clearCache()
                         DesktopContinueWatchingSnapshotStore.clearMemoryForProfileSwitch()
                         HeroSlotStateMachine.resetForProfileSwitch(selectedEmail)
                         val switchedState = DesktopAuthManager.switchProfile(selectedEmail)
@@ -379,6 +399,8 @@ fun App(
                             val newState = DesktopAuthManager.startDesktopOAuthFlow()
                             clearThumbnailMemoryCache()
                             DesktopCanonicalImageCache.clearMemory()
+                            DesktopGlobalSearchEngine.clearCache()
+                            DesktopOnlineMetadataResolver.clearCache()
                             DesktopContinueWatchingSnapshotStore.clearMemoryForProfileSwitch()
                             HeroSlotStateMachine.resetForProfileSwitch(newState.userEmail)
                             authState = newState
@@ -436,6 +458,8 @@ fun App(
                             DesktopContinueWatchingSnapshotStore.clearMemoryForProfileSwitch(activeEmail)
                             HeroSlotStateMachine.resetForProfileSwitch("")
                             DesktopCanonicalImageCache.clearMemory()
+                            DesktopGlobalSearchEngine.clearCache()
+                            DesktopOnlineMetadataResolver.clearCache()
                             DesktopWatchHistorySync.invalidateCache()
                             clearThumbnailMemoryCache()
                             DesktopLibraryCache.clearMemory(activeEmail)
@@ -526,13 +550,29 @@ private fun mergeLibraryItems(
     val freshById = fresh.associateBy { it.id }
     val updatedExisting = current.map { existing ->
         val incoming = freshById[existing.id]
-        if (incoming != null &&
-            DesktopCanonicalImageCache.classifyProvenance(incoming.thumbnailUrl) == ArtworkProvenance.OFFICIAL_CATALOG &&
-            incoming.thumbnailUrl != existing.thumbnailUrl
-        ) {
-            incoming
-        } else {
+        if (incoming == null) {
             existing
+        } else {
+            val shouldUpdateThumb = DesktopCanonicalImageCache.classifyProvenance(incoming.thumbnailUrl) == ArtworkProvenance.OFFICIAL_CATALOG &&
+                incoming.thumbnailUrl != existing.thumbnailUrl
+            val shouldUpdateGenre = incoming.genre.isNotBlank() &&
+                incoming.genre != existing.genre &&
+                !(existing.isSeries && incoming.genre.equals("Series", ignoreCase = true) && existing.genre.isNotBlank()) &&
+                (!DesktopOnlineMetadataResolver.isGenericGenre(incoming.genre) || DesktopOnlineMetadataResolver.isGenericGenre(existing.genre))
+            when {
+                shouldUpdateThumb && shouldUpdateGenre -> incoming
+                shouldUpdateThumb -> incoming.copy(
+                    genre = if (!DesktopOnlineMetadataResolver.isGenericGenre(existing.genre) &&
+                        DesktopOnlineMetadataResolver.isGenericGenre(incoming.genre)
+                    ) {
+                        existing.genre
+                    } else {
+                        incoming.genre.ifBlank { existing.genre }
+                    }
+                )
+                shouldUpdateGenre -> existing.copy(genre = incoming.genre)
+                else -> existing
+            }
         }
     }
     val newAdditions = fresh.filterNot { currentById.containsKey(it.id) }

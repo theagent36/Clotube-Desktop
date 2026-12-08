@@ -144,7 +144,9 @@ class DirectMemoryVideoPlayer(
         get() = isReleased.get()
     private val hasAppliedPreferences = AtomicBoolean(false)
     private val hasAppliedInitialSeek = AtomicBoolean(false)
-    private val asyncExecutor = Executors.newSingleThreadScheduledExecutor()
+    private val asyncExecutor = Executors.newScheduledThreadPool(2) { r ->
+        Thread(r, "Clotube-VLC-Async").apply { isDaemon = true }
+    }
 
     private val pendingSubtitleScalePercent = java.util.concurrent.atomic.AtomicInteger(currentSubtitleScalePercent)
     private var pendingScaleFuture: java.util.concurrent.ScheduledFuture<*>? = null
@@ -154,7 +156,9 @@ class DirectMemoryVideoPlayer(
 
     private fun updatePlayingState(playing: Boolean) {
         isPlaying = playing
-        WindowsScreenWakeLock.setPlaybackActive(this, playing && !isDisposed)
+        synchronized(nativeLifecycleLock) {
+            WindowsScreenWakeLock.setPlaybackActive(this, playing && !isReleased.get())
+        }
     }
 
     private fun checkAndApplyInitialSeek(mp: MediaPlayer) {
@@ -349,9 +353,13 @@ class DirectMemoryVideoPlayer(
                 } catch (_: Throwable) {}
 
                 if (hasAppliedPreferences.compareAndSet(false, true)) {
-                    Executors.newSingleThreadScheduledExecutor().schedule({
-                        DesktopTrackPreferences.applyStickyPreferences(mp)
-                    }, 400, TimeUnit.MILLISECONDS)
+                    try {
+                        asyncExecutor.schedule({
+                            if (!isDisposed) {
+                                DesktopTrackPreferences.applyStickyPreferences(mp)
+                            }
+                        }, 400, TimeUnit.MILLISECONDS)
+                    } catch (_: Throwable) {}
                 }
 
                 LibVlcLiveSubScale.applyLiveScale(mp, currentSubtitleScalePercent)
@@ -533,6 +541,22 @@ class DirectMemoryVideoPlayer(
         } catch (_: Throwable) {}
     }
 
+    fun toggleMute() {
+        if (isDisposed) return
+        if (isMuted || volume == 0) {
+            setMuted(false)
+            if (volume == 0) setVolumeLevel(100)
+        } else {
+            setMuted(true)
+        }
+    }
+
+    fun adjustVolume(delta: Int) {
+        if (isDisposed) return
+        val nextVol = ((if (isMuted) 0 else volume) + delta).coerceIn(0, 100)
+        setVolumeLevel(nextVol)
+    }
+
     fun setVolumeLevel(vol: Int) {
         if (isDisposed) return
         volume = vol.coerceIn(0, 100)
@@ -677,7 +701,12 @@ class DirectMemoryVideoPlayer(
 
     fun release() {
         if (!isReleased.compareAndSet(false, true)) return
-        WindowsScreenWakeLock.setPlaybackActive(this, false)
+        synchronized(nativeLifecycleLock) {
+            WindowsScreenWakeLock.setPlaybackActive(this, false)
+        }
+        synchronized(frameLock) {
+            currentFrame = null
+        }
         pendingScaleFuture?.cancel(false)
         subScaleExecutor.shutdownNow()
         asyncExecutor.shutdownNow()
