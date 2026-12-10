@@ -366,6 +366,7 @@ private fun DesktopSeriesPlayerContent(
         }
     }
     var isScrubbing by remember(currentEpisode.id) { mutableStateOf(false) }
+    var showRemainingTime by remember { mutableStateOf(false) }
     var scrubFraction by remember(currentEpisode.id) { mutableFloatStateOf(0f) }
     var playNextDismissed by remember(currentEpisode.id) { mutableStateOf(false) }
     var optimisticSeekMs by remember(currentEpisode.id) { mutableLongStateOf(-1L) }
@@ -412,19 +413,12 @@ private fun DesktopSeriesPlayerContent(
     val effectiveTotalDurationMs: () -> Long = {
         val p = player
         when {
-            p != null && p.totalDurationMs > 0L -> p.totalDurationMs
+            p != null && isPlayerSynced && p.totalDurationMs > 0L -> p.totalDurationMs
             initialDurationMs > 0L -> initialDurationMs
             currentEpisode.durationMs > 0L -> currentEpisode.durationMs
             else -> 0L
         }
     }
-
-    val rawFraction = if (areControlsReady && effectiveTotalDurationMs() > 0L) {
-        (effectiveCurrentTimeMs().toFloat() / effectiveTotalDurationMs().toFloat()).coerceIn(0f, 1f)
-    } else {
-        0f
-    }
-    val displayFraction = if (isScrubbing) scrubFraction else rawFraction
 
     var currentSubtitleId by remember(player) { mutableIntStateOf(-1) }
     var currentAudioId by remember(player) { mutableIntStateOf(-1) }
@@ -624,34 +618,7 @@ private fun DesktopSeriesPlayerContent(
         }
     }
 
-    // Periodic progress reporting every 5 seconds while actively playing
-    LaunchedEffect(player, isPlayerSynced, isVideoFrameReady, onProgressUpdate) {
-        val p = player ?: return@LaunchedEffect
-        while (true) {
-            delay(5000L)
-            if (isVideoFrameReady && isPlayerSynced && p.isPlaying && p.currentTimeMs > 0L) {
-                onProgressUpdate?.invoke(p.currentTimeMs)
-            }
-        }
-    }
-
-    // Report progress when playback pauses
-    LaunchedEffect(player?.isPlaying, isPlayerSynced, isVideoFrameReady) {
-        val p = player ?: return@LaunchedEffect
-        if (isVideoFrameReady && isPlayerSynced && !p.isPlaying && p.currentTimeMs > 0L) {
-            onProgressUpdate?.invoke(p.currentTimeMs)
-        }
-    }
-
-    // Report progress on player teardown/navigation
-    DisposableEffect(player, isPlayerSynced, isVideoFrameReady) {
-        val p = player
-        onDispose {
-            if (p != null && isVideoFrameReady && isPlayerSynced && p.currentTimeMs > 0L) {
-                onProgressUpdate?.invoke(p.currentTimeMs)
-            }
-        }
-    }
+    val latestOnProgressUpdate by rememberUpdatedState(onProgressUpdate)
 
     DisposableEffect(player, areControlsReady, isFullscreen, activePopup, hasNextEpisode, hasPreviousEpisode, seekStepMs) {
         val dispatcher = KeyEventDispatcher { e ->
@@ -679,7 +646,7 @@ private fun DesktopSeriesPlayerContent(
                                 optimisticSeekMs = newTime
                                 seekFeedbackDirection = SeriesSeekFeedbackDirection.REWIND
                                 seekFeedbackTrigger++
-                                onProgressUpdate?.invoke(newTime)
+                                latestOnProgressUpdate?.invoke(newTime)
                             }
                             true
                         }
@@ -691,7 +658,7 @@ private fun DesktopSeriesPlayerContent(
                                 optimisticSeekMs = newTime
                                 seekFeedbackDirection = SeriesSeekFeedbackDirection.FORWARD
                                 seekFeedbackTrigger++
-                                onProgressUpdate?.invoke(newTime)
+                                latestOnProgressUpdate?.invoke(newTime)
                             }
                             true
                         }
@@ -968,6 +935,8 @@ private fun DesktopSeriesPlayerContent(
                         isPlayerSynced = isPlayerSynced,
                         timeMsProvider = effectiveCurrentTimeMs,
                         durationMsProvider = effectiveTotalDurationMs,
+                        showRemainingTime = showRemainingTime,
+                        onToggleRemainingTime = { showRemainingTime = !showRemainingTime },
                         onScrubbingStateChange = { isScrubbing = it },
                         onSeek = { targetMs ->
                             if (isPlayerSynced) {
@@ -1484,54 +1453,84 @@ private fun SeriesMenuOptionItem(
 
 @Composable
 private fun IsolatedSeriesPlayerTimecode(
+    player: DirectMemoryVideoPlayer? = null,
+    currentEpisodeId: String = "",
     timeMsProvider: () -> Long,
     durationMsProvider: () -> Long,
+    showRemainingTime: Boolean,
+    onToggleRemainingTime: () -> Unit,
     formatTime: (Long) -> String,
     modifier: Modifier = Modifier
 ) {
-    val quantizedTick by remember {
-        derivedStateOf { timeMsProvider().coerceAtLeast(0L) / 250L }
+    val latestTimeMsProvider by rememberUpdatedState(timeMsProvider)
+    val latestDurationMsProvider by rememberUpdatedState(durationMsProvider)
+    val latestFormatTime by rememberUpdatedState(formatTime)
+
+    val quantizedTick by remember(currentEpisodeId, player) {
+        derivedStateOf { latestTimeMsProvider().coerceAtLeast(0L) / 250L }
     }
-    val formattedCurrent by remember {
-        derivedStateOf {
-            val currentMs = quantizedTick * 250L
-            formatTime(currentMs)
-        }
+    val displayCurrentMs by remember(currentEpisodeId, player) {
+        derivedStateOf { quantizedTick * 250L }
     }
-    val formattedTotal by remember {
+    val displayDurationMs by remember(currentEpisodeId, player) {
+        derivedStateOf { latestDurationMsProvider().coerceAtLeast(0L) }
+    }
+    val formattedCurrent by remember(currentEpisodeId, player) {
+        derivedStateOf { latestFormatTime(displayCurrentMs) }
+    }
+    val formattedRightSide by remember(currentEpisodeId, player, showRemainingTime) {
         derivedStateOf {
-            val totalMs = durationMsProvider().coerceAtLeast(0L)
-            formatTime(totalMs)
+            if (showRemainingTime && displayDurationMs > 0L) {
+                val remainingMs = (displayDurationMs - displayCurrentMs).coerceAtLeast(0L)
+                "-${latestFormatTime(remainingMs)}"
+            } else {
+                latestFormatTime(displayDurationMs)
+            }
         }
     }
 
+    val hoverInteraction = remember { MutableInteractionSource() }
+    val isHovered by hoverInteraction.collectIsHoveredAsState()
+    val timecodeStyle = LocalTextStyle.current.copy(fontFeatureSettings = "tnum")
+
     Row(
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(4.dp),
         modifier = modifier
+            .clip(RoundedCornerShape(6.dp))
+            .background(if (isHovered) Color(0x1FFFFFFF) else Color.Transparent)
+            .pointerHoverIcon(PointerIcon.Hand)
+            .clickable(
+                interactionSource = hoverInteraction,
+                indication = null,
+                onClick = onToggleRemainingTime
+            )
+            .padding(horizontal = 6.dp, vertical = 3.dp)
     ) {
         Text(
             text = formattedCurrent,
             color = Color(0xFFE2E8F0),
             fontSize = 12.sp,
             fontFamily = FontFamily.Monospace,
-            fontWeight = FontWeight.SemiBold,
+            fontWeight = FontWeight.Medium,
+            style = timecodeStyle,
             maxLines = 1
         )
         Text(
-            text = "/",
-            color = Color(0xFF475569),
-            fontSize = 12.sp,
-            fontFamily = FontFamily.Monospace,
-            fontWeight = FontWeight.Normal,
-            maxLines = 1
-        )
-        Text(
-            text = formattedTotal,
+            text = " / ",
             color = Color(0xFF64748B),
             fontSize = 12.sp,
             fontFamily = FontFamily.Monospace,
             fontWeight = FontWeight.Medium,
+            style = timecodeStyle,
+            maxLines = 1
+        )
+        Text(
+            text = formattedRightSide,
+            color = if (showRemainingTime) Color(0xFF93C5FD) else Color(0xFFCBD5E1),
+            fontSize = 12.sp,
+            fontFamily = FontFamily.Monospace,
+            fontWeight = FontWeight.Medium,
+            style = timecodeStyle,
             maxLines = 1
         )
     }
@@ -1556,11 +1555,18 @@ private fun IsolatedPlayerScrubber(
 
     val synced = isPlayerSynced && (player == null || player.boundMediaId.isEmpty() || currentEpisodeId.isEmpty() || player.boundMediaId == currentEpisodeId)
 
-    val playbackProgress by remember(synced) {
+    val latestPlayer by rememberUpdatedState(player)
+    val latestSynced by rememberUpdatedState(synced)
+    val latestTimeMsProvider by rememberUpdatedState(timeMsProvider)
+    val latestDurationMsProvider by rememberUpdatedState(durationMsProvider)
+    val latestOnScrubbingStateChange by rememberUpdatedState(onScrubbingStateChange)
+    val latestOnSeek by rememberUpdatedState(onSeek)
+
+    val playbackProgress by remember(synced, currentEpisodeId, player) {
         derivedStateOf {
             if (!synced) return@derivedStateOf 0f
-            val quantizedMs = (timeMsProvider().coerceAtLeast(0L) / 250L) * 250L
-            val totalMs = durationMsProvider()
+            val quantizedMs = (latestTimeMsProvider().coerceAtLeast(0L) / 250L) * 250L
+            val totalMs = latestDurationMsProvider()
             if (totalMs > 0L) (quantizedMs.toFloat() / totalMs.toFloat()).coerceIn(0f, 1f) else 0f
         }
     }
@@ -1586,20 +1592,24 @@ private fun IsolatedPlayerScrubber(
     val onValueChange: (Float) -> Unit = { fraction ->
         isScrubbing = true
         scrubProgress = fraction
-        onScrubbingStateChange?.invoke(true)
+        latestOnScrubbingStateChange?.invoke(true)
     }
 
     val onValueChangeFinished: () -> Unit = {
-        if (synced) {
-            val totalDur = durationMsProvider()
+        if (latestSynced) {
+            val totalDur = latestDurationMsProvider()
             if (totalDur > 0L) {
                 val targetMs = (scrubProgress * totalDur).toLong()
-                if (onSeek != null) onSeek(targetMs) else player?.seekToTime(targetMs)
+                val seekHandler = latestOnSeek
+                if (seekHandler != null) seekHandler(targetMs) else latestPlayer?.seekToTime(targetMs)
             }
         }
         isScrubbing = false
-        onScrubbingStateChange?.invoke(false)
+        latestOnScrubbingStateChange?.invoke(false)
     }
+
+    val latestOnValueChange by rememberUpdatedState(onValueChange)
+    val latestOnValueChangeFinished by rememberUpdatedState(onValueChangeFinished)
 
     BoxWithConstraints(
         modifier = modifier
@@ -1608,13 +1618,13 @@ private fun IsolatedPlayerScrubber(
     ) {
         val containerWidthPx = with(density) { maxWidth.toPx() }
         val thumbRadiusPx = with(density) { (thumbSize / 2).toPx() }
-        val isSeekable = synced && durationMsProvider() > 0L
+        val isSeekable = synced && latestDurationMsProvider() > 0L
 
         Box(
             modifier = Modifier
                 .fillMaxSize()
                 .pointerHoverIcon(if (isSeekable) PointerIcon.Hand else PointerIcon.Default)
-                .pointerInput(isSeekable) {
+                .pointerInput(isSeekable, currentEpisodeId, player) {
                     if (!isSeekable) return@pointerInput
                     awaitPointerEventScope {
                         while (true) {
@@ -1632,34 +1642,34 @@ private fun IsolatedPlayerScrubber(
                         }
                     }
                 }
-                .pointerInput(isSeekable) {
+                .pointerInput(isSeekable, currentEpisodeId, player) {
                     if (!isSeekable) return@pointerInput
                     detectTapGestures(
                         onPress = { offset ->
                             val frac = (offset.x / size.width.toFloat()).coerceIn(0f, 1f)
-                            onValueChange(frac)
+                            latestOnValueChange(frac)
                             val released = tryAwaitRelease()
                             if (released) {
-                                onValueChangeFinished()
+                                latestOnValueChangeFinished()
                             }
                         }
                     )
                 }
-                .pointerInput(isSeekable) {
+                .pointerInput(isSeekable, currentEpisodeId, player) {
                     if (!isSeekable) return@pointerInput
                     detectDragGestures(
                         onDragStart = { offset ->
                             val frac = (offset.x / size.width.toFloat()).coerceIn(0f, 1f)
-                            onValueChange(frac)
+                            latestOnValueChange(frac)
                         },
                         onDrag = { change, _ ->
                             change.consume()
                             val frac = (change.position.x / size.width.toFloat()).coerceIn(0f, 1f)
                             hoverFraction = frac
-                            onValueChange(frac)
+                            latestOnValueChange(frac)
                         },
-                        onDragEnd = { onValueChangeFinished() },
-                        onDragCancel = { onValueChangeFinished() }
+                        onDragEnd = { latestOnValueChangeFinished() },
+                        onDragCancel = { latestOnValueChangeFinished() }
                     )
                 },
             contentAlignment = Alignment.CenterStart
@@ -1714,9 +1724,9 @@ private fun IsolatedPlayerScrubber(
             )
 
             // Floating Magnetic Timecode Tooltip Bubble (High-contrast glass)
-            if ((isTimelineHovered || isScrubbing) && durationMsProvider() > 0L) {
+            if ((isTimelineHovered || isScrubbing) && latestDurationMsProvider() > 0L) {
                 val previewFraction = if (isScrubbing) currentFraction else hoverFraction
-                val previewTimeMs = (previewFraction * durationMsProvider()).toLong()
+                val previewTimeMs = (previewFraction * latestDurationMsProvider()).toLong()
                 val tooltipWidthPx = with(density) { 62.dp.toPx() }
                 val tooltipOffsetXPx = (previewFraction * containerWidthPx) - (tooltipWidthPx / 2f)
 
@@ -1753,6 +1763,8 @@ private fun SeriesBottomTransportBar(
     isPlayerSynced: Boolean = true,
     timeMsProvider: () -> Long,
     durationMsProvider: () -> Long,
+    showRemainingTime: Boolean,
+    onToggleRemainingTime: () -> Unit,
     onScrubbingStateChange: (Boolean) -> Unit,
     onSeek: (Long) -> Unit,
     isFullscreen: Boolean,
@@ -1926,8 +1938,12 @@ private fun SeriesBottomTransportBar(
                 Spacer(modifier = Modifier.width(4.dp))
 
                 IsolatedSeriesPlayerTimecode(
+                    player = player,
+                    currentEpisodeId = currentEpisodeId,
                     timeMsProvider = timeMsProvider,
                     durationMsProvider = durationMsProvider,
+                    showRemainingTime = showRemainingTime,
+                    onToggleRemainingTime = onToggleRemainingTime,
                     formatTime = ::formatDuration
                 )
             }

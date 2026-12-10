@@ -93,6 +93,26 @@ fun invalidateFailedUrl(url: String?) {
 }
 
 /**
+ * Invalidates failed state, memory entries (including prefixed keys), and disk cache files for [url].
+ */
+fun invalidateThumbnailCache(url: String?) {
+    if (url.isNullOrBlank()) return
+    invalidateFailedUrl(url)
+    ThumbnailSize.entries.forEach { size ->
+        val sizedSuffix = "_${url}_${size.name}"
+        synchronized(thumbnailMemoryCache) {
+            val keysToRemove = thumbnailMemoryCache.keys.filter { it.endsWith(sizedSuffix) }
+            keysToRemove.forEach { thumbnailMemoryCache.remove(it) }
+        }
+        failedUrlCache.removeAll { it.endsWith(sizedSuffix) }
+        runCatching {
+            val file = getDiskCacheFile(url, size)
+            if (file.exists()) file.delete()
+        }
+    }
+}
+
+/**
  * Checks whether a thumbnail is already stored in the local SSD disk cache.
  */
 fun isThumbnailCachedOnDisk(url: String?, size: ThumbnailSize = ThumbnailSize.CARD): Boolean {
@@ -167,14 +187,6 @@ fun downloadToDiskSilently(
         if (jpegBytes != null) {
             val targetFile = getDiskCacheFile(targetUrl, size)
             targetFile.writeBytes(jpegBytes)
-
-            // Cross-key cache: link both keys to this file so fallbacks resolve instantly
-            if (!primaryUrl.isNullOrBlank() && primaryUrl != targetUrl) {
-                getDiskCacheFile(primaryUrl, size).writeBytes(jpegBytes)
-            }
-            if (!fallbackUrl.isNullOrBlank() && fallbackUrl != targetUrl) {
-                getDiskCacheFile(fallbackUrl, size).writeBytes(jpegBytes)
-            }
         }
     } catch (_: Exception) {
         markUrlFailed("${targetUrl}_${size.name}")
@@ -193,10 +205,15 @@ fun rememberThumbnailBitmap(
     fallbackUrl: String? = null,
     accessToken: String = "",
     userEmail: String = "",
-    size: ThumbnailSize = ThumbnailSize.CARD
+    size: ThumbnailSize = ThumbnailSize.CARD,
+    cacheKeyPrefix: String = ""
 ): ImageBitmap? {
     val effectiveUrl = primaryUrl?.ifBlank { null } ?: fallbackUrl?.ifBlank { null } ?: return null
-    val effectiveKey = "${effectiveUrl}_${size.name}"
+    val effectiveKey = if (cacheKeyPrefix.isNotBlank()) {
+        "${cacheKeyPrefix}_${effectiveUrl}_${size.name}"
+    } else {
+        "${effectiveUrl}_${size.name}"
+    }
 
     // Schedule one-time startup maintenance
     if (isEvictionScheduled.compareAndSet(false, true)) {
@@ -340,18 +357,9 @@ private fun fetchAndProcessImage(
         // Asynchronous disk write: Return to UI immediately without waiting for disk I/O
         if (jpegBytes != null) {
             thumbnailIoScope.launch {
-                fun writeCache(url: String) {
-                    try {
-                        getDiskCacheFile(url, size).writeBytes(jpegBytes)
-                    } catch (_: Exception) {}
-                }
-                writeCache(downloadUrl)
-                if (!primaryUrl.isNullOrBlank() && primaryUrl != downloadUrl) {
-                    writeCache(primaryUrl)
-                }
-                if (!fallbackUrl.isNullOrBlank() && fallbackUrl != downloadUrl) {
-                    writeCache(fallbackUrl)
-                }
+                try {
+                    getDiskCacheFile(downloadUrl, size).writeBytes(jpegBytes)
+                } catch (_: Exception) {}
             }
         }
 

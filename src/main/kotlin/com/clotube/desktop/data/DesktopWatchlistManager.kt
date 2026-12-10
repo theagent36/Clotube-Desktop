@@ -17,6 +17,9 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.io.IOException
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 
@@ -72,7 +75,8 @@ data class WatchlistEntry(
     val genre: String = "",
     val addedAt: Long = System.currentTimeMillis(),
     val updatedAt: Long = System.currentTimeMillis(),
-    val isDeleted: Boolean = false
+    val isDeleted: Boolean = false,
+    val providerAliases: List<String> = emptyList()
 )
 
 data class WatchlistEnvelope(
@@ -84,7 +88,11 @@ data class WatchlistEnvelope(
 object DesktopWatchlistManager {
     private val gson = GsonBuilder().setPrettyPrinting().create()
     private val memoryCache = ConcurrentHashMap<String, MutableList<WatchlistEntry>>()
+    private val profileLocks = ConcurrentHashMap<String, Any>()
     private val attemptedPosterKeys = ConcurrentHashMap.newKeySet<String>()
+
+    private fun getProfileLock(email: String): Any =
+        profileLocks.computeIfAbsent(DesktopProfileManager.sanitizeEmail(email)) { Any() }
 
     private val UUID_REGEX = Regex("^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
 
@@ -116,19 +124,80 @@ object DesktopWatchlistManager {
             .replace("ii", "i")
     }
 
-    private fun entriesMatchCrossDevice(a: WatchlistEntry, b: WatchlistEntry): Boolean {
-        if (a.id == b.id) return true
-        if (!b.driveId.isNullOrBlank() &&
-            (a.driveId == b.driveId || a.id == b.driveId || a.externalId == b.driveId)
-        ) {
-            return true
+    private fun collectEntryCanonicalKeys(entry: WatchlistEntry): Set<String> {
+        val keys = LinkedHashSet<String>()
+        fun addAlias(raw: String?) {
+            val trimmed = raw?.trim().orEmpty()
+            if (trimmed.isBlank()) return
+            keys.add(trimmed)
+            if (trimmed.startsWith("tt")) {
+                keys.add("imdb_$trimmed")
+                keys.add("cinemeta_$trimmed")
+            } else if (trimmed.startsWith("imdb_tt")) {
+                keys.add(trimmed.removePrefix("imdb_"))
+            } else if (trimmed.startsWith("cinemeta_tt")) {
+                keys.add(trimmed.removePrefix("cinemeta_"))
+            }
         }
-        if (!b.externalId.isNullOrBlank() &&
-            (a.externalId == b.externalId || a.driveId == b.externalId || a.id == b.externalId)
-        ) {
-            return true
+        if (entry.id.isNotBlank() && !UUID_REGEX.matches(entry.id.trim())) {
+            addAlias(entry.id)
         }
+        addAlias(entry.driveId)
+        addAlias(entry.externalId)
+        for (alias in entry.providerAliases) {
+            addAlias(alias)
+        }
+        return keys
+    }
+
+    private fun entryExternalCanonicalKeys(entry: WatchlistEntry): Set<String> {
+        val keys = LinkedHashSet<String>()
+        fun addIfExternal(raw: String?) {
+            val trimmed = raw?.trim().orEmpty()
+            if (trimmed.isBlank()) return
+            if (isExternalCanonicalId(trimmed)) {
+                keys.add(trimmed)
+                if (trimmed.startsWith("tt")) {
+                    keys.add("imdb_$trimmed")
+                    keys.add("cinemeta_$trimmed")
+                } else if (trimmed.startsWith("imdb_tt")) {
+                    keys.add(trimmed.removePrefix("imdb_"))
+                } else if (trimmed.startsWith("cinemeta_tt")) {
+                    keys.add(trimmed.removePrefix("cinemeta_"))
+                }
+            }
+        }
+        addIfExternal(entry.externalId)
+        addIfExternal(entry.driveId)
+        for (alias in entry.providerAliases) {
+            addIfExternal(alias)
+        }
+        return keys
+    }
+
+    private fun isCrossDeviceTitleCompatible(a: WatchlistEntry, b: WatchlistEntry): Boolean {
         if (a.mediaType != b.mediaType) return false
+
+        val aExtKeys = entryExternalCanonicalKeys(a)
+        val bExtKeys = entryExternalCanonicalKeys(b)
+        if (aExtKeys.isNotEmpty() && bExtKeys.isNotEmpty() && aExtKeys.none { it in bExtKeys }) {
+            return false
+        }
+
+        val aDrive = a.driveId?.trim().orEmpty()
+        val bDrive = b.driveId?.trim().orEmpty()
+        if (aDrive.isNotBlank() && bDrive.isNotBlank() &&
+            !isExternalCanonicalId(aDrive) && !isExternalCanonicalId(bDrive) &&
+            aDrive != bDrive
+        ) {
+            return false
+        }
+
+        val aYear = a.year.trim()
+        val bYear = b.year.trim()
+        if (aYear.length == 4 && bYear.length == 4 && aYear != bYear) {
+            return false
+        }
 
         val aNorm = a.normalizedTitle.ifBlank { normalizeTitle(a.title) }
         val bNorm = b.normalizedTitle.ifBlank { normalizeTitle(b.title) }
@@ -143,6 +212,33 @@ object DesktopWatchlistManager {
         return aFolded.isNotBlank() && aFolded == bFolded
     }
 
+    private fun entriesHaveExactCanonicalIdMatch(a: WatchlistEntry, b: WatchlistEntry): Boolean {
+        if (a.id == b.id) return true
+        val aKeys = collectEntryCanonicalKeys(a)
+        val bKeys = collectEntryCanonicalKeys(b)
+        return aKeys.isNotEmpty() && bKeys.isNotEmpty() && aKeys.any { it in bKeys }
+    }
+
+    private fun findCrossDeviceMatchIndices(list: List<WatchlistEntry>, target: WatchlistEntry): List<Int> {
+        // Prefer exact canonical ID / verified provider alias matches across the entire list first
+        val exactIndices = list.indices.filter { entriesHaveExactCanonicalIdMatch(list[it], target) }
+        if (exactIndices.isNotEmpty()) {
+            return exactIndices.sortedByDescending { list[it].updatedAt }
+        }
+        // Fall back to strict compatible title matches only when no exact ID match exists
+        return list.indices
+            .filter { isCrossDeviceTitleCompatible(list[it], target) }
+            .sortedByDescending { list[it].updatedAt }
+    }
+
+    private fun findCrossDeviceMatchIndex(list: List<WatchlistEntry>, target: WatchlistEntry): Int {
+        return findCrossDeviceMatchIndices(list, target).firstOrNull() ?: -1
+    }
+
+    private fun findCrossDeviceMatches(list: List<WatchlistEntry>, target: WatchlistEntry): List<WatchlistEntry> {
+        return findCrossDeviceMatchIndices(list, target).map { list[it] }
+    }
+
     /**
      * Returns true when [id] is a canonical external catalog identifier (TMDB, Cinemeta, or IMDb)
      * rather than a Google Drive file/folder ID.
@@ -154,6 +250,7 @@ object DesktopWatchlistManager {
             lower.startsWith("tmdb_tv_") ||
             lower.startsWith("cinemeta_") ||
             lower.startsWith("imdb_") ||
+            lower.startsWith("itunes_") ||
             (lower.startsWith("tt") && lower.length >= 7 && lower.drop(2).all { it.isDigit() })
     }
 
@@ -167,43 +264,84 @@ object DesktopWatchlistManager {
         val sanitized = DesktopProfileManager.sanitizeEmail(email)
         memoryCache[sanitized]?.let { return it }
 
-        val file = getFile(email)
-        val loaded = mutableListOf<WatchlistEntry>()
-        if (file.exists() && file.length() > 0L) {
-            try {
-                val json = file.readText(Charsets.UTF_8)
-                val parsed = parseEntriesFromJson(json)
-                val cutoff = System.currentTimeMillis() - (30L * 24 * 60 * 60 * 1000)
-                loaded.addAll(parsed.filter { !it.isDeleted || it.updatedAt > cutoff })
-            } catch (e: Exception) {
-                System.err.println("[DesktopWatchlistManager] Failed to read watchlist.json: ${e.message}")
+        synchronized(getProfileLock(email)) {
+            memoryCache[sanitized]?.let { return it }
+            val file = getFile(email)
+            val loaded = mutableListOf<WatchlistEntry>()
+            if (file.exists() && file.length() > 0L) {
+                try {
+                    val json = file.readText(Charsets.UTF_8)
+                    val parsed = parseEntriesFromJson(json)
+                    val cutoff = System.currentTimeMillis() - (30L * 24 * 60 * 60 * 1000)
+                    loaded.addAll(parsed.filter { !it.isDeleted || it.updatedAt > cutoff })
+                } catch (e: Exception) {
+                    System.err.println("[DesktopWatchlistManager] Failed to read watchlist.json: ${e.message}")
+                }
             }
+            memoryCache[sanitized] = loaded
+            return loaded
         }
-        memoryCache[sanitized] = loaded
-        return loaded
     }
 
-    private fun saveLocal(email: String, entries: List<WatchlistEntry>) {
-        if (email.isBlank()) return
-        try {
+    private fun writeLocalAtomically(email: String, entries: List<WatchlistEntry>): Boolean {
+        if (email.isBlank()) return false
+        val liveFile = getFile(email)
+        val parentDir = liveFile.parentFile
+        var tempFile: File? = null
+        return try {
+            if (parentDir != null && !parentDir.exists()) {
+                parentDir.mkdirs()
+            }
             val payload = serializePayloadJson(entries)
-            getFile(email).writeText(payload, Charsets.UTF_8)
-            notifyMutation()
+            tempFile = File(parentDir, "${liveFile.name}.tmp.${UUID.randomUUID()}")
+            tempFile.writeText(payload, Charsets.UTF_8)
+            try {
+                Files.move(
+                    tempFile.toPath(),
+                    liveFile.toPath(),
+                    StandardCopyOption.REPLACE_EXISTING,
+                    StandardCopyOption.ATOMIC_MOVE
+                )
+            } catch (_: IOException) {
+                Files.move(
+                    tempFile.toPath(),
+                    liveFile.toPath(),
+                    StandardCopyOption.REPLACE_EXISTING
+                )
+            }
+            true
         } catch (e: Exception) {
             System.err.println("[DesktopWatchlistManager] Failed to save watchlist.json: ${e.message}")
+            false
+        } finally {
+            if (tempFile != null && tempFile.exists()) {
+                runCatching { tempFile.delete() }
+            }
         }
+    }
+
+    private fun commitCandidateListLocked(
+        email: String,
+        list: MutableList<WatchlistEntry>,
+        candidateList: List<WatchlistEntry>
+    ): Boolean {
+        if (!writeLocalAtomically(email, candidateList)) return false
+        list.clear()
+        list.addAll(candidateList)
+        notifyMutation()
+        return true
     }
 
     fun getLocalPayloadJson(email: String): String {
         val entries = loadLocalSync(email)
-        val snapshot = synchronized(entries) { entries.toList() }
+        val snapshot = synchronized(getProfileLock(email)) { entries.toList() }
         return serializePayloadJson(snapshot)
     }
 
     fun getVisibleEntries(email: String): List<WatchlistEntry> {
         if (email.isBlank()) return emptyList()
         val list = loadLocalSync(email)
-        return synchronized(list) {
+        return synchronized(getProfileLock(email)) {
             list.filter { !it.isDeleted }
                 .sortedByDescending { it.updatedAt }
         }
@@ -221,7 +359,7 @@ object DesktopWatchlistManager {
         val catalogNorm = DesktopDriveCatalogMatcher.normalizeTitle(title)
         val foldedNorm = foldCrossDeviceKey(title)
 
-        val match = synchronized(list) {
+        val match = synchronized(getProfileLock(email)) {
             list.firstOrNull {
                 !it.isDeleted && !driveId.isNullOrBlank() &&
                     (it.driveId == driveId || it.externalId == driveId || it.id == driveId)
@@ -255,7 +393,7 @@ object DesktopWatchlistManager {
         val catalogNorm = DesktopDriveCatalogMatcher.normalizeTitle(title)
         val foldedNorm = foldCrossDeviceKey(title)
 
-        val latestMatch = synchronized(list) {
+        val latestMatch = synchronized(getProfileLock(email)) {
             list.filter { entry ->
                 (!driveId.isNullOrBlank() &&
                     (entry.driveId == driveId || entry.externalId == driveId || entry.id == driveId)) ||
@@ -280,11 +418,11 @@ object DesktopWatchlistManager {
         val list = loadLocalSync(email)
         val norm = normalizeTitle(title)
         val catalogNorm = DesktopDriveCatalogMatcher.normalizeTitle(title)
-        val now = System.currentTimeMillis()
         var modified = false
         var removedEntry: WatchlistEntry? = null
 
-        synchronized(list) {
+        synchronized(getProfileLock(email)) {
+            val baseNow = System.currentTimeMillis()
             val idx = list.indexOfFirst { entry ->
                 !entry.isDeleted && (
                     (!driveId.isNullOrBlank() &&
@@ -294,17 +432,20 @@ object DesktopWatchlistManager {
                 )
             }
             if (idx >= 0) {
-                removedEntry = list[idx]
-                list[idx] = list[idx].copy(
+                val target = list[idx]
+                val candidateList = list.toMutableList()
+                candidateList[idx] = target.copy(
                     isDeleted = true,
-                    updatedAt = now
+                    updatedAt = maxOf(baseNow, target.updatedAt + 1L)
                 )
-                modified = true
+                if (commitCandidateListLocked(email, list, candidateList)) {
+                    removedEntry = target
+                    modified = true
+                }
             }
         }
 
         if (modified) {
-            saveLocal(email, list)
             if (removedEntry?.mediaType == WatchlistMediaType.MOVIE) {
                 DesktopWatchHistoryManager.clearMediaWatchedFlag(email, driveId ?: removedEntry?.driveId ?: removedEntry?.id ?: "")
             }
@@ -325,90 +466,174 @@ object DesktopWatchlistManager {
     fun findEntryForSearchResult(email: String, result: GlobalSearchResult): WatchlistEntry? {
         if (email.isBlank()) return null
         val list = loadLocalSync(email)
-        return synchronized(list) {
+        return synchronized(getProfileLock(email)) {
             findEntryIndexLocked(list, result, includeDeleted = false)?.let { list[it] }
         }
     }
 
     /**
      * Resolves the Watchlist status for any [GlobalSearchResult] (In-Drive or Not-in-Drive).
+     * Returns active non-deleted status (WATCHED, WATCH_LATER, or REWATCH), or null if not in Watchlist.
      */
     fun getStatusForSearchResult(email: String, result: GlobalSearchResult): WatchlistStatus? {
-        return findEntryForSearchResult(email, result)?.status
+        return findEntryForSearchResult(email, result)
+            ?.status
+            ?.takeIf { it != WatchlistStatus.UNWATCHED }
+    }
+
+    /**
+     * Atomically updates or inserts a Watchlist status mutation for [result] locally,
+     * storing canonical driveId/externalId, title, normalizedTitle, mediaType, status,
+     * and posterUrl (with fallbackPosterUrl), and immediately increments [watchlistRevision].
+     */
+    fun setSearchResultWatchlistStatus(
+        email: String,
+        result: GlobalSearchResult,
+        newStatus: WatchlistStatus
+    ): Boolean {
+        if (email.isBlank()) return false
+
+        val effectiveTitle = resolveSearchResultTitle(result)
+        if (effectiveTitle.isBlank()) return false
+
+        val mediaType = resolveSearchResultMediaType(result)
+        val canonicalKey = resolveCanonicalDriveIdKey(result)
+        val externalKey = resolveCanonicalExternalKey(result)
+        val normTitle = normalizeTitle(effectiveTitle)
+        val resolvedPoster = result.posterUrl.takeIf { it.isNotBlank() }
+            ?: result.fallbackPosterUrl?.takeIf { it.isNotBlank() }
+        val list = loadLocalSync(email)
+
+        val saved = synchronized(getProfileLock(email)) {
+            val baseNow = System.currentTimeMillis()
+            val candidateList = list.toMutableList()
+            val existingIdx = findEntryIndexLocked(candidateList, result, includeDeleted = true)
+            val newAliases = (result.matchedProviderIds + listOfNotNull(
+                canonicalKey,
+                externalKey,
+                result.imdbId.takeIf { it.isNotBlank() }
+            )).map { it.trim() }.filter { it.isNotBlank() }
+            if (existingIdx != null) {
+                val existing = candidateList[existingIdx]
+                val nextUpdatedAt = maxOf(baseNow, existing.updatedAt + 1L)
+                val mergedAliases = (existing.providerAliases + newAliases).distinct()
+                candidateList[existingIdx] = existing.copy(
+                    title = effectiveTitle,
+                    normalizedTitle = normTitle,
+                    mediaType = mediaType,
+                    status = newStatus,
+                    driveId = resolvePreferredDriveId(canonicalKey, existing.driveId),
+                    externalId = externalKey ?: existing.externalId,
+                    posterUrl = resolvedPoster ?: existing.posterUrl,
+                    backdropUrl = result.backdropUrl.takeIf { it.isNotBlank() } ?: existing.backdropUrl,
+                    year = result.year.ifBlank { existing.year },
+                    genre = result.genre.ifBlank { existing.genre },
+                    updatedAt = nextUpdatedAt,
+                    isDeleted = false,
+                    providerAliases = mergedAliases
+                )
+            } else {
+                val entryId = if (!canonicalKey.isNullOrBlank()) canonicalKey else UUID.randomUUID().toString()
+                candidateList.add(
+                    WatchlistEntry(
+                        id = entryId,
+                        title = effectiveTitle,
+                        normalizedTitle = normTitle,
+                        mediaType = mediaType,
+                        status = newStatus,
+                        driveId = canonicalKey,
+                        externalId = externalKey,
+                        posterUrl = resolvedPoster,
+                        backdropUrl = result.backdropUrl.takeIf { it.isNotBlank() },
+                        year = result.year,
+                        genre = result.genre,
+                        addedAt = baseNow,
+                        updatedAt = baseNow,
+                        isDeleted = false,
+                        providerAliases = newAliases.distinct()
+                    )
+                )
+            }
+            commitCandidateListLocked(email, list, candidateList)
+        }
+
+        if (saved) {
+            DesktopWatchlistSync.markPendingPush()
+        }
+        return saved
     }
 
     /**
      * Immediately persists a Watchlist status mutation for a [GlobalSearchResult] locally (< 5 ms),
      * increments [watchlistRevision], and dispatches a non-cancellable cloud sync to
      * `clotube/History/clotube_watchlist.json`.
-     *
-     * - When `result.isInDrive == true`: stores the Google Drive `fileId` (movie file ID or series folder ID)
-     *   in `driveId` (and attaches `result.externalId` if enriched).
-     * - When `result.isInDrive == false`: stores the canonical external ID (`tmdb_movie_<id>`, `tmdb_tv_<id>`,
-     *   `cinemeta_*`, or `imdb_*`) in both `driveId` and `externalId` alongside `title`, `normalizedTitle`,
-     *   `mediaType`, `posterUrl`, `backdropUrl`, `year`, and `genre`.
      */
     fun setSearchResultWatchlistStatus(
         email: String,
         accessToken: String,
         result: GlobalSearchResult,
         status: WatchlistStatus
-    ) {
-        if (email.isBlank()) return
+    ): Boolean {
+        val saved = setSearchResultWatchlistStatus(email = email, result = result, newStatus = status)
+        if (saved) {
+            DesktopWatchlistSync.pushLocalWatchlistNonCancellable(email, accessToken)
+        }
+        return saved
+    }
 
-        val effectiveTitle = resolveSearchResultTitle(result)
-        if (effectiveTitle.isBlank()) return
-
-        val mediaType = resolveSearchResultMediaType(result)
-        val canonicalKey = resolveCanonicalDriveIdKey(result)
-        val externalKey = resolveCanonicalExternalKey(result)
-        val normTitle = normalizeTitle(effectiveTitle)
-        val now = System.currentTimeMillis()
+    /**
+     * Atomically marks any active Watchlist entry matching [result] (by canonical driveId/externalId
+     * OR normalizedTitle + mediaType) with a tombstone (`isDeleted = true`, `updatedAt = now`),
+     * persists locally, and increments [watchlistRevision] so Drive sync deletes instead of resurrecting.
+     */
+    fun removeSearchResultFromWatchlist(
+        email: String,
+        result: GlobalSearchResult
+    ): Boolean {
+        if (email.isBlank()) return false
         val list = loadLocalSync(email)
+        var modified = false
+        val removedEntries = mutableListOf<WatchlistEntry>()
 
-        synchronized(list) {
-            val existingIdx = findEntryIndexLocked(list, result, includeDeleted = true)
-            if (existingIdx != null) {
-                val existing = list[existingIdx]
-                list[existingIdx] = existing.copy(
-                    title = effectiveTitle,
-                    normalizedTitle = normTitle,
-                    mediaType = mediaType,
-                    status = status,
-                    driveId = canonicalKey ?: existing.driveId,
-                    externalId = externalKey ?: existing.externalId,
-                    posterUrl = result.posterUrl.takeIf { it.isNotBlank() } ?: existing.posterUrl,
-                    backdropUrl = result.backdropUrl.takeIf { it.isNotBlank() } ?: existing.backdropUrl,
-                    year = result.year.ifBlank { existing.year },
-                    genre = result.genre.ifBlank { existing.genre },
-                    updatedAt = now,
-                    isDeleted = false
-                )
-            } else {
-                val entryId = if (!canonicalKey.isNullOrBlank()) canonicalKey else UUID.randomUUID().toString()
-                list.add(
-                    WatchlistEntry(
-                        id = entryId,
-                        title = effectiveTitle,
-                        normalizedTitle = normTitle,
-                        mediaType = mediaType,
-                        status = status,
-                        driveId = canonicalKey,
-                        externalId = externalKey,
-                        posterUrl = result.posterUrl.takeIf { it.isNotBlank() },
-                        backdropUrl = result.backdropUrl.takeIf { it.isNotBlank() },
-                        year = result.year,
-                        genre = result.genre,
-                        addedAt = now,
-                        updatedAt = now,
-                        isDeleted = false
+        synchronized(getProfileLock(email)) {
+            val baseNow = System.currentTimeMillis()
+            val indicesToRemove = findMatchingIndicesForRemovalLocked(list, result)
+            if (indicesToRemove.isNotEmpty()) {
+                val candidateList = list.toMutableList()
+                for (idx in indicesToRemove) {
+                    val current = candidateList[idx]
+                    removedEntries.add(current)
+                    candidateList[idx] = current.copy(
+                        isDeleted = true,
+                        updatedAt = maxOf(baseNow, current.updatedAt + 1L)
                     )
-                )
+                }
+                if (commitCandidateListLocked(email, list, candidateList)) {
+                    modified = true
+                } else {
+                    removedEntries.clear()
+                }
             }
         }
 
-        saveLocal(email, list)
-        DesktopWatchlistSync.pushLocalWatchlistNonCancellable(email, accessToken)
+        if (modified) {
+            DesktopWatchlistSync.markPendingPush()
+            if (result.mediaType == SearchMediaType.MOVIE) {
+                val clearTargets = linkedSetOf<String>()
+                (result.driveMediaItem?.id?.takeIf { it.isNotBlank() } ?: result.id)
+                    .takeIf { it.isNotBlank() }
+                    ?.let { clearTargets.add(it) }
+                for (removed in removedEntries) {
+                    removed.driveId?.trim()
+                        ?.takeIf { it.isNotBlank() && !isExternalCanonicalId(it) }
+                        ?.let { clearTargets.add(it) }
+                }
+                for (targetId in clearTargets) {
+                    DesktopWatchHistoryManager.clearMediaWatchedFlag(email, targetId)
+                }
+            }
+        }
+        return modified
     }
 
     /**
@@ -421,32 +646,12 @@ object DesktopWatchlistManager {
         accessToken: String,
         result: GlobalSearchResult
     ) {
-        if (email.isBlank()) return
-        val list = loadLocalSync(email)
-        val now = System.currentTimeMillis()
-        var modified = false
-
-        synchronized(list) {
-            val idx = findEntryIndexLocked(list, result, includeDeleted = false)
-            if (idx != null) {
-                list[idx] = list[idx].copy(
-                    isDeleted = true,
-                    updatedAt = now
-                )
-                modified = true
-            }
-        }
-
+        val modified = removeSearchResultFromWatchlist(email = email, result = result)
         if (modified) {
-            saveLocal(email, list)
             DesktopWatchlistSync.pushLocalWatchlistNonCancellable(email, accessToken)
-            if (result.mediaType == SearchMediaType.MOVIE) {
-                val targetId = result.driveMediaItem?.id?.takeIf { it.isNotBlank() } ?: result.id
-                DesktopWatchHistoryManager.clearMediaWatchedFlag(email, targetId)
-                if (accessToken.isNotBlank()) {
-                    CoroutineScope(Dispatchers.IO + NonCancellable).launch {
-                        DesktopWatchHistorySync.pushLocalHistory(email, accessToken, force = true)
-                    }
+            if (result.mediaType == SearchMediaType.MOVIE && accessToken.isNotBlank()) {
+                CoroutineScope(Dispatchers.IO + NonCancellable).launch {
+                    DesktopWatchHistorySync.pushLocalHistory(email, accessToken, force = true)
                 }
             }
         }
@@ -502,6 +707,7 @@ object DesktopWatchlistManager {
             lower.startsWith("tmdb_tv_") ||
             lower.startsWith("cinemeta_") ||
             lower.startsWith("imdb_") ||
+            lower.startsWith("itunes_") ||
             (lower.startsWith("tt") && lower.length >= 7 && lower.drop(2).all { it.isDigit() })
         ) {
             return rawId
@@ -513,11 +719,96 @@ object DesktopWatchlistManager {
         }
     }
 
-    private fun findEntryIndexLocked(
+    private fun findMatchingIndicesForRemovalLocked(
         list: List<WatchlistEntry>,
-        result: GlobalSearchResult,
-        includeDeleted: Boolean
-    ): Int? {
+        result: GlobalSearchResult
+    ): List<Int> {
+        val candidateKeys = buildCandidateKeys(result)
+        val resultExternalKey = resolveCanonicalExternalKey(result)
+        val resultDriveKey = if (result.isInDrive) resolveCanonicalDriveIdKey(result) else null
+
+        val exactIdIndices = mutableListOf<Int>()
+        if (candidateKeys.isNotEmpty()) {
+            list.forEachIndexed { idx, entry ->
+                if (!entry.isDeleted && collectEntryCanonicalKeys(entry).any { it in candidateKeys }) {
+                    exactIdIndices.add(idx)
+                }
+            }
+        }
+
+        val targetTitle = resolveSearchResultTitle(result)
+        val targetMediaType = resolveSearchResultMediaType(result)
+        val targetNorm = normalizeTitle(targetTitle)
+        val targetCatalogNorm = DesktopDriveCatalogMatcher.normalizeTitle(targetTitle)
+        val origCatalogNorm = if (result.originalTitle.isNotBlank()) {
+            DesktopDriveCatalogMatcher.normalizeTitle(result.originalTitle)
+        } else {
+            ""
+        }
+
+        val resultYear = result.year.trim()
+        val legacyAliasIndices = mutableListOf<Int>()
+        list.forEachIndexed { idx, entry ->
+            if (entry.isDeleted || idx in exactIdIndices) return@forEachIndexed
+            if (!isLegacyTitleCompatible(
+                    entry = entry,
+                    targetMediaType = targetMediaType,
+                    targetNorm = targetNorm,
+                    targetCatalogNorm = targetCatalogNorm,
+                    origCatalogNorm = origCatalogNorm,
+                    candidateKeys = candidateKeys,
+                    resultExternalKey = resultExternalKey,
+                    resultDriveKey = resultDriveKey,
+                    resultYear = resultYear
+                )
+            ) {
+                return@forEachIndexed
+            }
+
+            // If exact ID matches already exist, only remove legacy aliases that lack a conflicting canonical ID
+            val entryExtKeys = entryExternalCanonicalKeys(entry)
+            val entryDrive = entry.driveId?.trim().orEmpty()
+            if (exactIdIndices.isNotEmpty() && (entryExtKeys.isNotEmpty() || (entryDrive.isNotBlank() && isExternalCanonicalId(entryDrive)))) {
+                return@forEachIndexed
+            }
+
+            legacyAliasIndices.add(idx)
+        }
+
+        return (exactIdIndices + legacyAliasIndices).distinct()
+    }
+
+    private fun isLegacyTitleCompatible(
+        entry: WatchlistEntry,
+        targetMediaType: WatchlistMediaType,
+        targetNorm: String,
+        targetCatalogNorm: String,
+        origCatalogNorm: String,
+        candidateKeys: Set<String>,
+        resultExternalKey: String?,
+        resultDriveKey: String?,
+        resultYear: String
+    ): Boolean {
+        if (entry.mediaType != targetMediaType) return false
+
+        val entryCatalogNorm = DesktopDriveCatalogMatcher.normalizeTitle(entry.title)
+        val titleMatches = (targetNorm.isNotBlank() && entry.normalizedTitle == targetNorm) ||
+            (targetCatalogNorm.isNotBlank() && entryCatalogNorm == targetCatalogNorm) ||
+            (origCatalogNorm.isNotBlank() && entryCatalogNorm == origCatalogNorm)
+        if (!titleMatches) return false
+
+        // Reject when canonical IDs (including canonical external IDs in driveId / providerAliases) or 4-digit release years conflict
+        val entryExtKeys = entryExternalCanonicalKeys(entry)
+        val entryDrive = entry.driveId?.trim().orEmpty()
+        val extConflicts = !resultExternalKey.isNullOrBlank() && entryExtKeys.isNotEmpty() && entryExtKeys.none { it in candidateKeys }
+        val resultIsPhysicalDrive = !resultDriveKey.isNullOrBlank() && !isExternalCanonicalId(resultDriveKey)
+        val entryIsPhysicalDrive = entryDrive.isNotBlank() && !isExternalCanonicalId(entryDrive)
+        val driveConflicts = resultIsPhysicalDrive && entryIsPhysicalDrive && entryDrive !in candidateKeys
+        val yearConflicts = resultYear.length == 4 && entry.year.trim().length == 4 && entry.year.trim() != resultYear
+        return !extConflicts && !driveConflicts && !yearConflicts
+    }
+
+    private fun buildCandidateKeys(result: GlobalSearchResult): LinkedHashSet<String> {
         val candidateKeys = LinkedHashSet<String>()
         if (result.mediaType == SearchMediaType.EPISODE) {
             result.parentSeriesItem?.id?.takeIf { it.isNotBlank() }?.let { candidateKeys.add(it) }
@@ -538,22 +829,42 @@ object DesktopWatchlistManager {
             candidateKeys.add(imdb)
             candidateKeys.add("imdb_$imdb")
         }
+        for (providerId in result.matchedProviderIds) {
+            val trimmedId = providerId.trim()
+            if (trimmedId.isBlank()) continue
+            candidateKeys.add(trimmedId)
+            candidateKeys.add(normalizeFallbackExternalId(trimmedId, ""))
+            if (trimmedId.startsWith("tt")) {
+                candidateKeys.add("imdb_$trimmedId")
+                candidateKeys.add("cinemeta_$trimmedId")
+            }
+        }
         resolveCanonicalDriveIdKey(result)?.let { candidateKeys.add(it) }
         resolveCanonicalExternalKey(result)?.let { candidateKeys.add(it) }
+        return candidateKeys
+    }
 
-        // 1. Canonical ID match first (driveId / externalId / id)
+    private fun findEntryIndexLocked(
+        list: List<WatchlistEntry>,
+        result: GlobalSearchResult,
+        includeDeleted: Boolean
+    ): Int? {
+        val candidateKeys = buildCandidateKeys(result)
+
+        // 1. Canonical ID match first (driveId / externalId / id / verified providerAliases), picking newest per LWW
         if (candidateKeys.isNotEmpty()) {
-            val idIdx = list.indexOfFirst { entry ->
-                (includeDeleted || !entry.isDeleted) && (
-                    (!entry.driveId.isNullOrBlank() && entry.driveId in candidateKeys) ||
-                        (!entry.externalId.isNullOrBlank() && entry.externalId in candidateKeys) ||
-                        (entry.id.isNotBlank() && entry.id in candidateKeys)
-                    )
-            }
-            if (idIdx >= 0) return idIdx
+            val idIdx = list.indices
+                .filter { idx ->
+                    val entry = list[idx]
+                    (includeDeleted || !entry.isDeleted) && collectEntryCanonicalKeys(entry).any { it in candidateKeys }
+                }
+                .maxByOrNull { list[it].updatedAt }
+            if (idIdx != null) return idIdx
         }
 
-        // 2. Fallback: normalizedTitle + mediaType match
+        // 2. Fallback: normalizedTitle + mediaType match (sharing conflict checks with removal)
+        val resultExternalKey = resolveCanonicalExternalKey(result)
+        val resultDriveKey = if (result.isInDrive) resolveCanonicalDriveIdKey(result) else null
         val targetTitle = resolveSearchResultTitle(result)
         val targetMediaType = resolveSearchResultMediaType(result)
         val targetNorm = normalizeTitle(targetTitle)
@@ -563,14 +874,20 @@ object DesktopWatchlistManager {
         } else {
             ""
         }
+        val resultYear = result.year.trim()
 
         val titleIdx = list.indexOfFirst { entry ->
-            if (!includeDeleted && entry.isDeleted) return@indexOfFirst false
-            if (entry.mediaType != targetMediaType) return@indexOfFirst false
-            val entryCatalogNorm = DesktopDriveCatalogMatcher.normalizeTitle(entry.title)
-            (targetNorm.isNotBlank() && entry.normalizedTitle == targetNorm) ||
-                (targetCatalogNorm.isNotBlank() && entryCatalogNorm == targetCatalogNorm) ||
-                (origCatalogNorm.isNotBlank() && entryCatalogNorm == origCatalogNorm)
+            (includeDeleted || !entry.isDeleted) && isLegacyTitleCompatible(
+                entry = entry,
+                targetMediaType = targetMediaType,
+                targetNorm = targetNorm,
+                targetCatalogNorm = targetCatalogNorm,
+                origCatalogNorm = origCatalogNorm,
+                candidateKeys = candidateKeys,
+                resultExternalKey = resultExternalKey,
+                resultDriveKey = resultDriveKey,
+                resultYear = resultYear
+            )
         }
         return if (titleIdx >= 0) titleIdx else null
     }
@@ -590,30 +907,31 @@ object DesktopWatchlistManager {
         val list = loadLocalSync(email)
         val cleanTitle = title.trim()
         val norm = normalizeTitle(cleanTitle)
-        val now = System.currentTimeMillis()
 
-        synchronized(list) {
-            val existingIdx = list.indexOfFirst {
+        synchronized(getProfileLock(email)) {
+            val baseNow = System.currentTimeMillis()
+            val candidateList = list.toMutableList()
+            val existingIdx = candidateList.indexOfFirst {
                 (!driveId.isNullOrBlank() && (it.driveId == driveId || it.externalId == driveId || it.id == driveId)) ||
                     (norm.isNotBlank() && it.normalizedTitle == norm && it.mediaType == mediaType) ||
                     (norm.isNotBlank() && it.normalizedTitle == norm)
             }
 
             if (existingIdx >= 0) {
-                val existing = list[existingIdx]
+                val existing = candidateList[existingIdx]
                 val resolvedPoster = posterUrl?.takeIf { it.isNotBlank() } ?: existing.posterUrl
-                list[existingIdx] = existing.copy(
+                candidateList[existingIdx] = existing.copy(
                     title = cleanTitle,
                     normalizedTitle = norm,
                     mediaType = mediaType,
                     status = status,
                     driveId = driveId ?: existing.driveId,
                     posterUrl = resolvedPoster,
-                    updatedAt = now,
+                    updatedAt = maxOf(baseNow, existing.updatedAt + 1L),
                     isDeleted = false
                 )
             } else {
-                list.add(
+                candidateList.add(
                     WatchlistEntry(
                         id = if (!driveId.isNullOrBlank()) driveId else UUID.randomUUID().toString(),
                         title = cleanTitle,
@@ -623,14 +941,14 @@ object DesktopWatchlistManager {
                         driveId = driveId,
                         externalId = if (isExternalCanonicalId(driveId)) driveId else null,
                         posterUrl = posterUrl?.takeIf { it.isNotBlank() },
-                        addedAt = now,
-                        updatedAt = now,
+                        addedAt = baseNow,
+                        updatedAt = baseNow,
                         isDeleted = false
                     )
                 )
             }
+            commitCandidateListLocked(email, list, candidateList)
         }
-        saveLocal(email, list)
     }
 
     /**
@@ -645,10 +963,9 @@ object DesktopWatchlistManager {
     ) = withContext(Dispatchers.IO) {
         if (email.isBlank() || entryId.isBlank()) return@withContext
         val list = loadLocalSync(email)
-        val now = System.currentTimeMillis()
-        var modified = false
 
-        synchronized(list) {
+        synchronized(getProfileLock(email)) {
+            val baseNow = System.currentTimeMillis()
             val idx = list.indexOfFirst { it.id == entryId }
             if (idx >= 0) {
                 val current = list[idx]
@@ -657,23 +974,21 @@ object DesktopWatchlistManager {
                 val updatedType = newMediaType ?: current.mediaType
                 val titleOrTypeChanged = updatedNorm != current.normalizedTitle || updatedType != current.mediaType
 
-                if (titleOrTypeChanged) {
-                    attemptedPosterKeys.remove("${updatedType.name}:$updatedNorm")
-                }
-
-                list[idx] = current.copy(
+                val candidateList = list.toMutableList()
+                candidateList[idx] = current.copy(
                     title = updatedTitle,
                     normalizedTitle = updatedNorm,
                     status = newStatus ?: current.status,
                     mediaType = updatedType,
                     posterUrl = if (titleOrTypeChanged) null else current.posterUrl,
-                    updatedAt = now,
+                    updatedAt = maxOf(baseNow, current.updatedAt + 1L),
                     isDeleted = false
                 )
-                modified = true
+                if (commitCandidateListLocked(email, list, candidateList) && titleOrTypeChanged) {
+                    attemptedPosterKeys.remove("${updatedType.name}:$updatedNorm")
+                }
             }
         }
-        if (modified) saveLocal(email, list)
     }
 
     /**
@@ -682,26 +997,25 @@ object DesktopWatchlistManager {
     suspend fun deleteEntryById(email: String, entryId: String) = withContext(Dispatchers.IO) {
         if (email.isBlank() || entryId.isBlank()) return@withContext
         val list = loadLocalSync(email)
-        val now = System.currentTimeMillis()
-        var modified = false
         var removedEntry: WatchlistEntry? = null
 
-        synchronized(list) {
+        synchronized(getProfileLock(email)) {
+            val baseNow = System.currentTimeMillis()
             val idx = list.indexOfFirst { it.id == entryId }
             if (idx >= 0) {
-                removedEntry = list[idx]
-                list[idx] = list[idx].copy(
+                val target = list[idx]
+                val candidateList = list.toMutableList()
+                candidateList[idx] = target.copy(
                     isDeleted = true,
-                    updatedAt = now
+                    updatedAt = maxOf(baseNow, target.updatedAt + 1L)
                 )
-                modified = true
+                if (commitCandidateListLocked(email, list, candidateList)) {
+                    removedEntry = target
+                }
             }
         }
-        if (modified) {
-            saveLocal(email, list)
-            if (removedEntry?.mediaType == WatchlistMediaType.MOVIE) {
-                DesktopWatchHistoryManager.clearMediaWatchedFlag(email, removedEntry?.driveId ?: removedEntry?.id ?: "")
-            }
+        if (removedEntry?.mediaType == WatchlistMediaType.MOVIE) {
+            DesktopWatchHistoryManager.clearMediaWatchedFlag(email, removedEntry?.driveId ?: removedEntry?.id ?: "")
         }
     }
 
@@ -728,7 +1042,7 @@ object DesktopWatchlistManager {
         val cleanDriveId = driveId?.trim()?.takeIf { it.isNotBlank() }
 
         var mutated = false
-        synchronized(list) {
+        synchronized(getProfileLock(email)) {
             val matchingIndices = list.indices.filter { idx ->
                 val entry = list[idx]
                 val idMatches = cleanDriveId != null &&
@@ -743,6 +1057,8 @@ object DesktopWatchlistManager {
 
             val existingIdx = matchingIndices.maxByOrNull { list[it].updatedAt }
             val existing = existingIdx?.let { list[it] }
+            val candidateList = list.toMutableList()
+            var candidateChanged = false
 
             if (existing != null) {
                 if (existing.isDeleted && existing.updatedAt >= completionTimestampMs) {
@@ -766,7 +1082,7 @@ object DesktopWatchlistManager {
                 val resolvedPoster = posterUrl?.takeIf { it.isNotBlank() } ?: existing.posterUrl
                 val nextUpdatedAt = maxOf(completionTimestampMs, existing.updatedAt + 1L)
 
-                list[existingIdx] = existing.copy(
+                candidateList[existingIdx] = existing.copy(
                     title = resolvedTitle,
                     normalizedTitle = resolvedNorm,
                     mediaType = mediaType,
@@ -777,11 +1093,11 @@ object DesktopWatchlistManager {
                     updatedAt = nextUpdatedAt,
                     isDeleted = false
                 )
-                mutated = true
+                candidateChanged = true
             } else {
                 val entryId = cleanDriveId ?: UUID.randomUUID().toString()
                 val resolvedExternalId = if (isExternalCanonicalId(cleanDriveId)) cleanDriveId else null
-                list.add(
+                candidateList.add(
                     WatchlistEntry(
                         id = entryId,
                         title = cleanTitle,
@@ -796,13 +1112,13 @@ object DesktopWatchlistManager {
                         isDeleted = false
                     )
                 )
-                mutated = true
+                candidateChanged = true
+            }
+            if (candidateChanged) {
+                mutated = commitCandidateListLocked(email, list, candidateList)
             }
         }
 
-        if (mutated) {
-            saveLocal(email, list)
-        }
         mutated
     }
 
@@ -907,7 +1223,7 @@ object DesktopWatchlistManager {
     fun hasLocalEntriesNewerThanRemote(email: String, remoteJson: String): Boolean {
         if (email.isBlank()) return false
         val local = loadLocalSync(email)
-        val localSnapshot = synchronized(local) { local.toList() }
+        val localSnapshot = synchronized(getProfileLock(email)) { local.toList() }
         if (localSnapshot.isEmpty()) return false
         if (remoteJson.isBlank()) return true
 
@@ -915,8 +1231,7 @@ object DesktopWatchlistManager {
         if (remoteEntries.isEmpty()) return true
 
         return localSnapshot.any { localEntry ->
-            val matchingRemote = remoteEntries
-                .filter { entriesMatchCrossDevice(localEntry, it) }
+            val matchingRemote = findCrossDeviceMatches(remoteEntries, localEntry)
                 .maxByOrNull { it.updatedAt }
             matchingRemote == null || localEntry.updatedAt > matchingRemote.updatedAt
         }
@@ -926,12 +1241,13 @@ object DesktopWatchlistManager {
         if (email.isBlank()) return false
         if (hasLocalEntriesNewerThanRemote(email, remoteJson)) return true
         val local = loadLocalSync(email)
-        val localSnapshot = synchronized(local) { local.toList() }
+        val localSnapshot = synchronized(getProfileLock(email)) { local.toList() }
         val remoteEntries = parseEntriesFromJson(remoteJson)
         if (localSnapshot.size != remoteEntries.size) return true
 
         return remoteEntries.any { remoteEntry ->
-            val matchingLocal = localSnapshot.firstOrNull { entriesMatchCrossDevice(it, remoteEntry) }
+            val matchIdx = findCrossDeviceMatchIndex(localSnapshot, remoteEntry)
+            val matchingLocal = if (matchIdx >= 0) localSnapshot[matchIdx] else null
             matchingLocal == null ||
                 matchingLocal.status != remoteEntry.status ||
                 matchingLocal.isDeleted != remoteEntry.isDeleted ||
@@ -952,53 +1268,82 @@ object DesktopWatchlistManager {
             val remoteEntries = parseEntriesFromJson(remoteJson)
             if (remoteEntries.isEmpty()) return false
 
-            synchronized(local) {
+            synchronized(getProfileLock(email)) {
+                val candidateList = local.toMutableList()
+                var candidateChanged = false
                 for (remoteEntry in remoteEntries) {
-                    val idx = local.indexOfFirst { localEntry ->
-                        entriesMatchCrossDevice(localEntry, remoteEntry)
-                    }
-                    if (idx < 0) {
-                        local.add(remoteEntry)
-                        changed = true
+                    val matchedIndices = findCrossDeviceMatchIndices(candidateList, remoteEntry)
+                    if (matchedIndices.isEmpty()) {
+                        candidateList.add(remoteEntry)
+                        candidateChanged = true
                     } else {
-                        val localEntry = local[idx]
+                        val primaryIdx = matchedIndices.first()
+                        val matchedEntries = matchedIndices.map { candidateList[it] }
+                        val localEntry = matchedEntries.maxBy { it.updatedAt }
+                        val mergedAliases = (matchedEntries.flatMap { entry ->
+                            entry.providerAliases + listOfNotNull(
+                                entry.externalId,
+                                entry.driveId?.takeIf { isExternalCanonicalId(it) }
+                            )
+                        } + remoteEntry.providerAliases + listOfNotNull(
+                            remoteEntry.externalId,
+                            remoteEntry.driveId?.takeIf { isExternalCanonicalId(it) }
+                        )).map { it.trim() }.filter { it.isNotBlank() }.distinct()
+                        val mergedDriveId = matchedEntries.fold(remoteEntry.driveId) { acc, e ->
+                            resolvePreferredDriveId(acc, e.driveId)
+                        }
+                        val mergedExternalId = matchedEntries.firstNotNullOfOrNull { it.externalId?.takeIf { s -> s.isNotBlank() } }
+                            ?: remoteEntry.externalId?.takeIf { it.isNotBlank() }
+                        val mergedPoster = (listOf(localEntry.posterUrl, remoteEntry.posterUrl) + matchedEntries.map { it.posterUrl })
+                            .firstOrNull { !it.isNullOrBlank() }
+                        val mergedBackdrop = (listOf(localEntry.backdropUrl, remoteEntry.backdropUrl) + matchedEntries.map { it.backdropUrl })
+                            .firstOrNull { !it.isNullOrBlank() }
+                        val minAddedAt = minOf(matchedEntries.minOf { it.addedAt }, remoteEntry.addedAt)
+
                         if (remoteEntry.updatedAt > localEntry.updatedAt) {
-                            val mergedDriveId = resolvePreferredDriveId(remoteEntry.driveId, localEntry.driveId)
-                            val mergedExternalId = remoteEntry.externalId?.takeIf { it.isNotBlank() } ?: localEntry.externalId
-                            val mergedPoster = remoteEntry.posterUrl?.takeIf { it.isNotBlank() } ?: localEntry.posterUrl
-                            val mergedBackdrop = remoteEntry.backdropUrl?.takeIf { it.isNotBlank() } ?: localEntry.backdropUrl
-                            local[idx] = remoteEntry.copy(
+                            candidateList[primaryIdx] = remoteEntry.copy(
                                 id = localEntry.id,
                                 driveId = mergedDriveId,
-                                externalId = mergedExternalId,
-                                posterUrl = mergedPoster,
-                                backdropUrl = mergedBackdrop,
+                                externalId = remoteEntry.externalId?.takeIf { it.isNotBlank() } ?: mergedExternalId,
+                                posterUrl = remoteEntry.posterUrl?.takeIf { it.isNotBlank() } ?: mergedPoster,
+                                backdropUrl = remoteEntry.backdropUrl?.takeIf { it.isNotBlank() } ?: mergedBackdrop,
                                 year = remoteEntry.year.ifBlank { localEntry.year },
                                 genre = remoteEntry.genre.ifBlank { localEntry.genre },
-                                addedAt = minOf(localEntry.addedAt, remoteEntry.addedAt)
+                                addedAt = minAddedAt,
+                                providerAliases = mergedAliases
                             )
-                            changed = true
+                            candidateChanged = true
                         } else {
-                            // Backfill missing metadata even when local write is newer
+                            // Backfill missing metadata even when newest local write wins LWW
                             val patched = localEntry.copy(
-                                driveId = resolvePreferredDriveId(localEntry.driveId, remoteEntry.driveId),
-                                externalId = localEntry.externalId?.takeIf { it.isNotBlank() } ?: remoteEntry.externalId,
-                                posterUrl = localEntry.posterUrl?.takeIf { it.isNotBlank() } ?: remoteEntry.posterUrl,
-                                backdropUrl = localEntry.backdropUrl?.takeIf { it.isNotBlank() } ?: remoteEntry.backdropUrl,
+                                driveId = resolvePreferredDriveId(localEntry.driveId, mergedDriveId),
+                                externalId = localEntry.externalId?.takeIf { it.isNotBlank() } ?: mergedExternalId,
+                                posterUrl = localEntry.posterUrl?.takeIf { it.isNotBlank() } ?: mergedPoster,
+                                backdropUrl = localEntry.backdropUrl?.takeIf { it.isNotBlank() } ?: mergedBackdrop,
                                 year = localEntry.year.ifBlank { remoteEntry.year },
-                                genre = localEntry.genre.ifBlank { remoteEntry.genre }
+                                genre = localEntry.genre.ifBlank { remoteEntry.genre },
+                                addedAt = minAddedAt,
+                                providerAliases = mergedAliases
                             )
-                            if (patched != localEntry) {
-                                local[idx] = patched
-                                changed = true
+                            if (patched != candidateList[primaryIdx]) {
+                                candidateList[primaryIdx] = patched
+                                candidateChanged = true
                             }
+                        }
+
+                        // Consolidate any older duplicate rows sharing the same canonical identity group
+                        if (matchedIndices.size > 1) {
+                            val duplicateSet = matchedIndices.drop(1).toSet()
+                            val deduplicated = candidateList.filterIndexed { index, _ -> index !in duplicateSet }
+                            candidateList.clear()
+                            candidateList.addAll(deduplicated)
+                            candidateChanged = true
                         }
                     }
                 }
-            }
-
-            if (changed) {
-                saveLocal(email, local)
+                if (candidateChanged) {
+                    changed = commitCandidateListLocked(email, local, candidateList)
+                }
             }
         } catch (e: Exception) {
             System.err.println("[DesktopWatchlistManager] Error merging remote watchlist: ${e.message}")
@@ -1019,24 +1364,32 @@ object DesktopWatchlistManager {
     suspend fun updateEntryPoster(
         email: String,
         entryId: String,
-        posterUrl: String
-    ) = withContext(Dispatchers.IO) {
-        if (email.isBlank() || entryId.isBlank() || posterUrl.isBlank()) return@withContext
+        posterUrl: String,
+        expectedNormalizedTitle: String? = null,
+        expectedMediaType: WatchlistMediaType? = null
+    ): Boolean = withContext(Dispatchers.IO) {
+        if (email.isBlank() || entryId.isBlank() || posterUrl.isBlank()) return@withContext false
         val list = loadLocalSync(email)
-        var modified = false
-
-        synchronized(list) {
+        synchronized(getProfileLock(email)) {
+            val baseNow = System.currentTimeMillis()
             val idx = list.indexOfFirst { it.id == entryId }
-            if (idx >= 0 && list[idx].posterUrl != posterUrl) {
-                list[idx] = list[idx].copy(
-                    posterUrl = posterUrl,
-                    updatedAt = System.currentTimeMillis()
-                )
-                modified = true
+            if (idx < 0) return@synchronized false
+            val target = list[idx]
+            if (expectedNormalizedTitle != null && target.normalizedTitle != expectedNormalizedTitle) {
+                return@synchronized false
             }
-        }
-        if (modified) {
-            saveLocal(email, list)
+            if (expectedMediaType != null && target.mediaType != expectedMediaType) {
+                return@synchronized false
+            }
+            if (!target.posterUrl.isNullOrBlank()) {
+                return@synchronized false
+            }
+            val candidateList = list.toMutableList()
+            candidateList[idx] = target.copy(
+                posterUrl = posterUrl,
+                updatedAt = maxOf(baseNow, target.updatedAt + 1L)
+            )
+            commitCandidateListLocked(email, list, candidateList)
         }
     }
 
@@ -1085,11 +1438,21 @@ object DesktopWatchlistManager {
             }
 
             if (derivedPoster.isNotBlank()) {
-                updateEntryPoster(email, entry.id, derivedPoster)
-                if (accessToken.isNotBlank()) {
-                    DesktopThumbnailPrefetcher.enqueueSingle(derivedPoster, null, accessToken)
+                val saved = updateEntryPoster(
+                    email = email,
+                    entryId = entry.id,
+                    posterUrl = derivedPoster,
+                    expectedNormalizedTitle = entry.normalizedTitle,
+                    expectedMediaType = entry.mediaType
+                )
+                if (saved) {
+                    if (accessToken.isNotBlank()) {
+                        DesktopThumbnailPrefetcher.enqueueSingle(derivedPoster, null, accessToken)
+                    }
+                    anyUpdated = true
+                } else {
+                    attemptedPosterKeys.remove(attemptKey)
                 }
-                anyUpdated = true
             }
         }
 
@@ -1129,6 +1492,11 @@ object DesktopWatchlistManager {
                     addProperty("addedAt", entry.addedAt)
                     addProperty("updatedAt", entry.updatedAt)
                     addProperty("isDeleted", entry.isDeleted)
+                    if (entry.providerAliases.isNotEmpty()) {
+                        val aliasArray = JsonArray()
+                        entry.providerAliases.distinct().forEach { aliasArray.add(it) }
+                        add("providerAliases", aliasArray)
+                    }
                 }
                 entriesArray.add(obj)
             }
@@ -1210,6 +1578,16 @@ object DesktopWatchlistManager {
             safeLong(obj, "addedAt") ?: safeLong(obj, "added_at") ?: updatedAt
         )
         val isDeleted = safeBoolean(obj, "isDeleted") ?: safeBoolean(obj, "is_deleted") ?: false
+        val providerAliases = (obj.get("providerAliases") ?: obj.get("provider_aliases"))
+            ?.takeIf { it.isJsonArray }
+            ?.asJsonArray
+            ?.mapNotNull { elem ->
+                elem?.takeIf { !it.isJsonNull && it.isJsonPrimitive }
+                    ?.let { runCatching { it.asString?.trim() }.getOrNull() }
+                    ?.takeIf { it.isNotBlank() }
+            }
+            ?.distinct()
+            ?: emptyList()
 
         return WatchlistEntry(
             id = effectiveId,
@@ -1225,7 +1603,8 @@ object DesktopWatchlistManager {
             genre = genre,
             addedAt = addedAt,
             updatedAt = updatedAt,
-            isDeleted = isDeleted
+            isDeleted = isDeleted,
+            providerAliases = providerAliases
         )
     }
 

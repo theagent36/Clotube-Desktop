@@ -2,6 +2,7 @@ package com.clotube.desktop.data
 
 import com.clotube.desktop.model.GlobalSearchResult
 import com.clotube.desktop.model.SearchMediaType
+import java.net.URI
 import kotlin.math.abs
 import kotlin.math.min
 
@@ -186,6 +187,17 @@ object DesktopDriveCatalogMatcher {
             return TIER_NONE
         }
 
+        val driveImdb = driveItem.imdbId.trim()
+        val onlineImdb = onlineItem.imdbId.trim()
+        val verifiedIdentityMatch = (driveImdb.startsWith("tt") && driveImdb.equals(onlineImdb, ignoreCase = true)) ||
+            (driveItem.externalId.isNotBlank() &&
+                driveItem.externalId != driveItem.id &&
+                (driveItem.externalId.equals(onlineItem.externalId, ignoreCase = true) ||
+                    driveItem.externalId in onlineItem.matchedProviderIds))
+        if (verifiedIdentityMatch) {
+            return TIER_1_EXACT
+        }
+
         val driveRawTitles = distinctRawTitles(driveItem)
         val onlineRawTitles = distinctRawTitles(onlineItem)
         if (driveRawTitles.isEmpty() || onlineRawTitles.isEmpty()) return TIER_NONE
@@ -196,6 +208,11 @@ object DesktopDriveCatalogMatcher {
         val onlineYear = extractYearInt(onlineItem.year)
             ?: extractYearInt(onlineItem.title)
             ?: extractYearInt(onlineItem.originalTitle)
+
+        // Reject known release-year conflicts (e.g. Dune 1984 vs Dune 2021) when no verified ID proves same work
+        if (driveYear != null && onlineYear != null && abs(driveYear - onlineYear) > 1) {
+            return TIER_NONE
+        }
 
         var bestTier = TIER_NONE
 
@@ -265,18 +282,64 @@ object DesktopDriveCatalogMatcher {
         return bestTier
     }
 
+    private fun isVerifiedExternalAlias(id: String): Boolean {
+        val trimmed = id.trim()
+        if (trimmed.isBlank()) return false
+        val lower = trimmed.lowercase()
+        return !lower.startsWith("itunes_tv_season_") && !lower.startsWith("itunes_tv_unverified_")
+    }
+
     private fun enrichDriveItem(
         driveItem: GlobalSearchResult,
         onlineItem: GlobalSearchResult
     ): GlobalSearchResult {
+        val onlineIsItunesSeason = onlineItem.externalSource.equals("ITUNES_SEASON", ignoreCase = true)
         val resolvedExternalId = when {
             driveItem.externalId.isNotBlank() && driveItem.externalId != driveItem.id -> driveItem.externalId
-            onlineItem.externalId.isNotBlank() -> onlineItem.externalId
+            !onlineIsItunesSeason &&
+                onlineItem.externalId.isNotBlank() &&
+                isVerifiedExternalAlias(onlineItem.externalId) -> onlineItem.externalId
             else -> driveItem.externalId
         }
 
+        val drivePoster = driveItem.posterUrl.trim()
+        val driveFallbackThumb = driveItem.fallbackPosterUrl?.trim().orEmpty()
+            .ifBlank { driveItem.driveMediaItem?.fallbackThumbnailUrl.orEmpty().trim() }
+        val onlinePrimary = onlineItem.posterUrl.trim()
+        val onlineSecondary = onlineItem.fallbackPosterUrl?.trim().orEmpty()
+
+        val preferOnlinePrimary = onlinePrimary.isNotBlank() &&
+            (drivePoster.isBlank() || isDriveThumbnailUrl(drivePoster))
+
+        val resolvedPoster = if (preferOnlinePrimary) {
+            onlinePrimary
+        } else {
+            drivePoster.ifBlank { onlinePrimary }
+        }
+
+        val resolvedFallbackPoster = listOfNotNull(
+            if (preferOnlinePrimary) onlineSecondary.takeIf { it.isNotBlank() } else null,
+            driveItem.fallbackPosterUrl?.trim()?.takeIf { it.isNotBlank() },
+            onlineSecondary.takeIf { it.isNotBlank() },
+            onlinePrimary.takeIf { it.isNotBlank() },
+            drivePoster.takeIf { it.isNotBlank() },
+            driveFallbackThumb.takeIf { it.isNotBlank() }
+        ).firstOrNull { it != resolvedPoster }
+
+        val verifiedOnlineAliases = if (onlineIsItunesSeason) {
+            emptyList()
+        } else {
+            (onlineItem.matchedProviderIds + listOfNotNull(
+                onlineItem.id.takeIf { it.isNotBlank() },
+                onlineItem.externalId.takeIf { it.isNotBlank() },
+                onlineItem.imdbId.takeIf { it.isNotBlank() }
+            )).filter { isVerifiedExternalAlias(it) }
+        }
+        val mergedProviderIds = (driveItem.matchedProviderIds + verifiedOnlineAliases).toSet()
+
         return driveItem.copy(
-            posterUrl = driveItem.posterUrl.ifBlank { onlineItem.posterUrl },
+            posterUrl = resolvedPoster,
+            fallbackPosterUrl = resolvedFallbackPoster,
             backdropUrl = driveItem.backdropUrl.ifBlank { onlineItem.backdropUrl },
             overview = driveItem.overview.ifBlank { onlineItem.overview },
             year = driveItem.year.ifBlank { onlineItem.year },
@@ -284,8 +347,19 @@ object DesktopDriveCatalogMatcher {
             genre = driveItem.genre.ifBlank { onlineItem.genre },
             castSubtitle = driveItem.castSubtitle.ifBlank { onlineItem.castSubtitle },
             imdbId = driveItem.imdbId.ifBlank { onlineItem.imdbId },
-            externalId = resolvedExternalId
+            externalId = resolvedExternalId,
+            matchedProviderIds = mergedProviderIds
         )
+    }
+
+    private fun isDriveThumbnailUrl(url: String): Boolean {
+        if (url.isBlank()) return false
+        val host = runCatching { URI(url.trim()).host?.lowercase().orEmpty() }.getOrNull().orEmpty()
+        if (host.isBlank()) return false
+        return host == "drive.google.com" ||
+            host == "docs.google.com" ||
+            host == "googleusercontent.com" || host.endsWith(".googleusercontent.com") ||
+            host == "lh3.google.com" || host.endsWith(".google.com") && host.startsWith("lh")
     }
 
     private fun distinctRawTitles(item: GlobalSearchResult): List<String> {

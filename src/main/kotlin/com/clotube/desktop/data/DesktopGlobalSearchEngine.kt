@@ -10,9 +10,13 @@ import com.google.gson.JsonObject
 import com.google.gson.JsonParser
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.supervisorScope
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.net.HttpURLConnection
@@ -20,6 +24,14 @@ import java.net.URI
 import java.net.URLDecoder
 import java.net.URLEncoder
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.FutureTask
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
+import kotlin.coroutines.resume
 import kotlin.math.ln
 import kotlin.math.roundToInt
 
@@ -33,6 +45,17 @@ import kotlin.math.roundToInt
 object DesktopGlobalSearchEngine {
 
     private const val TMDB_API_KEY = "84148a68b492c79f33269f8323e0702e"
+    private val httpExecutor = ThreadPoolExecutor(
+        4,
+        12,
+        30L,
+        TimeUnit.SECONDS,
+        LinkedBlockingQueue(64)
+    ) { r ->
+        Thread(r, "Clotube-Search-HTTP").apply { isDaemon = true }
+    }.apply {
+        allowCoreThreadTimeOut(true)
+    }
     private const val TMDB_POSTER_BASE = "https://image.tmdb.org/t/p/w500"
     private const val TMDB_BACKDROP_BASE = "https://image.tmdb.org/t/p/w780"
 
@@ -48,8 +71,14 @@ object DesktopGlobalSearchEngine {
     private const val USER_AGENT_DESKTOP = "Clotube-Desktop/1.0"
     private const val USER_AGENT_BROWSER = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
 
-    private val onlineSearchCache = ConcurrentHashMap<String, List<GlobalSearchResult>>()
+    private data class CachedOnlineSearch(
+        val results: List<GlobalSearchResult>,
+        val expiresAtMs: Long
+    )
+
+    private val onlineSearchCache = ConcurrentHashMap<String, CachedOnlineSearch>()
     private val detailEnrichmentCache = ConcurrentHashMap<String, GlobalSearchResult>()
+    private val itunesRateLimitedUntilMs = AtomicLong(0L)
 
     private data class CachedSeriesEntry(
         val loadedAtMs: Long,
@@ -90,6 +119,7 @@ object DesktopGlobalSearchEngine {
     )
 
     private val NON_ALNUM_REGEX = Regex("[^a-z0-9]+")
+    private val UNICODE_NON_ALNUM_REGEX = Regex("[^\\p{L}\\p{Nd}]+")
     private val FOUR_DIGIT_YEAR_REGEX = Regex("\\b(19\\d{2}|20\\d{2})\\b")
     private val EPISODE_CODE_REGEX = Regex("(?i)(?:s(\\d{1,2})[\\s._-]*e(\\d{1,3})|(\\d{1,2})x(\\d{1,3}))")
     private val IMDB_IMAGE_RESIZE_REGEX = Regex("\\._V1_.*(\\.[a-zA-Z]+)$")
@@ -136,6 +166,8 @@ object DesktopGlobalSearchEngine {
                 extraPeople = null
             )
             if (score > 0) {
+                val resolvedPoster = movie.thumbnailUrl.orEmpty().ifBlank { movie.fallbackThumbnailUrl.orEmpty() }
+                val fallbackPoster = movie.fallbackThumbnailUrl?.takeIf { it.isNotBlank() && it != resolvedPoster }
                 results.add(
                     GlobalSearchResult(
                         id = movie.id,
@@ -146,7 +178,8 @@ object DesktopGlobalSearchEngine {
                         year = movie.releaseYear,
                         overview = "",
                         rating = 0.0,
-                        posterUrl = movie.thumbnailUrl.orEmpty().ifBlank { movie.fallbackThumbnailUrl.orEmpty() },
+                        posterUrl = resolvedPoster,
+                        fallbackPosterUrl = fallbackPoster,
                         backdropUrl = movie.fallbackThumbnailUrl.orEmpty().ifBlank { movie.thumbnailUrl.orEmpty() },
                         genre = movie.genre,
                         driveMediaItem = movie,
@@ -194,6 +227,10 @@ object DesktopGlobalSearchEngine {
             )
 
             if (seriesScore > 0) {
+                val seriesFallbackPoster = listOfNotNull(
+                    cachedSeries?.posterUrl?.takeIf { it.isNotBlank() },
+                    seriesItem.fallbackThumbnailUrl?.takeIf { it.isNotBlank() }
+                ).firstOrNull { it != resolvedPoster }
                 results.add(
                     GlobalSearchResult(
                         id = seriesItem.id,
@@ -205,6 +242,7 @@ object DesktopGlobalSearchEngine {
                         overview = cachedSeries?.synopsis.orEmpty(),
                         rating = 0.0,
                         posterUrl = resolvedPoster,
+                        fallbackPosterUrl = seriesFallbackPoster,
                         backdropUrl = resolvedBackdrop,
                         genre = resolvedGenre,
                         driveMediaItem = seriesItem,
@@ -244,6 +282,11 @@ object DesktopGlobalSearchEngine {
                                 "S%02dE%02d".format(episode.seasonNumber, episode.episodeNumber)
                             }
                             val episodePoster = episode.thumbnailUrl.ifBlank { resolvedPoster }
+                            val episodeFallbackPoster = listOfNotNull(
+                                resolvedPoster.takeIf { it.isNotBlank() },
+                                cachedSeries.posterUrl.takeIf { it.isNotBlank() },
+                                seriesItem.fallbackThumbnailUrl?.takeIf { it.isNotBlank() }
+                            ).firstOrNull { it != episodePoster }
                             val episodeBackdrop = episode.thumbnailUrl.ifBlank { resolvedBackdrop }
 
                             results.add(
@@ -257,6 +300,7 @@ object DesktopGlobalSearchEngine {
                                     overview = episode.synopsis,
                                     rating = 0.0,
                                     posterUrl = episodePoster,
+                                    fallbackPosterUrl = episodeFallbackPoster,
                                     backdropUrl = episodeBackdrop,
                                     genre = resolvedGenre,
                                     driveMediaItem = null,
@@ -294,6 +338,15 @@ object DesktopGlobalSearchEngine {
     suspend fun searchOnlineCatalog(query: String): List<GlobalSearchResult> =
         searchOnlineCatalog(query = query, debounceMs = ONLINE_DEBOUNCE_MS)
 
+    private data class ProviderOutcome(
+        val hits: List<GlobalSearchResult> = emptyList(),
+        val completed: Boolean = false,
+        val hadFailure: Boolean = false,
+        val rateLimited: Boolean = false,
+        val nonRateLimitFailure: Boolean = false,
+        val rateLimitCooldownUntilMs: Long = 0L
+    )
+
     suspend fun searchOnlineCatalog(
         query: String,
         debounceMs: Long
@@ -302,36 +355,157 @@ object DesktopGlobalSearchEngine {
         if (trimmed.length < 2) return emptyList()
 
         val cacheKey = trimmed.lowercase()
-        onlineSearchCache[cacheKey]?.let { return it }
+        val nowMs = System.currentTimeMillis()
+        onlineSearchCache[cacheKey]?.takeIf { nowMs < it.expiresAtMs }?.let { return it.results }
 
         if (debounceMs > 0L) {
             delay(debounceMs)
         }
 
         // Re-check cache after debounce window in case another coroutine resolved it concurrently
-        onlineSearchCache[cacheKey]?.let { return it }
+        val postDebounceMs = System.currentTimeMillis()
+        onlineSearchCache[cacheKey]?.takeIf { postDebounceMs < it.expiresAtMs }?.let { return it.results }
 
-        // 1. Primary Provider: Keyless IMDb Suggestion API
-        val imdbPrimaryResults = searchImdbPrimary(trimmed)
+        // Query IMDb (Primary), TMDb (Secondary), Cinemeta (Fallback 1), and iTunes (Fallback 2) concurrently
+        // so every search result carries IMDb poster as posterUrl and TMDb/Cinemeta/iTunes as fallbackPosterUrl.
+        var cacheExpiryMs: Long? = null
+        val finalResults: List<GlobalSearchResult> = supervisorScope {
+            val tmdbOutcomeRef = AtomicReference(ProviderOutcome())
+            val cinemetaOutcomeRef = AtomicReference(ProviderOutcome())
+            val itunesOutcomeRef = AtomicReference(ProviderOutcome())
+            val imdbHadFailure = AtomicBoolean(false)
 
-        // 2. Secondary Provider: TMDB v3 Multi-Search
-        val finalResults: List<GlobalSearchResult> = if (!imdbPrimaryResults.isNullOrEmpty()) {
-            imdbPrimaryResults
-        } else {
-            val tmdbSecondaryResults = searchTmdbSecondary(trimmed)
-            if (!tmdbSecondaryResults.isNullOrEmpty()) {
-                tmdbSecondaryResults
-            } else {
-                // 3. Tertiary Provider: Parallel Cinemeta Movie + Series Catalogs
-                fetchFromCinemetaFallback(trimmed)
+            val imdbDeferred = async(Dispatchers.IO) {
+                try {
+                    val res = searchImdbPrimary(trimmed)
+                    if (res == null) imdbHadFailure.set(true)
+                    res.orEmpty()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    imdbHadFailure.set(true)
+                    emptyList()
+                }
             }
+            val tmdbDeferred = async(Dispatchers.IO) {
+                try {
+                    val fetched = searchTmdbSecondary(trimmed)
+                    val outcome = ProviderOutcome(
+                        hits = fetched.orEmpty(),
+                        completed = true,
+                        hadFailure = fetched == null
+                    )
+                    tmdbOutcomeRef.set(outcome)
+                    outcome.hits
+                } catch (e: CancellationException) {
+                    tmdbOutcomeRef.updateAndGet { prev -> prev.copy(completed = false, hadFailure = true) }
+                    throw e
+                } catch (_: Exception) {
+                    tmdbOutcomeRef.set(ProviderOutcome(hits = emptyList(), completed = true, hadFailure = true))
+                    emptyList()
+                }
+            }
+            val cinemetaDeferred = async(Dispatchers.IO) {
+                try {
+                    val (hits, failed) = fetchFromCinemetaFallbackWithStatus(trimmed) { partialHits ->
+                        if (partialHits.isNotEmpty()) {
+                            cinemetaOutcomeRef.updateAndGet { prev ->
+                                if (prev.completed) prev else prev.copy(hits = partialHits)
+                            }
+                        }
+                    }
+                    val outcome = ProviderOutcome(
+                        hits = hits,
+                        completed = true,
+                        hadFailure = failed
+                    )
+                    cinemetaOutcomeRef.set(outcome)
+                    hits
+                } catch (e: CancellationException) {
+                    cinemetaOutcomeRef.updateAndGet { prev -> prev.copy(completed = false, hadFailure = true) }
+                    throw e
+                } catch (_: Exception) {
+                    cinemetaOutcomeRef.updateAndGet { prev -> prev.copy(completed = true, hadFailure = true) }
+                    emptyList()
+                }
+            }
+            val itunesDeferred = async(Dispatchers.IO) {
+                try {
+                    val resOutcome = searchItunesFallbackWithStatus(trimmed) { partialHits ->
+                        if (partialHits.isNotEmpty()) {
+                            itunesOutcomeRef.updateAndGet { prev ->
+                                if (prev.completed) prev else prev.copy(hits = partialHits)
+                            }
+                        }
+                    }
+                    val outcome = ProviderOutcome(
+                        hits = resOutcome.hits,
+                        completed = true,
+                        hadFailure = resOutcome.hadFailure,
+                        rateLimited = resOutcome.rateLimited,
+                        nonRateLimitFailure = resOutcome.nonRateLimitFailure,
+                        rateLimitCooldownUntilMs = resOutcome.rateLimitCooldownUntilMs
+                    )
+                    itunesOutcomeRef.set(outcome)
+                    resOutcome.hits
+                } catch (e: CancellationException) {
+                    itunesOutcomeRef.updateAndGet { prev ->
+                        prev.copy(completed = false, hadFailure = true, nonRateLimitFailure = true)
+                    }
+                    throw e
+                } catch (_: Exception) {
+                    itunesOutcomeRef.updateAndGet { prev ->
+                        prev.copy(completed = true, hadFailure = true, nonRateLimitFailure = true)
+                    }
+                    emptyList()
+                }
+            }
+
+            val imdbHits = imdbDeferred.await()
+            val supplementalDeadlineMs = if (imdbHits.isNotEmpty()) 1200L else PROVIDER_TIMEOUT_MS
+            val completedInTime = withTimeoutOrNull(supplementalDeadlineMs) {
+                awaitAll(tmdbDeferred, cinemetaDeferred, itunesDeferred)
+                true
+            } ?: false
+            if (!completedInTime) {
+                tmdbDeferred.cancel()
+                cinemetaDeferred.cancel()
+                itunesDeferred.cancel()
+            }
+
+            val tmdbOutcome = tmdbOutcomeRef.get()
+            val cinemetaOutcome = cinemetaOutcomeRef.get()
+            val itunesOutcome = itunesOutcomeRef.get()
+
+            val coreComplete = !imdbHadFailure.get() &&
+                tmdbOutcome.completed && !tmdbOutcome.hadFailure &&
+                cinemetaOutcome.completed && !cinemetaOutcome.hadFailure
+
+            val observedNow = System.currentTimeMillis()
+            cacheExpiryMs = when {
+                coreComplete && itunesOutcome.completed && !itunesOutcome.hadFailure -> Long.MAX_VALUE
+                coreComplete &&
+                    itunesOutcome.rateLimited &&
+                    !itunesOutcome.nonRateLimitFailure &&
+                    itunesOutcome.rateLimitCooldownUntilMs > observedNow ->
+                    itunesOutcome.rateLimitCooldownUntilMs
+                else -> null
+            }
+
+            mergeOnlineProviderResults(
+                imdbHits = imdbHits,
+                tmdbHits = tmdbOutcome.hits,
+                cinemetaHits = cinemetaOutcome.hits,
+                itunesHits = itunesOutcome.hits
+            )
         }
 
-        if (finalResults.isNotEmpty()) {
+        val resolvedExpiry = cacheExpiryMs
+        if (finalResults.isNotEmpty() && resolvedExpiry != null) {
             if (onlineSearchCache.size >= MAX_ONLINE_CACHE_ENTRIES) {
                 onlineSearchCache.clear()
             }
-            onlineSearchCache[cacheKey] = finalResults
+            onlineSearchCache[cacheKey] = CachedOnlineSearch(results = finalResults, expiresAtMs = resolvedExpiry)
         }
 
         return finalResults
@@ -652,30 +826,10 @@ object DesktopGlobalSearchEngine {
         }
     }
 
-    private fun fetchFromImdbPrimary(query: String): List<GlobalSearchResult>? {
-        val slug = query.trim()
-            .lowercase()
-            .replace(NON_ALNUM_REGEX, "_")
-            .trim('_')
-        if (slug.isBlank()) return emptyList()
-
-        val firstChar = slug.first().let { ch -> if (ch in 'a'..'z') ch else 'x' }
-        val endpoint = "https://v3.sg.media-imdb.com/suggestion/$firstChar/$slug.json"
-
-        val jsonText = executeHttpGet(
-            endpoint = endpoint,
-            userAgent = USER_AGENT_BROWSER,
-            acceptJson = true
-        ) ?: return null
-
-        val root = try {
-            JsonParser.parseString(jsonText).takeIf { it.isJsonObject }?.asJsonObject
-        } catch (_: Exception) {
-            null
-        } ?: return null
-
-        val items = root.get("d")?.takeIf { it.isJsonArray }?.asJsonArray ?: return emptyList()
-
+    private fun parseImdbSuggestionItems(
+        items: com.google.gson.JsonArray,
+        query: String
+    ): List<GlobalSearchResult> {
         val qLower = query.trim().lowercase()
         val qNorm = normalizeText(query)
         val qTokens = tokenize(qNorm)
@@ -694,10 +848,10 @@ object DesktopGlobalSearchEngine {
             // Strictly require canonical video title IDs (ignore actors nm*, companies co*, etc.)
             if (!imdbId.startsWith("tt") || !seenIds.add(imdbId)) continue
 
-            // Strictly filter to movie, tvSeries, or tvMiniSeries (ignoring shorts, video games, episodes)
+            // Strictly filter to movie, tvMovie, tvSeries, or tvMiniSeries
             val qid = safeString(item, "qid").trim()
             val mediaType = when (qid.lowercase()) {
-                "movie" -> SearchMediaType.MOVIE
+                "movie", "tvmovie" -> SearchMediaType.MOVIE
                 "tvseries", "tvminiseries" -> SearchMediaType.TV_SERIES
                 else -> continue
             }
@@ -717,7 +871,7 @@ object DesktopGlobalSearchEngine {
             val imageObj = item.get("i")?.takeIf { it.isJsonObject }?.asJsonObject
             var posterUrl = if (imageObj != null) safeString(imageObj, "imageUrl").trim() else ""
             if (posterUrl.contains("._V1_")) {
-                posterUrl = posterUrl.replace(IMDB_IMAGE_RESIZE_REGEX, "._V1_UX500$1")
+                posterUrl = posterUrl.replace(IMDB_IMAGE_RESIZE_REGEX, "._V1_FMjpg_UX600_.jpg")
             }
 
             val directTitleScore = scorePrimaryTitle(title, qLower, qNorm, qTokens)
@@ -767,6 +921,56 @@ object DesktopGlobalSearchEngine {
         )
     }
 
+    private suspend fun fetchFromImdbPrimary(query: String): List<GlobalSearchResult>? {
+        val encodedTitle = encodeUrlComponent(query.trim())
+        val primaryEndpoint = "https://v3.sg.media-imdb.com/suggestion/x/$encodedTitle.json"
+        var jsonText = executeHttpGet(
+            endpoint = primaryEndpoint,
+            userAgent = USER_AGENT_BROWSER,
+            acceptJson = true
+        )
+
+        var root = jsonText?.let { raw ->
+            try {
+                JsonParser.parseString(raw).takeIf { it.isJsonObject }?.asJsonObject
+            } catch (_: Exception) {
+                null
+            }
+        }
+        var items = root?.get("d")?.takeIf { it.isJsonArray }?.asJsonArray
+        val primaryParsed = if (items != null && items.size() > 0) {
+            parseImdbSuggestionItems(items, query)
+        } else {
+            emptyList()
+        }
+        if (primaryParsed.isNotEmpty()) {
+            return primaryParsed
+        }
+
+        val slug = query.trim()
+            .lowercase()
+            .replace(NON_ALNUM_REGEX, "_")
+            .trim('_')
+        if (slug.isBlank()) return if (root == null) null else emptyList()
+
+        val firstChar = slug.first().let { ch -> if (ch in 'a'..'z' || ch in '0'..'9') ch else 'x' }
+        val fallbackEndpoint = "https://v3.sg.media-imdb.com/suggestion/$firstChar/$slug.json"
+        jsonText = executeHttpGet(
+            endpoint = fallbackEndpoint,
+            userAgent = USER_AGENT_BROWSER,
+            acceptJson = true
+        ) ?: return null
+
+        root = try {
+            JsonParser.parseString(jsonText).takeIf { it.isJsonObject }?.asJsonObject
+        } catch (_: Exception) {
+            null
+        } ?: return null
+
+        items = root.get("d")?.takeIf { it.isJsonArray }?.asJsonArray ?: return emptyList()
+        return parseImdbSuggestionItems(items, query)
+    }
+
     // -------------------------------------------------------------------------
     // SECONDARY ONLINE PROVIDER: TMDB v3 MULTI-SEARCH
     // -------------------------------------------------------------------------
@@ -774,12 +978,19 @@ object DesktopGlobalSearchEngine {
     private suspend fun searchTmdbSecondary(query: String): List<GlobalSearchResult>? {
         return withTimeoutOrNull(PROVIDER_TIMEOUT_MS) {
             withContext(Dispatchers.IO) {
-                fetchFromTmdbMultiSearch(query)
+                try {
+                    fetchFromTmdbMultiSearch(query)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    System.err.println("[DesktopGlobalSearchEngine] TMDb secondary failed: ${e.message}")
+                    null
+                }
             }
         }
     }
 
-    private fun fetchFromTmdbMultiSearch(query: String): List<GlobalSearchResult>? {
+    private suspend fun fetchFromTmdbMultiSearch(query: String): List<GlobalSearchResult>? {
         val encodedQuery = encodeUrlComponent(query)
         val endpoint =
             "https://api.themoviedb.org/3/search/multi?api_key=$TMDB_API_KEY&query=$encodedQuery&include_adult=false&language=en-US&page=1"
@@ -860,7 +1071,8 @@ object DesktopGlobalSearchEngine {
             val leetScore = scorePrimaryTitle(normalizeLeetspeak(normalizeText(title)), qLeet, qLeet, qLeetTokens)
             val titleScore = maxOf(directScore, leetScore)
             val positionBonus = (resultsArray.size() - i).coerceAtLeast(0) * 5
-            val popularityBonus = popularity.coerceAtMost(100.0).roundToInt()
+            val finitePopularity = if (popularity.isFinite()) popularity else 0.0
+            val popularityBonus = finitePopularity.coerceIn(0.0, 100.0).roundToInt()
             val posterBonus = if (posterUrl.isNotBlank()) 25 else 0
             val relevance = titleScore + positionBonus + popularityBonus + posterBonus
 
@@ -902,7 +1114,7 @@ object DesktopGlobalSearchEngine {
     // ON-DEMAND DETAIL ENRICHER: TMDB /find/{imdb_id}
     // -------------------------------------------------------------------------
 
-    private fun fetchTmdbDetailsByImdbId(
+    private suspend fun fetchTmdbDetailsByImdbId(
         baseItem: GlobalSearchResult,
         imdbId: String
     ): GlobalSearchResult? {
@@ -957,11 +1169,18 @@ object DesktopGlobalSearchEngine {
         item: GlobalSearchResult,
         enriched: GlobalSearchResult
     ): GlobalSearchResult {
+        val resolvedPoster = item.posterUrl.ifBlank { enriched.posterUrl }
+        val resolvedFallback = listOfNotNull(
+            item.fallbackPosterUrl?.takeIf { it.isNotBlank() },
+            enriched.posterUrl.takeIf { it.isNotBlank() }
+        ).firstOrNull { it != resolvedPoster }
+
         return item.copy(
             overview = item.overview.ifBlank { enriched.overview },
             rating = if (item.rating > 0.0) item.rating else enriched.rating,
             backdropUrl = item.backdropUrl.ifBlank { enriched.backdropUrl },
-            posterUrl = item.posterUrl.ifBlank { enriched.posterUrl },
+            posterUrl = resolvedPoster,
+            fallbackPosterUrl = resolvedFallback,
             genre = item.genre.ifBlank { enriched.genre },
             year = item.year.ifBlank { enriched.year }
         )
@@ -986,27 +1205,55 @@ object DesktopGlobalSearchEngine {
     // TERTIARY FALLBACK: PARALLEL CINEMETA (MOVIE + SERIES)
     // -------------------------------------------------------------------------
 
-    private suspend fun fetchFromCinemetaFallback(query: String): List<GlobalSearchResult> = coroutineScope {
+    private suspend fun fetchFromCinemetaFallback(query: String): List<GlobalSearchResult> =
+        fetchFromCinemetaFallbackWithStatus(query).first
+
+    private suspend fun fetchFromCinemetaFallbackWithStatus(
+        query: String,
+        onPartialHits: (List<GlobalSearchResult>) -> Unit = {}
+    ): Pair<List<GlobalSearchResult>, Boolean> = supervisorScope {
+        val moviesRef = AtomicReference<List<GlobalSearchResult>?>(null)
+        val seriesRef = AtomicReference<List<GlobalSearchResult>?>(null)
+        val partialLock = Any()
+
+        fun publishPartial() {
+            synchronized(partialLock) {
+                val combined = moviesRef.get().orEmpty() + seriesRef.get().orEmpty()
+                if (combined.isNotEmpty()) {
+                    onPartialHits(deduplicateCinemetaResults(combined))
+                }
+            }
+        }
+
         val cinemetaMoviesDeferred = async(Dispatchers.IO) {
             withTimeoutOrNull(PROVIDER_TIMEOUT_MS) {
                 fetchFromCinemeta(query = query, isSeries = false)
-            }.orEmpty()
+            }?.also {
+                moviesRef.set(it)
+                publishPartial()
+            }
         }
 
         val cinemetaSeriesDeferred = async(Dispatchers.IO) {
             withTimeoutOrNull(PROVIDER_TIMEOUT_MS) {
                 fetchFromCinemeta(query = query, isSeries = true)
-            }.orEmpty()
+            }?.also {
+                seriesRef.set(it)
+                publishPartial()
+            }
         }
 
-        val combined = cinemetaMoviesDeferred.await() + cinemetaSeriesDeferred.await()
-        deduplicateCinemetaResults(combined)
+        val moviesRes = runCatching { cinemetaMoviesDeferred.await() }.getOrNull()
+        val seriesRes = runCatching { cinemetaSeriesDeferred.await() }.getOrNull()
+        val hadFailure = moviesRes == null || seriesRes == null
+        val combined = moviesRef.get().orEmpty() + seriesRef.get().orEmpty()
+        deduplicateCinemetaResults(combined) to hadFailure
     }
 
-    private fun fetchFromCinemeta(
+    private suspend fun fetchFromCinemeta(
         query: String,
         isSeries: Boolean
-    ): List<GlobalSearchResult> {
+    ): List<GlobalSearchResult>? {
         val catalogType = if (isSeries) "series" else "movie"
         val mediaType = if (isSeries) SearchMediaType.TV_SERIES else SearchMediaType.MOVIE
         val encodedQuery = encodeUrlComponent(query)
@@ -1016,13 +1263,13 @@ object DesktopGlobalSearchEngine {
             endpoint = endpoint,
             userAgent = USER_AGENT_DESKTOP,
             acceptJson = true
-        ) ?: return emptyList()
+        ) ?: return null
 
         val root = try {
             JsonParser.parseString(jsonText).takeIf { it.isJsonObject }?.asJsonObject
         } catch (_: Exception) {
             null
-        } ?: return emptyList()
+        } ?: return null
 
         val metas = root.get("metas")?.takeIf { it.isJsonArray }?.asJsonArray ?: return emptyList()
 
@@ -1094,27 +1341,26 @@ object DesktopGlobalSearchEngine {
     }
 
     private fun deduplicateCinemetaResults(hits: List<GlobalSearchResult>): List<GlobalSearchResult> {
-        val byTitleAndType = LinkedHashMap<Pair<String, SearchMediaType>, GlobalSearchResult>()
-        val keyByExternalId = HashMap<String, Pair<String, SearchMediaType>>()
+        val byKey = LinkedHashMap<String, GlobalSearchResult>()
 
         for (candidate in hits) {
-            val normalizedKey = Pair(normalizeText(candidate.title), candidate.mediaType)
-            if (normalizedKey.first.isBlank()) continue
+            val normTitle = normalizeText(candidate.title)
+            if (normTitle.isBlank()) continue
 
-            val existingKey = if (candidate.externalId.isNotBlank()) {
-                keyByExternalId[candidate.externalId] ?: normalizedKey
+            val canonicalExt = candidate.imdbId.trim().ifBlank {
+                candidate.externalId.trim().takeIf { it.isNotBlank() && !it.startsWith("cinemeta_") }.orEmpty()
+            }
+            val dedupeKey = if (canonicalExt.isNotBlank()) {
+                "${candidate.mediaType.name}|id|${canonicalExt.lowercase()}"
             } else {
-                normalizedKey
+                "${candidate.mediaType.name}|title|$normTitle|${candidate.year.trim()}"
             }
 
-            val existing = byTitleAndType[existingKey]
+            val existing = byKey[dedupeKey]
             if (existing == null) {
-                byTitleAndType[normalizedKey] = candidate
-                if (candidate.externalId.isNotBlank()) {
-                    keyByExternalId[candidate.externalId] = normalizedKey
-                }
+                byKey[dedupeKey] = candidate
             } else {
-                byTitleAndType[existingKey] = existing.copy(
+                byKey[dedupeKey] = existing.copy(
                     year = existing.year.ifBlank { candidate.year },
                     overview = existing.overview.ifBlank { candidate.overview },
                     rating = if (existing.rating > 0.0) existing.rating else candidate.rating,
@@ -1127,7 +1373,385 @@ object DesktopGlobalSearchEngine {
             }
         }
 
-        return byTitleAndType.values.sortedWith(
+        return byKey.values.sortedWith(
+            compareByDescending<GlobalSearchResult> { it.relevanceScore }
+                .thenByDescending { it.rating }
+                .thenBy { it.title.lowercase() }
+        )
+    }
+
+    // -------------------------------------------------------------------------
+    // QUATERNARY FALLBACK: ITUNES SEARCH API + MULTI-PROVIDER MERGER
+    // -------------------------------------------------------------------------
+
+    private data class ItunesSearchOutcome(
+        val hits: List<GlobalSearchResult>,
+        val hadFailure: Boolean,
+        val rateLimited: Boolean = false,
+        val nonRateLimitFailure: Boolean = false,
+        val rateLimitCooldownUntilMs: Long = 0L
+    )
+
+    private data class ItunesFetchStatus(
+        val hits: List<GlobalSearchResult>?,
+        val rateLimited: Boolean = false,
+        val cooldownUntilMs: Long = 0L
+    )
+
+    private suspend fun searchItunesFallback(query: String): List<GlobalSearchResult> =
+        searchItunesFallbackWithStatus(query).hits
+
+    private suspend fun searchItunesFallbackWithStatus(
+        query: String,
+        onPartialHits: (List<GlobalSearchResult>) -> Unit = {}
+    ): ItunesSearchOutcome = supervisorScope {
+        val observedCooldownUntil = itunesRateLimitedUntilMs.get()
+        if (System.currentTimeMillis() < observedCooldownUntil) {
+            return@supervisorScope ItunesSearchOutcome(
+                hits = emptyList(),
+                hadFailure = true,
+                rateLimited = true,
+                nonRateLimitFailure = false,
+                rateLimitCooldownUntilMs = observedCooldownUntil
+            )
+        }
+
+        val moviesRef = AtomicReference<List<GlobalSearchResult>?>(null)
+        val seriesRef = AtomicReference<List<GlobalSearchResult>?>(null)
+        val partialLock = Any()
+
+        fun publishPartial() {
+            synchronized(partialLock) {
+                val combined = moviesRef.get().orEmpty() + seriesRef.get().orEmpty()
+                if (combined.isNotEmpty()) {
+                    onPartialHits(combined)
+                }
+            }
+        }
+
+        val moviesDeferred = async(Dispatchers.IO) {
+            withTimeoutOrNull(PROVIDER_TIMEOUT_MS) {
+                fetchFromItunesWithStatus(query = query, isSeries = false)
+            }?.also { status ->
+                status.hits?.let {
+                    moviesRef.set(it)
+                    publishPartial()
+                }
+            }
+        }
+        val seriesDeferred = async(Dispatchers.IO) {
+            withTimeoutOrNull(PROVIDER_TIMEOUT_MS) {
+                fetchFromItunesWithStatus(query = query, isSeries = true)
+            }?.also { status ->
+                status.hits?.let {
+                    seriesRef.set(it)
+                    publishPartial()
+                }
+            }
+        }
+        val moviesStatus = runCatching { moviesDeferred.await() }.getOrNull()
+        val seriesStatus = runCatching { seriesDeferred.await() }.getOrNull()
+        val moviesRes = moviesStatus?.hits
+        val seriesRes = seriesStatus?.hits
+        val moviesRateLimited = moviesStatus?.rateLimited == true
+        val seriesRateLimited = seriesStatus?.rateLimited == true
+        val rateLimited = moviesRateLimited || seriesRateLimited
+        val moviesFailedOther = moviesRes == null && !moviesRateLimited
+        val seriesFailedOther = seriesRes == null && !seriesRateLimited
+        val nonRateLimitFailure = moviesFailedOther || seriesFailedOther
+        val hadFailure = moviesRes == null || seriesRes == null
+        val cooldownDeadline = maxOf(
+            moviesStatus?.cooldownUntilMs ?: 0L,
+            seriesStatus?.cooldownUntilMs ?: 0L
+        )
+        ItunesSearchOutcome(
+            hits = moviesRef.get().orEmpty() + seriesRef.get().orEmpty(),
+            hadFailure = hadFailure,
+            rateLimited = rateLimited,
+            nonRateLimitFailure = nonRateLimitFailure,
+            rateLimitCooldownUntilMs = cooldownDeadline
+        )
+    }
+
+    private suspend fun fetchFromItunesWithStatus(
+        query: String,
+        isSeries: Boolean
+    ): ItunesFetchStatus {
+        val encoded = URLEncoder.encode(query, Charsets.UTF_8.name())
+        val mediaParam = if (isSeries) "tvShow" else "movie"
+        val endpoint = "https://itunes.apple.com/search?term=$encoded&media=$mediaParam&limit=5"
+
+        val httpRes = executeHttpGetWithStatus(
+            endpoint = endpoint,
+            userAgent = "ClotubeDesktop/2.1",
+            acceptJson = true
+        )
+        if (httpRes.statusCode == 429) {
+            val cooldownDeadline = System.currentTimeMillis() + 60_000L
+            itunesRateLimitedUntilMs.set(cooldownDeadline)
+            return ItunesFetchStatus(hits = null, rateLimited = true, cooldownUntilMs = cooldownDeadline)
+        }
+        val jsonText = httpRes.body ?: return ItunesFetchStatus(hits = null)
+
+        val root = try {
+            JsonParser.parseString(jsonText).takeIf { it.isJsonObject }?.asJsonObject
+        } catch (_: Exception) {
+            null
+        } ?: return ItunesFetchStatus(hits = null)
+
+        val resultsArray = root.get("results")?.takeIf { it.isJsonArray }?.asJsonArray
+            ?: return ItunesFetchStatus(hits = null)
+        val mediaType = if (isSeries) SearchMediaType.TV_SERIES else SearchMediaType.MOVIE
+
+        val qLower = query.lowercase()
+        val qNorm = normalizeText(query)
+        val qTokens = tokenize(qNorm)
+
+        val parsed = ArrayList<GlobalSearchResult>(resultsArray.size())
+        val seenKeys = HashSet<String>()
+
+        for (i in 0 until resultsArray.size()) {
+            val item = resultsArray.get(i)?.takeIf { it.isJsonObject }?.asJsonObject ?: continue
+            val rawTitle = if (isSeries) {
+                safeString(item, "collectionName").ifBlank { safeString(item, "trackName") }
+            } else {
+                safeString(item, "trackName").ifBlank { safeString(item, "collectionName") }
+            }.trim()
+            if (rawTitle.isBlank()) continue
+
+            val cleanTitle = if (isSeries) {
+                rawTitle.replace(Regex("(?i),?\\s*(Season|Series|Complete)\\s*\\d+.*$"), "").trim()
+            } else {
+                rawTitle
+            }
+            if (cleanTitle.isBlank()) continue
+
+            val titleNorm = normalizeText(cleanTitle)
+            if (titleNorm.isBlank()) continue
+
+            val rawArt = safeString(item, "artworkUrl100").trim()
+            val posterUrl = if (rawArt.isNotBlank()) rawArt.replace("100x100bb", "600x900bb") else ""
+            if (posterUrl.isBlank()) continue
+
+            val isSeasonEntry = isSeries && rawTitle != cleanTitle
+            val releaseDate = safeString(item, "releaseDate")
+            val year = if (isSeries) "" else extractFourDigitYear(releaseDate)
+            val genre = safeString(item, "primaryGenreName").replace("&", "•").trim()
+            val overview = safeString(item, "longDescription").ifBlank { safeString(item, "shortDescription") }.trim()
+            val itunesId = safeLong(item, if (isSeries) "collectionId" else "trackId")
+                ?: safeLong(item, "trackId")
+                ?: safeLong(item, "collectionId")
+            val dedupeKey = if (isSeries) {
+                "tv|$titleNorm"
+            } else if (itunesId != null && itunesId > 0L) {
+                "movie|id|$itunesId"
+            } else {
+                "movie|title|$titleNorm|$year"
+            }
+            if (!seenKeys.add(dedupeKey)) continue
+
+            // For iTunes TV search, season-level collectionId/releaseDate must never act as verified series identity
+            val canonicalId = if (isSeries) {
+                if (isSeasonEntry) {
+                    "itunes_tv_season_${itunesId ?: "${titleNorm.replace(' ', '_')}_$i"}"
+                } else {
+                    "itunes_tv_unverified_${itunesId ?: "${titleNorm.replace(' ', '_')}_$i"}"
+                }
+            } else if (itunesId != null && itunesId > 0L) {
+                "itunes_movie_$itunesId"
+            } else {
+                "itunes_movie_${titleNorm.replace(' ', '_')}_$i"
+            }
+
+            val titleScore = scorePrimaryTitle(cleanTitle, qLower, qNorm, qTokens)
+            parsed.add(
+                GlobalSearchResult(
+                    id = canonicalId,
+                    title = cleanTitle,
+                    originalTitle = cleanTitle,
+                    mediaType = mediaType,
+                    isInDrive = false,
+                    year = year,
+                    overview = overview,
+                    rating = 0.0,
+                    posterUrl = posterUrl,
+                    backdropUrl = "",
+                    genre = genre,
+                    castSubtitle = "",
+                    imdbId = "",
+                    driveMediaItem = null,
+                    parentSeriesItem = null,
+                    episodeId = null,
+                    seasonNumber = null,
+                    episodeNumber = null,
+                    externalSource = if (isSeries) "ITUNES_SEASON" else "ITUNES",
+                    externalId = if (isSeries) "" else canonicalId,
+                    relevanceScore = titleScore + (resultsArray.size() - i) * 3
+                )
+            )
+        }
+
+        return ItunesFetchStatus(hits = parsed)
+    }
+
+    private fun collectProviderIds(res: GlobalSearchResult): LinkedHashSet<String> {
+        val ids = LinkedHashSet<String>()
+        if (res.externalSource.equals("ITUNES_SEASON", ignoreCase = true)) {
+            return ids
+        }
+        if (res.id.isNotBlank()) ids.add(res.id.trim())
+        if (res.externalId.isNotBlank()) ids.add(res.externalId.trim())
+        if (res.imdbId.isNotBlank()) ids.add(res.imdbId.trim())
+        for (pid in res.matchedProviderIds) {
+            if (pid.isNotBlank()) ids.add(pid.trim())
+        }
+        return ids
+    }
+
+    private fun mergeOnlineProviderResults(
+        imdbHits: List<GlobalSearchResult>,
+        tmdbHits: List<GlobalSearchResult>,
+        cinemetaHits: List<GlobalSearchResult>,
+        itunesHits: List<GlobalSearchResult>
+    ): List<GlobalSearchResult> {
+        data class MergedBucket(
+            var primary: GlobalSearchResult,
+            var tmdbExternalId: String? = primary.externalId
+                .takeIf { primary.externalSource.equals("TMDB", ignoreCase = true) && it.isNotBlank() },
+            val secondaryPosters: LinkedHashSet<String> = linkedSetOf(),
+            val providerIds: LinkedHashSet<String> = collectProviderIds(primary)
+        )
+
+        val buckets = ArrayList<MergedBucket>()
+
+        fun titlesMatchStrong(bucket: MergedBucket, b: GlobalSearchResult): Boolean {
+            val a = bucket.primary
+            if (a.mediaType != b.mediaType) return false
+            if (a.imdbId.isNotBlank() && b.imdbId.isNotBlank()) {
+                return a.imdbId.equals(b.imdbId, ignoreCase = true)
+            }
+            if (bucket.tmdbExternalId != null &&
+                b.externalSource.equals("TMDB", ignoreCase = true) &&
+                b.externalId.isNotBlank()
+            ) {
+                return bucket.tmdbExternalId.equals(b.externalId, ignoreCase = true)
+            }
+            val aNorm = normalizeIdentityTitle(a.title)
+            val bNorm = normalizeIdentityTitle(b.title)
+            val aOrigNorm = normalizeIdentityTitle(a.originalTitle)
+            val bOrigNorm = normalizeIdentityTitle(b.originalTitle)
+            val titleMatches = (aNorm.isNotBlank() && (aNorm == bNorm || aNorm == bOrigNorm)) ||
+                (aOrigNorm.isNotBlank() && (aOrigNorm == bNorm || aOrigNorm == bOrigNorm))
+            if (!titleMatches) return false
+
+            // Require an exact 4-digit release year match before merging records without a shared canonical ID
+            val y1 = a.year.toIntOrNull() ?: return false
+            val y2 = b.year.toIntOrNull() ?: return false
+            return y1 == y2
+        }
+
+        fun mergeInto(bucket: MergedBucket, candidate: GlobalSearchResult) {
+            val base = bucket.primary
+            bucket.providerIds.addAll(collectProviderIds(candidate))
+            val primaryPoster = base.posterUrl.ifBlank { candidate.posterUrl }
+            if (candidate.posterUrl.isNotBlank() && candidate.posterUrl != primaryPoster) {
+                bucket.secondaryPosters.add(candidate.posterUrl)
+            }
+            candidate.fallbackPosterUrl?.takeIf { it.isNotBlank() && it != primaryPoster }?.let {
+                bucket.secondaryPosters.add(it)
+            }
+
+            if (bucket.tmdbExternalId == null &&
+                candidate.externalSource.equals("TMDB", ignoreCase = true) &&
+                candidate.externalId.isNotBlank()
+            ) {
+                bucket.tmdbExternalId = candidate.externalId
+            }
+
+            bucket.primary = base.copy(
+                originalTitle = base.originalTitle.ifBlank { candidate.originalTitle },
+                year = base.year.ifBlank { candidate.year },
+                overview = base.overview.ifBlank { candidate.overview },
+                rating = if (base.rating > 0.0) base.rating else candidate.rating,
+                posterUrl = primaryPoster,
+                backdropUrl = base.backdropUrl.ifBlank { candidate.backdropUrl },
+                genre = base.genre.ifBlank { candidate.genre },
+                castSubtitle = base.castSubtitle.ifBlank { candidate.castSubtitle },
+                imdbId = base.imdbId.ifBlank { candidate.imdbId },
+                relevanceScore = maxOf(base.relevanceScore, candidate.relevanceScore)
+            )
+        }
+
+        fun findBestBucket(
+            candidate: GlobalSearchResult,
+            batchTitleCounts: Map<Pair<String, SearchMediaType>, Int>
+        ): MergedBucket? {
+            if (candidate.imdbId.isNotBlank()) {
+                val idMatch = buckets.firstOrNull {
+                    it.primary.mediaType == candidate.mediaType &&
+                        it.primary.imdbId.equals(candidate.imdbId, ignoreCase = true)
+                }
+                if (idMatch != null) return idMatch
+            }
+            if (candidate.externalSource.equals("TMDB", ignoreCase = true) && candidate.externalId.isNotBlank()) {
+                val tmdbMatch = buckets.firstOrNull {
+                    it.primary.mediaType == candidate.mediaType &&
+                        it.tmdbExternalId != null &&
+                        it.tmdbExternalId.equals(candidate.externalId, ignoreCase = true)
+                }
+                if (tmdbMatch != null) return tmdbMatch
+            }
+
+            // Reject title fallback when the current provider itself returned multiple hits with the same title
+            val candTitleCount = batchTitleCounts[Pair(normalizeIdentityTitle(candidate.title), candidate.mediaType)] ?: 0
+            if (candTitleCount > 1) return null
+
+            val titleMatches = buckets.filter { titlesMatchStrong(it, candidate) }
+            return if (titleMatches.size == 1) titleMatches.first() else null
+        }
+
+        fun mergeBatch(
+            hits: List<GlobalSearchResult>,
+            allowNewBuckets: Boolean
+        ) {
+            val batchTitleCounts = hits.groupingBy { Pair(normalizeIdentityTitle(it.title), it.mediaType) }.eachCount()
+            for (hit in hits) {
+                val existing = findBestBucket(hit, batchTitleCounts)
+                if (existing != null) {
+                    mergeInto(existing, hit)
+                } else if (allowNewBuckets) {
+                    buckets.add(MergedBucket(primary = hit))
+                }
+            }
+        }
+
+        // 1. Seed with IMDb (Primary)
+        mergeBatch(imdbHits, allowNewBuckets = true)
+
+        // 2. Merge TMDb (Secondary)
+        mergeBatch(tmdbHits, allowNewBuckets = true)
+
+        // 3. Merge Cinemeta (Fallback 1)
+        mergeBatch(cinemetaHits, allowNewBuckets = true)
+
+        // 4. Merge iTunes (Fallback 2): standalone fallback for all hits when primary providers returned nothing; otherwise exclude unverified TV season rows
+        val standaloneFallbackOnly = buckets.isEmpty()
+        val eligibleItunesHits = if (standaloneFallbackOnly) {
+            itunesHits
+        } else {
+            itunesHits.filterNot { it.externalSource.equals("ITUNES_SEASON", ignoreCase = true) }
+        }
+        mergeBatch(eligibleItunesHits, allowNewBuckets = standaloneFallbackOnly)
+
+        return buckets.map { bucket ->
+            val base = bucket.primary
+            val resolvedFallback = bucket.secondaryPosters.firstOrNull { it != base.posterUrl }
+                ?: base.fallbackPosterUrl?.takeIf { it.isNotBlank() && it != base.posterUrl }
+            base.copy(
+                fallbackPosterUrl = resolvedFallback,
+                matchedProviderIds = bucket.providerIds.toSet()
+            )
+        }.sortedWith(
             compareByDescending<GlobalSearchResult> { it.relevanceScore }
                 .thenByDescending { it.rating }
                 .thenBy { it.title.lowercase() }
@@ -1194,37 +1818,90 @@ object DesktopGlobalSearchEngine {
     // HTTP & JSON UTILITIES
     // -------------------------------------------------------------------------
 
-    private fun executeHttpGet(
+    private data class HttpGetResponse(
+        val body: String?,
+        val statusCode: Int
+    )
+
+    private suspend fun executeHttpGet(
         endpoint: String,
         userAgent: String,
         acceptJson: Boolean
-    ): String? {
-        var connection: HttpURLConnection? = null
-        return try {
-            val url = URI(endpoint).toURL()
-            connection = (url.openConnection() as HttpURLConnection).apply {
-                requestMethod = "GET"
-                connectTimeout = HTTP_CONNECT_TIMEOUT_MS
-                readTimeout = HTTP_READ_TIMEOUT_MS
-                instanceFollowRedirects = true
-                setRequestProperty("User-Agent", userAgent)
-                if (acceptJson) {
-                    setRequestProperty("Accept", "application/json")
+    ): String? = executeHttpGetWithStatus(endpoint, userAgent, acceptJson).body
+
+    private suspend fun executeHttpGetWithStatus(
+        endpoint: String,
+        userAgent: String,
+        acceptJson: Boolean
+    ): HttpGetResponse = suspendCancellableCoroutine { cont ->
+        val connRef = AtomicReference<HttpURLConnection?>(null)
+        val taskRef = AtomicReference<FutureTask<Unit>?>(null)
+        val task = FutureTask<Unit> {
+            if (!cont.isActive) return@FutureTask
+            try {
+                val url = URI(endpoint).toURL()
+                val connection = (url.openConnection() as HttpURLConnection).apply {
+                    requestMethod = "GET"
+                    connectTimeout = HTTP_CONNECT_TIMEOUT_MS
+                    readTimeout = HTTP_READ_TIMEOUT_MS
+                    instanceFollowRedirects = true
+                    setRequestProperty("User-Agent", userAgent)
+                    if (acceptJson) {
+                        setRequestProperty("Accept", "application/json")
+                    }
+                }
+                connRef.set(connection)
+                if (!cont.isActive) {
+                    return@FutureTask
+                }
+
+                val code = connection.responseCode
+                val body = if (code in 200..299) {
+                    connection.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+                } else {
+                    null
+                }
+                if (cont.isActive) {
+                    cont.resume(HttpGetResponse(body = body, statusCode = code))
+                }
+            } catch (e: Exception) {
+                if (cont.isActive) {
+                    val providerHost = runCatching { URI(endpoint).host }.getOrNull().orEmpty().ifBlank { "provider" }
+                    System.err.println("[DesktopGlobalSearchEngine] HTTP GET failed ($providerHost: ${e::class.simpleName})")
+                    cont.resume(HttpGetResponse(body = null, statusCode = -1))
+                }
+            } finally {
+                runCatching { connRef.getAndSet(null)?.disconnect() }
+            }
+        }
+        taskRef.set(task)
+        cont.invokeOnCancellation {
+            runCatching {
+                taskRef.get()?.let { queued ->
+                    queued.cancel(false)
+                    httpExecutor.remove(queued)
                 }
             }
-
-            if (connection.responseCode in 200..299) {
-                connection.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
-            } else {
-                null
-            }
-        } catch (e: CancellationException) {
-            throw e
+            runCatching { connRef.get()?.disconnect() }
+        }
+        if (!cont.isActive) {
+            return@suspendCancellableCoroutine
+        }
+        try {
+            httpExecutor.execute(task)
         } catch (e: Exception) {
-            System.err.println("[DesktopGlobalSearchEngine] HTTP GET failed for $endpoint: ${e.message}")
-            null
-        } finally {
-            connection?.disconnect()
+            if (cont.isActive) {
+                System.err.println("[DesktopGlobalSearchEngine] HTTP dispatch failed (${e::class.simpleName})")
+                cont.resume(HttpGetResponse(body = null, statusCode = -1))
+            }
+            return@suspendCancellableCoroutine
+        }
+        if (!cont.isActive) {
+            runCatching {
+                task.cancel(false)
+                httpExecutor.remove(task)
+                connRef.get()?.disconnect()
+            }
         }
     }
 
@@ -1235,6 +1912,13 @@ object DesktopGlobalSearchEngine {
         if (text.isBlank()) return ""
         return text.lowercase()
             .replace(NON_ALNUM_REGEX, " ")
+            .trim()
+    }
+
+    private fun normalizeIdentityTitle(text: String): String {
+        if (text.isBlank()) return ""
+        return text.lowercase()
+            .replace(UNICODE_NON_ALNUM_REGEX, " ")
             .trim()
     }
 
@@ -1283,7 +1967,7 @@ object DesktopGlobalSearchEngine {
     private fun safeDouble(obj: JsonObject, key: String): Double {
         val elem = obj.get(key) ?: return 0.0
         if (elem.isJsonNull || !elem.isJsonPrimitive) return 0.0
-        return try {
+        val parsed = try {
             elem.asDouble
         } catch (_: Exception) {
             try {
@@ -1292,6 +1976,7 @@ object DesktopGlobalSearchEngine {
                 0.0
             }
         }
+        return if (parsed.isFinite()) parsed else 0.0
     }
 
     private fun JsonElement.asIntOrNull(): Int? {

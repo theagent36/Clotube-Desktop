@@ -319,13 +319,17 @@ object DesktopWatchHistoryManager {
             snapshot.progressFraction.coerceIn(0f, 1f)
         }
 
-        synchronized(stateLock) {
-            archivedWatchedIds.remove(snapshot.mediaId)
-            archivedItems.remove(snapshot.mediaId)
-        }
-
         updateEntries {
             val id = snapshot.mediaId
+            val activeWatched = this["${id}_is_watched"]?.value as? Boolean
+            val wasAlreadyWatched = when (activeWatched) {
+                true -> true
+                false -> false
+                null -> archivedWatchedIds.contains(id) || (archivedItems[id]?.isWatched == true)
+            }
+            archivedWatchedIds.remove(id)
+            archivedItems.remove(id)
+
             val effectiveTitle = snapshot.episodeTitle?.takeIf { it.isNotBlank() }
                 ?: snapshot.displayTitle.ifBlank { snapshot.seriesTitle.orEmpty() }
             this["${id}_title"] = DesktopTypedEntry("string", effectiveTitle)
@@ -333,7 +337,7 @@ object DesktopWatchHistoryManager {
             this["${id}_dur"] = DesktopTypedEntry("long", effectiveDur)
             this["${id}_fraction"] = DesktopTypedEntry("float", effectiveFrac)
             this["${id}_timestamp"] = DesktopTypedEntry("long", nowTs)
-            this["${id}_is_watched"] = DesktopTypedEntry("boolean", false)
+            this["${id}_is_watched"] = DesktopTypedEntry("boolean", wasAlreadyWatched)
             this["${id}_is_series"] = DesktopTypedEntry("boolean", snapshot.isSeries)
 
             if (snapshot.isSeries && !snapshot.seriesId.isNullOrBlank()) {
@@ -508,12 +512,22 @@ object DesktopWatchHistoryManager {
         val now = System.currentTimeMillis()
         val effectiveDur = if (durationMs > 0L) durationMs else 45L * 60000L
         val fraction = (positionMs.toFloat() / effectiveDur.toFloat()).coerceIn(0f, 1f)
-        val isWatched = fraction >= 0.90f
-        val wasArchived = synchronized(stateLock) {
-            archivedWatchedIds.remove(fileId) || (archivedItems.remove(fileId) != null)
-        }
+        val reachedCompletionNow = fraction >= 0.90f
+
+        var wasArchived = false
 
         updateEntries {
+            val activeWatched = this["${fileId}_is_watched"]?.value as? Boolean
+            val wasAlreadyWatched = when (activeWatched) {
+                true -> true
+                false -> false
+                null -> archivedWatchedIds.contains(fileId) || (archivedItems[fileId]?.isWatched == true)
+            }
+            val removedId = archivedWatchedIds.remove(fileId)
+            val removedItem = archivedItems.remove(fileId) != null
+            wasArchived = removedId || removedItem
+            val isWatched = wasAlreadyWatched || reachedCompletionNow
+
             this["${fileId}_title"] = DesktopTypedEntry("string", title)
             this["${fileId}_pos"] = DesktopTypedEntry("long", positionMs)
             this["${fileId}_dur"] = DesktopTypedEntry("long", effectiveDur)
@@ -531,11 +545,11 @@ object DesktopWatchHistoryManager {
                 this["${fileId}_season_num"] = DesktopTypedEntry("int", sNum)
                 this["${fileId}_episode_num"] = DesktopTypedEntry("int", eNum)
 
-                if (isWatched) {
+                if (reachedCompletionNow) {
                     if (this["series_resume_${seriesId}_episode_id"]?.value == fileId) {
                         removeSeriesResumeKeys(this, seriesId)
                     }
-                } else {
+                } else if (!wasAlreadyWatched) {
                     val existingResumeEp = this["series_resume_${seriesId}_episode_id"]?.value as? String
                     val isMeaningfulProgress = positionMs >= 2000L
                     val isSameEp = existingResumeEp == fileId
@@ -557,7 +571,7 @@ object DesktopWatchHistoryManager {
             }
         }
 
-        if (isWatched && !isSeries && effectiveEmail.isNotBlank() && title.isNotBlank()) {
+        if (reachedCompletionNow && !isSeries && effectiveEmail.isNotBlank() && title.isNotBlank()) {
             runCatching {
                 DesktopWatchHistorySync.syncScope.launch {
                     val mutated = DesktopWatchlistManager.autoMarkWatchedIfEligible(
@@ -578,7 +592,7 @@ object DesktopWatchHistoryManager {
         syncContinueWatchingSnapshotAndHero(effectiveEmail, mutationTs = now)
 
         DesktopWatchHistorySync.pushHistoryAsync(
-            force = isWatched,
+            force = reachedCompletionNow,
             updateArchive = wasArchived
         )
     }
@@ -710,7 +724,9 @@ object DesktopWatchHistoryManager {
         if (fileId.isBlank()) return
         val now = System.currentTimeMillis()
         val wasArchived = synchronized(stateLock) {
-            archivedWatchedIds.remove(fileId) || (archivedItems.remove(fileId) != null)
+            val removedId = archivedWatchedIds.remove(fileId)
+            val removedItem = archivedItems.remove(fileId) != null
+            removedId || removedItem
         }
         val effectiveSeriesId = seriesId?.takeIf { it.isNotBlank() }
             ?: (volatileEntries["${fileId}_series_id"]?.value as? String)?.takeIf { it.isNotBlank() }
@@ -1816,7 +1832,9 @@ object DesktopWatchHistoryManager {
         val effectiveEmail = resolveEffectiveEmail(email)
         val now = System.currentTimeMillis()
         val archiveChanged = synchronized(stateLock) {
-            archivedWatchedIds.remove(mediaId) || (archivedItems.remove(mediaId) != null)
+            val removedId = archivedWatchedIds.remove(mediaId)
+            val removedItem = archivedItems.remove(mediaId) != null
+            removedId || removedItem
         }
         val seriesId = volatileEntries["${mediaId}_series_id"]?.value as? String
         updateEntries {

@@ -569,12 +569,13 @@ object DesktopWatchHistorySync {
 
             val existingEpTs = (result["${epId}_timestamp"]?.value as? Number)?.toLong() ?: 0L
             if (ts >= existingEpTs) {
+                val existingWatched = (result["${epId}_is_watched"]?.value as? Boolean) == true
                 result["${epId}_timestamp"] = DesktopTypedEntry("long", ts)
                 result["${epId}_pos"] = DesktopTypedEntry("long", pos)
                 result["${epId}_dur"] = DesktopTypedEntry("long", dur)
                 result["${epId}_fraction"] = DesktopTypedEntry("float", frac)
                 val isCompleted = dur > 0L && pos >= (dur * 0.90f)
-                result["${epId}_is_watched"] = DesktopTypedEntry("boolean", isCompleted)
+                result["${epId}_is_watched"] = DesktopTypedEntry("boolean", existingWatched || isCompleted)
             }
             result["${epId}_is_series"] = DesktopTypedEntry("boolean", true)
             result["${epId}_series_id"] = DesktopTypedEntry("string", seriesId)

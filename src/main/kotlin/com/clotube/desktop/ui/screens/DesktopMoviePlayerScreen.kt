@@ -459,6 +459,7 @@ fun DesktopMoviePlayerScreen(
     }
 
     var isScrubbing by remember { mutableStateOf(false) }
+    var showRemainingTime by remember { mutableStateOf(false) }
     var activePopup by remember { mutableStateOf(PlayerPopupType.NONE) }
     var seekFeedbackDirection by remember { mutableStateOf<SeekFeedbackDirection?>(null) }
     var seekFeedbackTrigger by remember { mutableIntStateOf(0) }
@@ -828,6 +829,8 @@ fun DesktopMoviePlayerScreen(
                                 player = activePlayer,
                                 timeMsProvider = effectiveCurrentTimeMs,
                                 durationMsProvider = effectiveTotalDurationMs,
+                                showRemainingTime = showRemainingTime,
+                                onToggleRemainingTime = { showRemainingTime = !showRemainingTime },
                                 onScrubbingStateChange = { isScrubbing = it },
                                 isFullscreen = true,
                                 currentSpeed = currentSpeed,
@@ -1129,6 +1132,8 @@ fun DesktopMoviePlayerScreen(
                                             player = activePlayer,
                                             timeMsProvider = effectiveCurrentTimeMs,
                                             durationMsProvider = effectiveTotalDurationMs,
+                                            showRemainingTime = showRemainingTime,
+                                            onToggleRemainingTime = { showRemainingTime = !showRemainingTime },
                                             onScrubbingStateChange = { isScrubbing = it },
                                             isFullscreen = false,
                                             currentSpeed = currentSpeed,
@@ -1985,22 +1990,17 @@ fun SlickVolumeSlider(
 }
 
 @Composable
-private fun IsolatedPlayerTimecode(
+private fun InteractivePlayerTimecode(
     player: DirectMemoryVideoPlayer?,
     timeMsProvider: () -> Long,
     durationMsProvider: () -> Long,
-    formatTime: (Long) -> String,
+    showRemainingTime: Boolean,
+    onToggleRemainingTime: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val latestTimeMsProvider by rememberUpdatedState(timeMsProvider)
     val latestDurationMsProvider by rememberUpdatedState(durationMsProvider)
 
-    val displayDurationMs by remember(player) {
-        derivedStateOf {
-            val provided = latestDurationMsProvider()
-            if (provided > 0L) provided else (player?.totalDurationMs ?: 0L)
-        }
-    }
     val displayCurrentMs by remember(player) {
         derivedStateOf {
             val provided = latestTimeMsProvider()
@@ -2008,15 +2008,66 @@ private fun IsolatedPlayerTimecode(
         }
     }
 
-    Text(
-        text = "${formatTime(displayCurrentMs)} / ${formatTime(displayDurationMs)}",
-        color = Color(0xFFCBD5E1),
-        fontSize = 12.sp,
-        fontFamily = FontFamily.Monospace,
-        fontWeight = FontWeight.Medium,
-        maxLines = 1,
+    val displayDurationMs by remember(player) {
+        derivedStateOf {
+            val provided = latestDurationMsProvider()
+            if (provided > 0L) provided else (player?.totalDurationMs ?: 0L)
+        }
+    }
+
+    val hoverInteraction = remember { MutableInteractionSource() }
+    val isHovered by hoverInteraction.collectIsHoveredAsState()
+
+    val rightSideText = if (showRemainingTime && displayDurationMs > 0L) {
+        val remainingMs = (displayDurationMs - displayCurrentMs).coerceAtLeast(0L)
+        "-${formatDuration(remainingMs)}"
+    } else {
+        formatDuration(displayDurationMs)
+    }
+
+    val timecodeStyle = LocalTextStyle.current.copy(fontFeatureSettings = "tnum")
+
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
         modifier = modifier
-    )
+            .clip(RoundedCornerShape(6.dp))
+            .background(if (isHovered) Color(0x1FFFFFFF) else Color.Transparent)
+            .pointerHoverIcon(PointerIcon.Hand)
+            .clickable(
+                interactionSource = hoverInteraction,
+                indication = null,
+                onClick = onToggleRemainingTime
+            )
+            .padding(horizontal = 6.dp, vertical = 3.dp)
+    ) {
+        Text(
+            text = formatDuration(displayCurrentMs),
+            color = Color(0xFFE2E8F0),
+            fontSize = 12.sp,
+            fontFamily = FontFamily.Monospace,
+            fontWeight = FontWeight.Medium,
+            style = timecodeStyle,
+            maxLines = 1
+        )
+        Text(
+            text = " / ",
+            color = Color(0xFF64748B),
+            fontSize = 12.sp,
+            fontFamily = FontFamily.Monospace,
+            fontWeight = FontWeight.Medium,
+            style = timecodeStyle,
+            maxLines = 1
+        )
+        Text(
+            text = rightSideText,
+            color = if (showRemainingTime) Color(0xFF93C5FD) else Color(0xFFCBD5E1),
+            fontSize = 12.sp,
+            fontFamily = FontFamily.Monospace,
+            fontWeight = FontWeight.Medium,
+            style = timecodeStyle,
+            maxLines = 1
+        )
+    }
 }
 
 @Composable
@@ -2275,6 +2326,8 @@ private fun BottomTransportBar(
     player: DirectMemoryVideoPlayer?,
     timeMsProvider: () -> Long,
     durationMsProvider: () -> Long,
+    showRemainingTime: Boolean,
+    onToggleRemainingTime: () -> Unit,
     onScrubbingStateChange: (Boolean) -> Unit,
     isFullscreen: Boolean,
     currentSpeed: Float,
@@ -2427,11 +2480,12 @@ private fun BottomTransportBar(
 
                 Spacer(modifier = Modifier.width(4.dp))
 
-                IsolatedPlayerTimecode(
+                InteractivePlayerTimecode(
                     player = player,
                     timeMsProvider = timeMsProvider,
                     durationMsProvider = durationMsProvider,
-                    formatTime = ::formatDuration
+                    showRemainingTime = showRemainingTime,
+                    onToggleRemainingTime = onToggleRemainingTime
                 )
             }
 

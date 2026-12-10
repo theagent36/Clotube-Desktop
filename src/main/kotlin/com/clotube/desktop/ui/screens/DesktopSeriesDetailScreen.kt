@@ -446,7 +446,7 @@ fun DesktopSeriesDetailScreen(
         if (activePlayer.boundMediaId.isNotEmpty() && activePlayer.boundMediaId != ep.id) return
 
         val pos = activePlayer.currentTimeMs
-        val dur = activePlayer.totalDurationMs
+        val dur = activePlayer.totalDurationMs.takeIf { it > 0L } ?: ep.durationMs
         if (pos < 1500L && !allowZeroOverwrite) return
 
         DesktopWatchHistoryManager.recordPlaybackProgress(
@@ -514,9 +514,11 @@ fun DesktopSeriesDetailScreen(
         }
     }
 
+    val latestSaveProgressOnDispose by rememberUpdatedState { saveActiveEpisodeProgress(false) }
+
     DisposableEffect(Unit) {
         onDispose {
-            saveActiveEpisodeProgress(false)
+            latestSaveProgressOnDispose()
             DesktopWatchHistorySync.pushHistoryAsync(force = true)
             val p = player
             val pending = pendingReleasePlayer
@@ -595,18 +597,20 @@ fun DesktopSeriesDetailScreen(
                     if (!isDriveTimestampLoaded) return@let
                     if (p == null || !p.isTargetFrameReady) return@let
                     if (p.boundMediaId.isNotEmpty() && p.boundMediaId != ep.id) return@let
+                    val effDur = p.totalDurationMs.takeIf { it > 0L } ?: ep.durationMs
                     DesktopWatchHistoryManager.recordPlaybackProgress(
                         email = userEmail,
                         fileId = ep.id,
                         title = ep.title,
                         positionMs = currentPos,
-                        durationMs = ep.durationMs,
+                        durationMs = effDur,
                         isSeries = true,
                         seriesId = series.id,
                         seasonNumber = ep.seasonNumber,
-                        episodeNumber = ep.episodeNumber
+                        episodeNumber = ep.episodeNumber,
+                        allowZeroOverwrite = true
                     )
-                    val isCompleted = ep.durationMs > 0L && currentPos >= (ep.durationMs * 0.90f)
+                    val isCompleted = effDur > 0L && currentPos >= (effDur * 0.90f)
                     DesktopWatchHistorySync.pushHistoryAsync(force = isCompleted)
                 }
             },
@@ -1022,18 +1026,20 @@ fun DesktopSeriesDetailScreen(
                                     if (!isDriveTimestampLoaded) return@let
                                     if (p == null || !p.isTargetFrameReady) return@let
                                     if (p.boundMediaId.isNotEmpty() && p.boundMediaId != ep.id) return@let
+                                    val effDur = p.totalDurationMs.takeIf { it > 0L } ?: ep.durationMs
                                     DesktopWatchHistoryManager.recordPlaybackProgress(
                                         email = userEmail,
                                         fileId = ep.id,
                                         title = ep.title,
                                         positionMs = currentPos,
-                                        durationMs = ep.durationMs,
+                                        durationMs = effDur,
                                         isSeries = true,
                                         seriesId = series.id,
                                         seasonNumber = ep.seasonNumber,
-                                        episodeNumber = ep.episodeNumber
+                                        episodeNumber = ep.episodeNumber,
+                                        allowZeroOverwrite = true
                                     )
-                                    val isCompleted = ep.durationMs > 0L && currentPos >= (ep.durationMs * 0.90f)
+                                    val isCompleted = effDur > 0L && currentPos >= (effDur * 0.90f)
                                     DesktopWatchHistorySync.pushHistoryAsync(force = isCompleted)
                                 }
                             },
@@ -1479,7 +1485,7 @@ fun DesktopSeriesDetailScreen(
                                             }
 
                                             // Thumbnail Progress Line
-                                            val epProgressMs = remember(ep.id, userEmail) {
+                                            val epProgressMs = remember(ep.id, userEmail, historyRev) {
                                                 DesktopWatchHistoryManager.getPlaybackPosition(userEmail, ep.id)
                                             }
                                             val epProgressFraction = if (ep.durationMs > 0L) {
