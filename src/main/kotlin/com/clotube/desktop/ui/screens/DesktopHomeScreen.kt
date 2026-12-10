@@ -68,12 +68,17 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.layout
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -102,11 +107,14 @@ import com.clotube.desktop.model.DesktopMediaItem
 import com.clotube.desktop.model.GlobalSearchResult
 import com.clotube.desktop.ui.components.DesktopGlobalSearchOverlay
 import com.clotube.desktop.ui.components.ExternalTitlePreviewModal
+import com.clotube.desktop.ui.components.YouTubeAmbientWorkspaceOverlay
 import com.clotube.desktop.ui.state.HeroSlotState
 import com.clotube.desktop.ui.state.HeroSlotStateMachine
 import com.clotube.desktop.ui.components.DesktopFramePacer
 import com.clotube.desktop.ui.motion.FluidEntranceContainer
 import com.clotube.desktop.ui.motion.FluidMotionKit
+import com.clotube.desktop.ui.theme.ClotubeStudioTokens
+import com.clotube.desktop.ui.theme.TypographicFallbackPoster
 import com.clotube.desktop.lifecycle.AppLifecycleManager
 import com.clotube.desktop.network.DesktopNetworkMonitor
 import java.awt.KeyEventDispatcher
@@ -152,7 +160,33 @@ private val ChipBorderColor = Color(0xFF1E2638)
 private val BadgeShape = RoundedCornerShape(4.dp)
 private val BadgeBackground = Color(0xCC000000)
 private val CardProgressTrackColor = Color(0x661E293B)
-private val CardProgressFillColor = Color(0xFF00E5FF)
+private val CardProgressFillColor = ClotubeStudioTokens.CinemaCobalt
+private val SeriesCardPosterShape = RoundedCornerShape(10.dp)
+private val SeriesCardHoverSheenBrush = Brush.verticalGradient(
+    colors = listOf(Color(0x2EFFFFFF), Color.Transparent)
+)
+
+private fun calculatePortraitColumns(
+    availableWidth: Dp,
+    minCardWidth: Dp = 185.dp,
+    spacing: Dp = 16.dp
+): Int {
+    if (availableWidth <= 0.dp) return 2
+    return ((availableWidth + spacing) / (minCardWidth + spacing))
+        .toInt()
+        .coerceAtLeast(2)
+}
+
+private fun calculateLandscapeColumns(
+    availableWidth: Dp,
+    minCardWidth: Dp = 260.dp,
+    spacing: Dp = 16.dp
+): Int {
+    if (availableWidth <= 0.dp) return 1
+    return ((availableWidth + spacing) / (minCardWidth + spacing))
+        .toInt()
+        .coerceAtLeast(1)
+}
 
 @Composable
 fun DesktopHomeScreen(
@@ -191,6 +225,7 @@ fun DesktopHomeScreen(
     var selectedSeriesForDetail by remember { mutableStateOf<DesktopMediaItem?>(null) }
     var selectedMovieForPlayer by remember { mutableStateOf<DesktopMediaItem?>(null) }
     var watchHistoryRevision by remember { mutableIntStateOf(0) }
+    var isSidebarOpen by remember { mutableStateOf(false) }
     val coroutineScope = rememberCoroutineScope()
 
     // Reset search UI and clear cached online responses on profile switch
@@ -198,19 +233,28 @@ fun DesktopHomeScreen(
         searchQuery = ""
         isSearchOverlayOpen = false
         previewExternalResult = null
+        isSidebarOpen = false
         DesktopGlobalSearchEngine.clearCache()
+    }
+
+    LaunchedEffect(selectedMovieForPlayer, selectedSeriesForDetail, effectiveFullscreen, isSearchOverlayOpen) {
+        if (selectedMovieForPlayer != null || selectedSeriesForDetail != null || effectiveFullscreen || isSearchOverlayOpen) {
+            isSidebarOpen = false
+        }
     }
 
     val handleSignOut: () -> Unit = {
         searchQuery = ""
         isSearchOverlayOpen = false
         previewExternalResult = null
+        isSidebarOpen = false
         DesktopGlobalSearchEngine.clearCache()
         DesktopSearchHistoryManager.clearMemoryCache()
         onSignOut()
     }
 
     val navigateTo: (DesktopNavSection) -> Unit = { section ->
+        isSidebarOpen = false
         selectedSeriesForDetail = null
         selectedMovieForPlayer = null
         targetedEpisodeId = null
@@ -232,11 +276,12 @@ fun DesktopHomeScreen(
         else series.filter { it.title.contains(searchQuery, ignoreCase = true) }
     }
 
-    // Keyboard Shortcuts (Ctrl+K to focus search & open overlay; ESC closes External Modal first, then search)
+    // Keyboard Shortcuts (Ctrl+K to focus search & open overlay; ESC closes Drawer first, then External Modal, then search)
     val dispatcher = remember(focusManager) {
         KeyEventDispatcher { e ->
             if (e.id == KeyEvent.KEY_PRESSED) {
                 if ((e.isControlDown || e.isMetaDown) && e.keyCode == KeyEvent.VK_K) {
+                    isSidebarOpen = false
                     isSearchOverlayOpen = true
                     try {
                         searchFocusRequester.requestFocus()
@@ -244,6 +289,10 @@ fun DesktopHomeScreen(
                     } catch (_: Throwable) { false }
                 } else if (e.keyCode == KeyEvent.VK_ESCAPE) {
                     when {
+                        isSidebarOpen -> {
+                            isSidebarOpen = false
+                            true
+                        }
                         previewExternalResult != null -> {
                             previewExternalResult = null
                             true
@@ -276,40 +325,23 @@ fun DesktopHomeScreen(
     Box(
         modifier = modifier
             .fillMaxSize()
-            .background(Color(0xFF07090E))
+            .background(ClotubeStudioTokens.VoidCanvas)
     ) {
-    Row(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(Color(0xFF07090E))
-    ) {
-        // 1. LEFT SIDEBAR (Hidden during active media fullscreen)
-        if (!hideNavigation) {
-            DesktopFigmaSidebar(
-                activeSection = currentSection,
-                onSelectSection = navigateTo
-            )
-
-            // Vertical Divider
-            Box(
-                modifier = Modifier
-                    .fillMaxHeight()
-                    .width(1.dp)
-                    .background(Color(0xFF141923))
-            )
-        }
-
-        // 2. RIGHT WORKSPACE (Anchored Top Bar + Floating Hybrid Search Overlay)
+        // FULL-WIDTH WORKSPACE (Anchored Top Bar + Ambient Overlay + Screen Content + Search Overlay)
+        var workspaceBounds by remember { mutableStateOf<Rect?>(null) }
         Box(
             modifier = Modifier
-                .weight(1f)
-                .fillMaxHeight()
-                .background(Color(0xFF07090E))
+                .fillMaxSize()
+                .background(ClotubeStudioTokens.VoidCanvas)
+                .onGloballyPositioned { workspaceBounds = it.boundsInRoot() }
         ) {
+        if (!hideNavigation) {
+            YouTubeAmbientWorkspaceOverlay(workspaceBoundsInRoot = workspaceBounds)
+        }
+
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .background(Color(0xFF07090E))
         ) {
             // Top App Bar (Hidden during active media fullscreen)
             if (!hideNavigation) {
@@ -318,10 +350,12 @@ fun DesktopHomeScreen(
                         searchQuery = searchQuery,
                         onSearchChange = { next ->
                             searchQuery = next
+                            isSidebarOpen = false
                             isSearchOverlayOpen = true
                         },
                         onSearchFocusChanged = { focused ->
                             if (focused) {
+                                isSidebarOpen = false
                                 isSearchOverlayOpen = true
                             }
                         },
@@ -336,7 +370,9 @@ fun DesktopHomeScreen(
                         userEmail = userEmail,
                         userAvatarUrl = userAvatarUrl,
                         onSignOut = handleSignOut,
-                        onOpenSettings = { navigateTo(DesktopNavSection.SETTINGS) }
+                        onOpenSettings = { navigateTo(DesktopNavSection.SETTINGS) },
+                        onToggleSidebar = { isSidebarOpen = !isSidebarOpen },
+                        onBrandClick = { navigateTo(DesktopNavSection.HOME) }
                     )
                 }
             }
@@ -677,9 +713,19 @@ fun DesktopHomeScreen(
             )
         }
         }
-    }
 
-    // Full-Window Obsidian Cinema External Title Preview Modal ("Not in Drive" cards)
+        // YouTube-Style Slide-In Navigation Drawer Overlay (Above workspace, below ExternalTitlePreviewModal)
+        if (!hideNavigation) {
+            DesktopSlideInSidebarDrawer(
+                visible = isSidebarOpen,
+                activeSection = currentSection,
+                onSelectSection = navigateTo,
+                onDismiss = { isSidebarOpen = false },
+                modifier = Modifier.zIndex(30f)
+            )
+        }
+
+        // Full-Window Obsidian Cinema External Title Preview Modal ("Not in Drive" cards)
     previewExternalResult?.let { externalItem ->
         ExternalTitlePreviewModal(
             result = externalItem,
@@ -694,202 +740,254 @@ fun DesktopHomeScreen(
 }
 
 @Composable
-private fun DesktopFigmaSidebar(
-    activeSection: DesktopNavSection,
-    onSelectSection: (DesktopNavSection) -> Unit
+private fun ClotubeHamburgerBrandHeader(
+    onToggleSidebar: () -> Unit,
+    onLogoClick: () -> Unit,
+    modifier: Modifier = Modifier
 ) {
-    Column(
-        modifier = Modifier
-            .width(236.dp)
-            .fillMaxHeight()
-            .background(Color(0xFF090C12))
-            .padding(start = 16.dp, end = 16.dp, top = 20.dp, bottom = 24.dp)
+    Row(
+        modifier = modifier,
+        verticalAlignment = Alignment.CenterVertically
     ) {
-        // Brand Logo Row
+        val menuInteraction = remember { MutableInteractionSource() }
+        val isMenuHovered by menuInteraction.collectIsHoveredAsState()
+
+        Box(
+            modifier = Modifier
+                .size(36.dp)
+                .clip(CircleShape)
+                .background(if (isMenuHovered) ClotubeStudioTokens.ElevatedHover else Color.Transparent)
+                .clickable(
+                    interactionSource = menuInteraction,
+                    indication = null,
+                    onClick = onToggleSidebar
+                )
+                .pointerHoverIcon(PointerIcon.Hand),
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.Menu,
+                contentDescription = "Toggle Navigation Drawer",
+                tint = ClotubeStudioTokens.TextPrimary,
+                modifier = Modifier.size(20.dp)
+            )
+        }
+
+        Spacer(modifier = Modifier.width(12.dp))
+
+        val brandInteraction = remember { MutableInteractionSource() }
         Row(
             modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 4.dp),
+                .clip(RoundedCornerShape(8.dp))
+                .clickable(
+                    interactionSource = brandInteraction,
+                    indication = null,
+                    onClick = onLogoClick
+                )
+                .pointerHoverIcon(PointerIcon.Hand)
+                .padding(horizontal = 4.dp, vertical = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            com.clotube.desktop.ui.components.ClotubeGlyphIcon(size = 32.dp)
+            com.clotube.desktop.ui.components.ClotubeGlyphIcon(size = 28.dp)
             Text(
                 text = "Clotube",
                 color = Color.White,
-                fontSize = 20.sp,
+                fontSize = 19.sp,
                 fontWeight = FontWeight.ExtraBold,
                 letterSpacing = (-0.3).sp
             )
         }
+    }
+}
 
-        Spacer(modifier = Modifier.height(28.dp))
-
-        // BROWSE SECTION OVERLINE
-        Text(
-            text = "BROWSE",
-            color = Color(0xFF64748B),
-            fontSize = 10.sp,
-            fontWeight = FontWeight.Bold,
-            letterSpacing = 1.6.sp,
-            modifier = Modifier.padding(horizontal = 12.dp)
-        )
-
-        Spacer(modifier = Modifier.height(10.dp))
-
-        // Main Navigation List
-        val navItems = listOf(
-            DesktopNavSection.HOME,
-            DesktopNavSection.MOVIES,
-            DesktopNavSection.SERIES,
-            DesktopNavSection.WATCHLIST,
-            DesktopNavSection.RECENTS
-        )
-
-        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            navItems.forEach { section ->
-                val isSelected = activeSection == section
-                val interactionSource = remember { MutableInteractionSource() }
-                val isHovered by interactionSource.collectIsHoveredAsState()
-
-                Surface(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(10.dp))
-                        .clickable(
-                            interactionSource = interactionSource,
-                            indication = null
-                        ) { onSelectSection(section) }
-                        .pointerHoverIcon(PointerIcon.Hand),
-                    shape = RoundedCornerShape(10.dp),
-                    color = when {
-                        isSelected -> Color(0xFF131D31)
-                        isHovered -> Color(0xFF0E131D)
-                        else -> Color.Transparent
-                    },
-                    border = BorderStroke(
-                        width = 1.dp,
-                        color = if (isSelected) Color(0xFF1E283A) else Color.Transparent
+@Composable
+private fun DesktopSlideInSidebarDrawer(
+    visible: Boolean,
+    activeSection: DesktopNavSection,
+    onSelectSection: (DesktopNavSection) -> Unit,
+    onDismiss: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Box(modifier = modifier.fillMaxSize()) {
+        // Dimmed Scrim Backdrop
+        AnimatedVisibility(
+            visible = visible,
+            enter = fadeIn(tween(200)),
+            exit = fadeOut(tween(180)),
+            modifier = Modifier.fillMaxSize()
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color(0x8804060A))
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null,
+                        onClick = onDismiss
                     )
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        // Left 3dp Accent Indicator Pill for selected item
-                        Box(
-                            modifier = Modifier
-                                .width(3.dp)
-                                .height(16.dp)
-                                .clip(RoundedCornerShape(2.dp))
-                                .background(if (isSelected) Color(0xFF3B82F6) else Color.Transparent)
-                        )
-
-                        Spacer(modifier = Modifier.width(9.dp))
-
-                        val itemIcon = if (section == DesktopNavSection.WATCHLIST) {
-                            if (isSelected) Icons.Rounded.Bookmarks else Icons.Rounded.BookmarkBorder
-                        } else {
-                            section.icon
-                        }
-
-                        Icon(
-                            imageVector = itemIcon,
-                            contentDescription = section.label,
-                            tint = when {
-                                isSelected -> Color(0xFF3B82F6)
-                                isHovered -> Color(0xFFCBD5E1)
-                                else -> Color(0xFF64748B)
-                            },
-                            modifier = Modifier.size(18.dp)
-                        )
-
-                        Spacer(modifier = Modifier.width(12.dp))
-
-                        Text(
-                            text = section.label,
-                            color = when {
-                                isSelected -> Color.White
-                                isHovered -> Color(0xFFE2E8F0)
-                                else -> Color(0xFF94A3B8)
-                            },
-                            fontSize = 13.sp,
-                            fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium
-                        )
-                    }
-                }
-            }
+            )
         }
 
-        Spacer(modifier = Modifier.weight(1f))
-
-        // Bottom Settings Navigation Item
-        val isSettingsSelected = activeSection == DesktopNavSection.SETTINGS
-        val settingsInteraction = remember { MutableInteractionSource() }
-        val isSettingsHovered by settingsInteraction.collectIsHoveredAsState()
-
-        Surface(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clip(RoundedCornerShape(10.dp))
-                .clickable(
-                    interactionSource = settingsInteraction,
-                    indication = null
-                ) { onSelectSection(DesktopNavSection.SETTINGS) }
-                .pointerHoverIcon(PointerIcon.Hand),
-            shape = RoundedCornerShape(10.dp),
-            color = when {
-                isSettingsSelected -> Color(0xFF131824)
-                isSettingsHovered -> Color(0xFF0E131D)
-                else -> Color.Transparent
-            },
-            border = BorderStroke(
-                width = 1.dp,
-                color = if (isSettingsSelected) Color(0xFF1E283A) else Color.Transparent
-            )
+        // Slide-In Obsidian Navigation Drawer
+        AnimatedVisibility(
+            visible = visible,
+            enter = slideInHorizontally(
+                animationSpec = tween(240, easing = CubicBezierEasing(0.16f, 1f, 0.3f, 1f))
+            ) { -it } + fadeIn(tween(180)),
+            exit = slideOutHorizontally(
+                animationSpec = tween(200, easing = FastOutLinearInEasing)
+            ) { -it } + fadeOut(tween(150)),
+            modifier = Modifier.fillMaxHeight()
         ) {
             Row(
                 modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(vertical = 10.dp),
-                verticalAlignment = Alignment.CenterVertically
+                    .width(232.dp)
+                    .fillMaxHeight()
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null
+                    ) { /* Consume pointer clicks inside drawer surface */ }
             ) {
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight()
+                        .background(ClotubeStudioTokens.RecessedChrome)
+                ) {
+                    // Drawer Top Header aligned pixel-for-pixel with DesktopFigmaTopBar (56.dp height, 16.dp start padding)
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(56.dp)
+                            .padding(horizontal = 16.dp),
+                        contentAlignment = Alignment.CenterStart
+                    ) {
+                        ClotubeHamburgerBrandHeader(
+                            onToggleSidebar = onDismiss,
+                            onLogoClick = { onSelectSection(DesktopNavSection.HOME) }
+                        )
+                    }
+
+                    HorizontalDivider(color = ClotubeStudioTokens.HairlineDivider, thickness = 1.dp)
+
+                    Column(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(start = 12.dp, end = 12.dp, top = 14.dp, bottom = 24.dp)
+                    ) {
+                        val navItems = listOf(
+                            DesktopNavSection.HOME,
+                            DesktopNavSection.MOVIES,
+                            DesktopNavSection.SERIES,
+                            DesktopNavSection.WATCHLIST,
+                            DesktopNavSection.RECENTS
+                        )
+
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            navItems.forEach { section ->
+                                DrawerNavItemRow(
+                                    section = section,
+                                    isSelected = activeSection == section,
+                                    onClick = { onSelectSection(section) }
+                                )
+                            }
+                        }
+
+                        Spacer(modifier = Modifier.weight(1f))
+
+                        // Bottom Settings Navigation Item
+                        DrawerNavItemRow(
+                            section = DesktopNavSection.SETTINGS,
+                            isSelected = activeSection == DesktopNavSection.SETTINGS,
+                            onClick = { onSelectSection(DesktopNavSection.SETTINGS) }
+                        )
+                    }
+                }
+
+                // Right-edge 1.dp hairline border
                 Box(
                     modifier = Modifier
-                        .width(3.dp)
-                        .height(16.dp)
-                        .clip(RoundedCornerShape(2.dp))
-                        .background(if (isSettingsSelected) Color(0xFF60A5FA) else Color.Transparent)
-                )
-
-                Spacer(modifier = Modifier.width(9.dp))
-
-                Icon(
-                    imageVector = Icons.Rounded.Settings,
-                    contentDescription = "Settings",
-                    tint = when {
-                        isSettingsSelected -> Color(0xFF60A5FA)
-                        isSettingsHovered -> Color(0xFFCBD5E1)
-                        else -> Color(0xFF64748B)
-                    },
-                    modifier = Modifier.size(18.dp)
-                )
-
-                Spacer(modifier = Modifier.width(12.dp))
-
-                Text(
-                    text = "Settings",
-                    color = when {
-                        isSettingsSelected -> Color.White
-                        isSettingsHovered -> Color(0xFFE2E8F0)
-                        else -> Color(0xFF94A3B8)
-                    },
-                    fontSize = 13.sp,
-                    fontWeight = if (isSettingsSelected) FontWeight.SemiBold else FontWeight.Medium
+                        .width(1.dp)
+                        .fillMaxHeight()
+                        .background(ClotubeStudioTokens.HairlineDivider)
                 )
             }
+        }
+    }
+}
+
+@Composable
+private fun DrawerNavItemRow(
+    section: DesktopNavSection,
+    isSelected: Boolean,
+    onClick: () -> Unit
+) {
+    val interactionSource = remember { MutableInteractionSource() }
+    val isHovered by interactionSource.collectIsHoveredAsState()
+
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .clickable(
+                interactionSource = interactionSource,
+                indication = null,
+                onClick = onClick
+            )
+            .pointerHoverIcon(PointerIcon.Hand),
+        shape = RoundedCornerShape(10.dp),
+        color = when {
+            isSelected -> ClotubeStudioTokens.ElevatedSurface
+            isHovered -> ClotubeStudioTokens.ElevatedHover
+            else -> Color.Transparent
+        }
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Box(
+                modifier = Modifier
+                    .width(3.dp)
+                    .height(16.dp)
+                    .clip(RoundedCornerShape(2.dp))
+                    .background(if (isSelected) ClotubeStudioTokens.CinemaCobalt else Color.Transparent)
+            )
+
+            Spacer(modifier = Modifier.width(9.dp))
+
+            val itemIcon = if (section == DesktopNavSection.WATCHLIST) {
+                if (isSelected) Icons.Rounded.Bookmarks else Icons.Rounded.BookmarkBorder
+            } else {
+                section.icon
+            }
+
+            Icon(
+                imageVector = itemIcon,
+                contentDescription = section.label,
+                tint = when {
+                    isSelected -> ClotubeStudioTokens.CinemaCobalt
+                    isHovered -> Color(0xFFCBD5E1)
+                    else -> ClotubeStudioTokens.TextMuted
+                },
+                modifier = Modifier.size(18.dp)
+            )
+
+            Spacer(modifier = Modifier.width(12.dp))
+
+            Text(
+                text = section.label,
+                color = when {
+                    isSelected -> Color.White
+                    isHovered -> Color(0xFFE2E8F0)
+                    else -> ClotubeStudioTokens.TextSecondary
+                },
+                fontSize = 13.sp,
+                fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium
+            )
         }
     }
 }
@@ -906,7 +1004,9 @@ private fun DesktopFigmaTopBar(
     userEmail: String,
     userAvatarUrl: String = "",
     onSignOut: () -> Unit,
-    onOpenSettings: () -> Unit = {}
+    onOpenSettings: () -> Unit = {},
+    onToggleSidebar: () -> Unit = {},
+    onBrandClick: () -> Unit = {}
 ) {
     var showAccountMenu by remember { mutableStateOf(false) }
     val avatarKey = remember(userEmail) {
@@ -926,26 +1026,40 @@ private fun DesktopFigmaTopBar(
             .ifBlank { "CU" }
     }
 
-    val searchPillBorder by animateColorAsState(
-        targetValue = if (isSearchActive) Color(0xFF3877EE) else Color(0xFF1A2230),
+    val searchBorderAlpha by animateFloatAsState(
+        targetValue = if (isSearchActive) 1f else 0f,
         animationSpec = tween(160),
-        label = "TopBarSearchBorder"
+        label = "TopBarSearchBorderAlpha"
     )
 
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .height(72.dp)
-            .padding(horizontal = 28.dp),
+            .height(56.dp)
+            .padding(start = 16.dp, end = 28.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween
     ) {
-        // Search Input Pill
-        Surface(
+        Row(
             modifier = Modifier
-                .width(440.dp)
-                .height(40.dp)
-                .clip(RoundedCornerShape(20.dp))
+                .weight(1f)
+                .padding(end = 16.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            ClotubeHamburgerBrandHeader(
+                onToggleSidebar = onToggleSidebar,
+                onLogoClick = onBrandClick
+            )
+
+            Spacer(modifier = Modifier.width(24.dp))
+
+            // Search Input Pill (borderless tonal at rest, subtle CinemaCobalt focus hairline when active)
+            Surface(
+                modifier = Modifier
+                    .weight(1f, fill = false)
+                    .widthIn(min = 320.dp, max = 440.dp)
+                    .height(36.dp)
+                .clip(RoundedCornerShape(10.dp))
                 .clickable(
                     interactionSource = remember { MutableInteractionSource() },
                     indication = null
@@ -955,9 +1069,13 @@ private fun DesktopFigmaTopBar(
                         searchFocusRequester.requestFocus()
                     } catch (_: Throwable) {}
                 },
-            shape = RoundedCornerShape(20.dp),
-            color = Color(0xFF10131B),
-            border = BorderStroke(1.dp, searchPillBorder)
+            shape = RoundedCornerShape(10.dp),
+            color = ClotubeStudioTokens.ElevatedSurface,
+            border = if (searchBorderAlpha > 0.01f) {
+                BorderStroke(1.dp, ClotubeStudioTokens.CinemaCobalt.copy(alpha = 0.45f * searchBorderAlpha))
+            } else {
+                null
+            }
         ) {
             Row(
                 modifier = Modifier
@@ -974,14 +1092,14 @@ private fun DesktopFigmaTopBar(
                     Icon(
                         imageVector = Icons.Rounded.Search,
                         contentDescription = "Search",
-                        tint = if (isSearchActive) Color(0xFF3877EE) else Color(0xFF64748B),
+                        tint = if (isSearchActive) ClotubeStudioTokens.CinemaCobalt else ClotubeStudioTokens.TextMuted,
                         modifier = Modifier.size(16.dp)
                     )
                     androidx.compose.foundation.text.BasicTextField(
                         value = searchQuery,
                         onValueChange = onSearchChange,
                         singleLine = true,
-                        cursorBrush = SolidColor(Color(0xFF3877EE)),
+                        cursorBrush = SolidColor(ClotubeStudioTokens.CinemaCobalt),
                         textStyle = androidx.compose.ui.text.TextStyle(
                             color = Color.White,
                             fontSize = 13.sp
@@ -1008,7 +1126,7 @@ private fun DesktopFigmaTopBar(
                             if (searchQuery.isEmpty()) {
                                 Text(
                                     text = "Search Drive, TMDB, movies, series...",
-                                    color = Color(0xFF64748B),
+                                    color = ClotubeStudioTokens.TextMuted,
                                     fontSize = 13.sp
                                 )
                             }
@@ -1021,7 +1139,7 @@ private fun DesktopFigmaTopBar(
                     Icon(
                         imageVector = Icons.Rounded.Close,
                         contentDescription = "Clear",
-                        tint = Color(0xFF94A3B8),
+                        tint = ClotubeStudioTokens.TextSecondary,
                         modifier = Modifier
                             .size(16.dp)
                             .clip(CircleShape)
@@ -1036,33 +1154,33 @@ private fun DesktopFigmaTopBar(
                 } else {
                     Surface(
                         shape = RoundedCornerShape(5.dp),
-                        color = Color(0xFF181C26),
-                        border = BorderStroke(1.dp, Color(0xFF252D3F))
+                        color = ClotubeStudioTokens.ElevatedHover
                     ) {
                         Text(
                             text = "Ctrl K",
-                            color = Color(0xFF94A3B8),
+                            color = ClotubeStudioTokens.TextMuted,
                             fontSize = 10.sp,
                             fontWeight = FontWeight.SemiBold,
+                            style = ClotubeStudioTokens.TabularNumericStyle,
                             modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
                         )
                     }
                 }
             }
         }
+        }
 
-        // Right Actions (Restrained Online Status Pill + Account)
+        // Right Actions (Borderless Tonal Online Status Pill + Account)
         Row(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(16.dp)
         ) {
             val isOnline by DesktopNetworkMonitor.isOnline.collectAsState()
 
-            // STUDIO ONLINE / OFFLINE STATUS PILL (Non-fluorescent, reactive)
+            // STUDIO ONLINE / OFFLINE STATUS PILL (Borderless matte tonal pill)
             Surface(
-                shape = RoundedCornerShape(20.dp),
-                color = if (isOnline) Color(0xFF0E131C) else Color(0xFF1A1014),
-                border = BorderStroke(1.dp, if (isOnline) Color(0xFF1B2433) else Color(0xFF3B1822))
+                shape = RoundedCornerShape(18.dp),
+                color = if (isOnline) ClotubeStudioTokens.ElevatedSurface else Color(0xFF1E1116)
             ) {
                 Row(
                     modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
@@ -1073,12 +1191,12 @@ private fun DesktopFigmaTopBar(
                         modifier = Modifier
                             .size(6.dp)
                             .clip(CircleShape)
-                            .background(if (isOnline) Color(0xFF10B981) else Color(0xFFEF4444)) // Emerald when online, Red when offline
+                            .background(if (isOnline) Color(0xFF10B981) else Color(0xFFEF4444))
                     )
                     Icon(
                         imageVector = if (isOnline) Icons.Rounded.Wifi else Icons.Rounded.WifiOff,
                         contentDescription = if (isOnline) "Online" else "Offline",
-                        tint = if (isOnline) Color(0xFF94A3B8) else Color(0xFFF87171),
+                        tint = if (isOnline) ClotubeStudioTokens.TextSecondary else Color(0xFFF87171),
                         modifier = Modifier.size(13.dp)
                     )
                     Text(
@@ -1102,7 +1220,7 @@ private fun DesktopFigmaTopBar(
                 ) {
                     Box(
                         modifier = Modifier
-                            .size(34.dp)
+                            .size(32.dp)
                             .clip(CircleShape)
                             .background(
                                 Brush.linearGradient(
@@ -1122,7 +1240,7 @@ private fun DesktopFigmaTopBar(
                             Text(
                                 text = initials,
                                 color = Color.White,
-                                fontSize = 12.sp,
+                                fontSize = 11.5.sp,
                                 fontWeight = FontWeight.Bold
                             )
                         }
@@ -1138,7 +1256,7 @@ private fun DesktopFigmaTopBar(
                         )
                         Text(
                             text = "Google account",
-                            color = Color(0xFF64748B),
+                            color = ClotubeStudioTokens.TextMuted,
                             fontSize = 10.sp,
                             maxLines = 1
                         )
@@ -1147,74 +1265,200 @@ private fun DesktopFigmaTopBar(
                     Icon(
                         imageVector = Icons.Rounded.KeyboardArrowDown,
                         contentDescription = "Account menu",
-                        tint = Color(0xFF64748B),
+                        tint = ClotubeStudioTokens.TextMuted,
                         modifier = Modifier.size(16.dp)
                     )
                 }
 
-                DropdownMenu(
-                    expanded = showAccountMenu,
-                    onDismissRequest = { showAccountMenu = false },
-                    modifier = Modifier
-                        .background(Color(0xFF0E131C))
-                        .border(1.dp, Color(0xFF1E2838), RoundedCornerShape(8.dp))
-                ) {
-                    DropdownMenuItem(
-                        text = {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.Settings,
-                                    contentDescription = "Settings",
-                                    tint = Color(0xFF94A3B8),
-                                    modifier = Modifier.size(16.dp)
+                if (showAccountMenu) {
+                    Popup(
+                        alignment = Alignment.TopEnd,
+                        offset = IntOffset(
+                            x = 0,
+                            y = with(LocalDensity.current) { 42.dp.roundToPx() }
+                        ),
+                        onDismissRequest = { showAccountMenu = false },
+                        properties = PopupProperties(focusable = true)
+                    ) {
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = ClotubeStudioTokens.ElevatedSurface,
+                            shadowElevation = 16.dp,
+                            modifier = Modifier.widthIn(min = 240.dp, max = 300.dp)
+                        ) {
+                            Column(modifier = Modifier.fillMaxWidth()) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(34.dp)
+                                            .clip(CircleShape)
+                                            .background(
+                                                Brush.linearGradient(
+                                                    listOf(Color(0xFF3B82F6), Color(0xFF1D4ED8))
+                                                )
+                                            ),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        if (avatarBitmap != null) {
+                                            Image(
+                                                bitmap = avatarBitmap,
+                                                contentDescription = userName,
+                                                contentScale = ContentScale.Crop,
+                                                modifier = Modifier.fillMaxSize()
+                                            )
+                                        } else {
+                                            Text(
+                                                text = initials,
+                                                color = Color.White,
+                                                fontSize = 12.sp,
+                                                fontWeight = FontWeight.Bold
+                                            )
+                                        }
+                                    }
+
+                                    Column(
+                                        modifier = Modifier.weight(1f),
+                                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                                    ) {
+                                        Text(
+                                            text = userName,
+                                            color = ClotubeStudioTokens.TextPrimary,
+                                            fontSize = 12.5.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        if (userEmail.isNotBlank()) {
+                                            Text(
+                                                text = userEmail,
+                                                color = ClotubeStudioTokens.TextMuted,
+                                                fontSize = 11.sp,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                        Spacer(modifier = Modifier.height(2.dp))
+                                        Row(
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(6.dp))
+                                                .background(Color(0x1A10B981))
+                                                .padding(horizontal = 6.dp, vertical = 2.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                        ) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .size(5.dp)
+                                                    .clip(CircleShape)
+                                                    .background(Color(0xFF10B981))
+                                            )
+                                            Text(
+                                                text = "Google Account Connected",
+                                                color = Color(0xFF34D399),
+                                                fontSize = 10.sp,
+                                                fontWeight = FontWeight.Medium,
+                                                maxLines = 1
+                                            )
+                                        }
+                                    }
+                                }
+
+                                HorizontalDivider(
+                                    color = ClotubeStudioTokens.HairlineDivider,
+                                    thickness = 1.dp
                                 )
-                                Text(
-                                    text = "Settings",
-                                    color = Color.White,
-                                    fontSize = 12.sp,
-                                    fontWeight = FontWeight.SemiBold
+
+                                val settingsInteraction = remember { MutableInteractionSource() }
+                                val isSettingsHovered by settingsInteraction.collectIsHoveredAsState()
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .background(
+                                            if (isSettingsHovered) ClotubeStudioTokens.ElevatedHover else Color.Transparent
+                                        )
+                                        .pointerHoverIcon(PointerIcon.Hand)
+                                        .clickable(
+                                            interactionSource = settingsInteraction,
+                                            indication = null
+                                        ) {
+                                            showAccountMenu = false
+                                            onOpenSettings()
+                                        }
+                                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Settings,
+                                        contentDescription = "Settings",
+                                        tint = ClotubeStudioTokens.TextSecondary,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Text(
+                                        text = "Settings",
+                                        color = ClotubeStudioTokens.TextPrimary,
+                                        fontSize = 12.5.sp,
+                                        fontWeight = FontWeight.Medium
+                                    )
+                                }
+
+                                HorizontalDivider(
+                                    color = ClotubeStudioTokens.HairlineDivider,
+                                    thickness = 1.dp
                                 )
+
+                                val signOutInteraction = remember { MutableInteractionSource() }
+                                val isSignOutHovered by signOutInteraction.collectIsHoveredAsState()
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .background(
+                                            if (isSignOutHovered) ClotubeStudioTokens.ElevatedHover else Color.Transparent
+                                        )
+                                        .pointerHoverIcon(PointerIcon.Hand)
+                                        .clickable(
+                                            interactionSource = signOutInteraction,
+                                            indication = null
+                                        ) {
+                                            showAccountMenu = false
+                                            onSignOut()
+                                        }
+                                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.AutoMirrored.Rounded.Logout,
+                                        contentDescription = "Sign Out",
+                                        tint = Color(0xFFFB7185),
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Text(
+                                        text = "Sign Out",
+                                        color = Color(0xFFFB7185),
+                                        fontSize = 12.5.sp,
+                                        fontWeight = FontWeight.Medium
+                                    )
+                                }
                             }
-                        },
-                        onClick = {
-                            showAccountMenu = false
-                            onOpenSettings()
                         }
-                    )
-                    HorizontalDivider(color = Color(0xFF1E2838), thickness = 1.dp)
-                    DropdownMenuItem(
-                        text = {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                Icon(
-                                    imageVector = Icons.AutoMirrored.Rounded.Logout,
-                                    contentDescription = "Sign Out",
-                                    tint = Color(0xFFFB7185),
-                                    modifier = Modifier.size(16.dp)
-                                )
-                                Text(
-                                    text = "Sign Out ($userEmail)",
-                                    color = Color(0xFFFB7185),
-                                    fontSize = 12.sp,
-                                    fontWeight = FontWeight.SemiBold
-                                )
-                            }
-                        },
-                        onClick = {
-                            showAccountMenu = false
-                            onSignOut()
-                        }
-                    )
+                    }
                 }
             }
         }
     }
 }
+
+private val ContinueCardThumbShape = RoundedCornerShape(10.dp)
+private val ContinueCardHoverSheenBrush = Brush.verticalGradient(
+    colors = listOf(Color(0x2EFFFFFF), Color.Transparent)
+)
 
 @Composable
 private fun ContinueWatchingShelf(
@@ -1226,8 +1470,7 @@ private fun ContinueWatchingShelf(
     movies: List<DesktopMediaItem> = emptyList(),
     series: List<DesktopMediaItem> = emptyList()
 ) {
-    val displayItems = remember(items) { items.take(5) }
-    if (displayItems.isEmpty()) return
+    if (items.isEmpty()) return
 
     Column(
         modifier = modifier.fillMaxWidth(),
@@ -1236,63 +1479,53 @@ private fun ContinueWatchingShelf(
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
+            verticalAlignment = Alignment.Bottom
         ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                Box(
-                    modifier = Modifier
-                        .size(8.dp)
-                        .clip(CircleShape)
-                        .background(Color(0xFF94A3B8))
-                )
-                Text(
-                    text = "CONTINUE WATCHING",
-                    color = Color(0xFF94A3B8),
-                    fontSize = 10.sp,
-                    fontWeight = FontWeight.Bold,
-                    letterSpacing = 1.6.sp
-                )
-            }
+            Text(
+                text = "Continue Watching",
+                color = Color.White,
+                fontSize = 18.sp,
+                fontWeight = FontWeight.Bold,
+                letterSpacing = (-0.3).sp
+            )
 
             Text(
-                text = "${displayItems.size} in progress",
-                color = Color(0xFF64748B),
-                fontSize = 11.sp
+                text = "${items.size} in progress",
+                color = ClotubeStudioTokens.TextMuted,
+                fontSize = 12.sp,
+                style = ClotubeStudioTokens.TabularNumericStyle
             )
         }
 
-        // CAROUSEL LAZYROW WITH 16.dp OVERDRAW BUFFER
-        LazyRow(
-            modifier = Modifier
-                .fillMaxWidth()
-                .layout { measurable, constraints ->
-                    // Expand measurable width by 16dp on left and right so scaled cards never hit the clip boundary
-                    val overdraw = 16.dp.roundToPx()
-                    val placeable = measurable.measure(
-                        constraints.copy(
-                            maxWidth = if (constraints.hasBoundedWidth) constraints.maxWidth + (overdraw * 2) else constraints.maxWidth
-                        )
-                    )
-                    layout(constraints.maxWidth, placeable.height) {
-                        placeable.placeRelative(-overdraw, 0)
+        BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+            val spacing = 16.dp
+            val columns = calculateLandscapeColumns(maxWidth, minCardWidth = 260.dp, spacing = spacing)
+            val rows = remember(items, columns) { items.chunked(columns) }
+
+            Column(verticalArrangement = Arrangement.spacedBy(20.dp)) {
+                rows.forEach { rowItems ->
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(spacing)
+                    ) {
+                        for (i in 0 until columns) {
+                            val item = rowItems.getOrNull(i)
+                            if (item != null) {
+                                ContinueWatchingCard(
+                                    item = item,
+                                    userEmail = userEmail,
+                                    accessToken = accessToken,
+                                    onClick = { onItemClick(item) },
+                                    modifier = Modifier.weight(1f),
+                                    movies = movies,
+                                    series = series
+                                )
+                            } else {
+                                Spacer(modifier = Modifier.weight(1f))
+                            }
+                        }
                     }
-                },
-            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 8.dp),
-            horizontalArrangement = Arrangement.spacedBy(14.dp)
-        ) {
-            itemsIndexed(displayItems, key = { _, it -> it.mediaId }) { _, item ->
-                ContinueWatchingCard(
-                    item = item,
-                    userEmail = userEmail,
-                    accessToken = accessToken,
-                    onClick = { onItemClick(item) },
-                    modifier = Modifier.width(248.dp).height(142.dp),
-                    movies = movies,
-                    series = series
-                )
+                }
             }
         }
     }
@@ -1317,32 +1550,13 @@ private fun ContinueWatchingCard(
 
     val cardScale by animateFloatAsState(
         targetValue = when {
-            isPressed -> 0.97f
-            isHovered -> 1.03f
+            isPressed -> 0.98f
+            isHovered -> 1.022f
             else -> 1.0f
         },
         animationSpec = com.clotube.desktop.ui.motion.FluidMotionKit.SilkSpring,
         label = "continue_card_scale"
     )
-
-    // Studio Top-Lit Glass Border (Replaces cyan rectangle box)
-    val hoveredBorderBrush = remember {
-        Brush.verticalGradient(
-            colors = listOf(
-                Color(0x55FFFFFF), // Subtle top rim light
-                Color(0x14FFFFFF)  // Fades softly into shadow at bottom
-            )
-        )
-    }
-
-    val defaultBorderBrush = remember {
-        Brush.verticalGradient(
-            colors = listOf(
-                Color(0xFF222B3D),
-                Color(0xFF131824)
-            )
-        )
-    }
 
     val catalogMovie = remember(item.mediaId, movies) {
         movies.find { it.id == item.mediaId }
@@ -1408,49 +1622,22 @@ private fun ContinueWatchingCard(
         if (formatted.isNotBlank()) "$formatted left" else ""
     }
 
-    // Sanitize bottom subtitle: strip any residual "X left" or "• X left" text completely
-    val bottomSubtitle = remember(item.subtitle, item.isSeries) {
+    // Clean subtitle below thumbnail (e.g., "S1 E8 • Episode Title" or movie genre)
+    val bottomSubtitle = remember(item.subtitle, item.isSeries, catalogMovie?.genre) {
         val clean = item.subtitle
             .replace(Regex("(?i)\\s*•?\\s*\\d+h?\\s*\\d*m?\\s*left"), "")
+            .replace(Regex("^S(\\d+)E(\\d+)"), "S$1 E$2")
             .trim()
-        if (clean.equals("Movie", ignoreCase = true) || clean.contains("left", ignoreCase = true)) {
-            ""
-        } else {
-            clean
+        when {
+            clean.isNotBlank() && !clean.equals("Movie", ignoreCase = true) && !clean.contains("left", ignoreCase = true) -> clean
+            !item.isSeries && !catalogMovie?.genre.isNullOrBlank() -> catalogMovie!!.genre
+            item.isSeries -> "Series"
+            else -> "Movie"
         }
     }
 
-    val isRealSeries = item.isSeries && (item.seasonNumber ?: 0) >= 1 && (item.episodeNumber ?: 0) >= 1
-    val badgeText = if (isRealSeries) {
-        "S${item.seasonNumber}:E${item.episodeNumber}"
-    } else if (item.isSeries) {
-        "SERIES"
-    } else {
-        "MOVIE"
-    }
-
-    Box(
+    Column(
         modifier = modifier
-            .graphicsLayer {
-                scaleX = cardScale
-                scaleY = cardScale
-                clip = false
-            }
-            .shadow(
-                elevation = if (isHovered) 14.dp else 3.dp,
-                shape = RoundedCornerShape(12.dp),
-                ambientColor = Color(0x40000000),
-                spotColor = Color(0x99000000)
-            )
-            .clip(RoundedCornerShape(12.dp))
-            .background(Color(0xFF0F141F))
-            .border(
-                border = BorderStroke(
-                    width = 1.dp,
-                    brush = if (isHovered || isPressed) hoveredBorderBrush else defaultBorderBrush
-                ),
-                shape = RoundedCornerShape(12.dp)
-            )
             .pointerHoverIcon(PointerIcon.Hand)
             .clickable(
                 interactionSource = interactionSource,
@@ -1464,161 +1651,133 @@ private fun ContinueWatchingCard(
                 }
             )
     ) {
-        Box(modifier = Modifier.fillMaxSize()) {
+        // Borderless 16:9 Artwork Frame
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .aspectRatio(16f / 9f)
+                .graphicsLayer {
+                    scaleX = cardScale
+                    scaleY = cardScale
+                    clip = false
+                }
+                .shadow(
+                    elevation = if (isHovered) 14.dp else 0.dp,
+                    shape = ContinueCardThumbShape,
+                    ambientColor = Color(0x99000000),
+                    spotColor = Color(0x99000000)
+                )
+                .clip(ContinueCardThumbShape)
+                .background(ClotubeStudioTokens.ElevatedSurface)
+        ) {
             if (posterBitmap != null) {
                 Image(
                     bitmap = posterBitmap,
                     contentDescription = item.title,
                     contentScale = ContentScale.Crop,
+                    filterQuality = FilterQuality.Medium,
                     modifier = Modifier.fillMaxSize()
                 )
             } else {
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .background(
-                            Brush.verticalGradient(
-                                colors = listOf(Color(0xFF141A26), Color(0xFF0B0F17))
-                            )
-                        ),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Text(
-                        text = item.title.take(1).uppercase(),
-                        color = Color(0xFF94A3B8),
-                        fontSize = 24.sp,
-                        fontWeight = FontWeight.Bold
-                    )
-                }
+                TypographicFallbackPoster(
+                    title = item.title,
+                    year = null,
+                    isSeries = item.isSeries,
+                    modifier = Modifier.fillMaxSize()
+                )
             }
 
-            // Dark gradient overlay
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(
-                        Brush.verticalGradient(
-                            listOf(
-                                Color(0x66080B11),
-                                Color(0x40080B11),
-                                Color(0xF2080B11)
-                            )
-                        )
-                    )
-            )
-
-            // Top Badges
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .align(Alignment.TopStart)
-                    .padding(10.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                // Type Badge (MOVIE, SERIES, or S1:E8)
-                Surface(
-                    shape = RoundedCornerShape(4.dp),
-                    color = Color(0xCC0C111C),
-                    border = BorderStroke(1.dp, Color(0xFF263346))
-                ) {
-                    Text(
-                        text = badgeText,
-                        color = Color(0xFFCBD5E1),
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.Bold,
-                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
-                    )
-                }
-
-                // Top-right Remaining Time Capsule (The ONLY place where "X left" appears)
-                if (remainingStr.isNotBlank()) {
-                    Surface(
-                        shape = RoundedCornerShape(4.dp),
-                        color = Color(0xCC000000)
-                    ) {
-                        Text(
-                            text = remainingStr,
-                            color = Color(0xFFCBD5E1),
-                            fontSize = 10.sp,
-                            fontWeight = FontWeight.Medium,
-                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
-                        )
-                    }
-                }
-            }
-
-            // Studio Frosted Glass Play Button on Hover (Replaces cyan blob)
+            // Subtle Top-Edge Specular Sheen on Hover
             if (isHovered) {
                 Box(
                     modifier = Modifier
-                        .fillMaxSize()
-                        .background(Color.Black.copy(alpha = 0.35f)),
-                    contentAlignment = Alignment.Center
+                        .fillMaxWidth()
+                        .height(2.dp)
+                        .align(Alignment.TopCenter)
+                        .background(ContinueCardHoverSheenBrush)
+                )
+            }
+
+            // Top-Left Episode Pill (Series only; zero MOVIE badge on movies)
+            if (item.isSeries) {
+                val episodeBadgeText = if ((item.seasonNumber ?: 0) >= 1 && (item.episodeNumber ?: 0) >= 1) {
+                    "S${item.seasonNumber} E${item.episodeNumber}"
+                } else {
+                    "Series"
+                }
+                Surface(
+                    shape = RoundedCornerShape(5.dp),
+                    color = Color(0xCC090C12),
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .padding(10.dp)
                 ) {
-                    Box(
-                        modifier = Modifier
-                            .size(38.dp)
-                            .clip(CircleShape)
-                            .background(Color(0xD90A0E17))
-                            .border(1.dp, Color(0x33FFFFFF), CircleShape),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.PlayArrow,
-                            contentDescription = null,
-                            tint = Color.White,
-                            modifier = Modifier.size(22.dp)
-                        )
-                    }
+                    Text(
+                        text = episodeBadgeText,
+                        color = ClotubeStudioTokens.TextPrimary,
+                        fontSize = 10.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        style = ClotubeStudioTokens.TabularNumericStyle,
+                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
+                    )
                 }
             }
 
-            // Bottom Title & Progress Bar (No time left here)
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .align(Alignment.BottomStart)
-            ) {
-                Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
+            // Top-Right Remaining Time Pill
+            if (remainingStr.isNotBlank()) {
+                Surface(
+                    shape = RoundedCornerShape(5.dp),
+                    color = Color(0xCC090C12),
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(10.dp)
+                ) {
                     Text(
-                        text = item.title,
-                        color = Color.White,
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.Bold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
+                        text = remainingStr,
+                        color = Color(0xFFCBD5E1),
+                        fontSize = 10.5.sp,
+                        fontWeight = FontWeight.Medium,
+                        style = ClotubeStudioTokens.TabularNumericStyle,
+                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
                     )
-                    if (bottomSubtitle.isNotBlank()) {
-                        Spacer(modifier = Modifier.height(2.dp))
-                        Text(
-                            text = bottomSubtitle,
-                            color = Color(0xFF94A3B8),
-                            fontSize = 10.sp,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
                 }
+            }
 
-                // Bottom Progress Bar: Clean Ice-to-Cobalt Gradient (Restrained)
+            // Bottom-Right Frosted Play Disc on Hover
+            if (isHovered) {
                 Box(
                     modifier = Modifier
-                        .fillMaxWidth()
-                        .height(3.dp)
-                        .background(Color(0x331E2838))
+                        .align(Alignment.BottomEnd)
+                        .padding(10.dp)
+                        .size(34.dp)
+                        .clip(CircleShape)
+                        .background(Color(0xD9090C12))
+                        .border(1.dp, Color(0x2EFFFFFF), CircleShape),
+                    contentAlignment = Alignment.Center
                 ) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxHeight()
-                            .fillMaxWidth(item.progressFraction.coerceIn(0.02f, 1f))
-                            .background(
-                                Brush.horizontalGradient(
-                                    listOf(Color(0xFF2563EB), Color(0xFF60A5FA))
-                                )
-                            )
+                    Icon(
+                        imageVector = Icons.Rounded.PlayArrow,
+                        contentDescription = "Play",
+                        tint = Color.White,
+                        modifier = Modifier.size(18.dp)
                     )
                 }
+            }
+
+            // Bottom 3.dp Progress Track flush with thumbnail edge
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(3.dp)
+                    .align(Alignment.BottomCenter)
+                    .background(Color(0x4D1E293B))
+            ) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxHeight()
+                        .fillMaxWidth(item.progressFraction.coerceIn(0.02f, 1f))
+                        .background(ClotubeStudioTokens.CinemaCobalt)
+                )
             }
 
             // Flash Ripple Layer Triggered on Click
@@ -1630,6 +1789,27 @@ private fun ContinueWatchingCard(
                 )
             }
         }
+
+        Spacer(modifier = Modifier.height(9.dp))
+
+        // Below-Thumbnail Metadata directly on #07090E
+        Text(
+            text = item.title,
+            color = ClotubeStudioTokens.TextPrimary,
+            fontSize = 13.5.sp,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+        Spacer(modifier = Modifier.height(2.dp))
+        Text(
+            text = bottomSubtitle,
+            color = ClotubeStudioTokens.TextMuted,
+            fontSize = 11.5.sp,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            style = ClotubeStudioTokens.TabularNumericStyle
+        )
     }
 }
 
@@ -1781,7 +1961,7 @@ private fun FigmaHomeContent(
                                 Icon(
                                     imageVector = Icons.Rounded.CloudQueue,
                                     contentDescription = null,
-                                    tint = Color(0xFF00E5FF),
+                                    tint = ClotubeStudioTokens.CinemaCobalt,
                                     modifier = Modifier.size(22.dp)
                                 )
                             }
@@ -1851,14 +2031,11 @@ private fun FigmaHomeContent(
 
         if (effectiveMovies.isNotEmpty()) {
             FigmaCarouselSection(
-                overline = "MOVIES COLLECTION",
                 title = "Movies",
                 actionLabel = "View all",
-                items = effectiveMovies.take(5),
+                items = effectiveMovies,
                 accessToken = accessToken,
                 userEmail = userEmail,
-                cardWidth = 248.dp,
-                cardHeight = 144.dp,
                 onActionClick = { onNavigateSection(DesktopNavSection.MOVIES) },
                 onItemClick = onMovieClick,
                 isSeriesSection = false
@@ -1867,10 +2044,9 @@ private fun FigmaHomeContent(
 
         if (effectiveSeries.isNotEmpty()) {
             FigmaCarouselSection(
-                overline = "MULTI-SEASON SHOWS",
                 title = "Series",
                 actionLabel = "View all",
-                items = effectiveSeries.take(5),
+                items = effectiveSeries,
                 accessToken = accessToken,
                 userEmail = userEmail,
                 onActionClick = { onNavigateSection(DesktopNavSection.SERIES) },
@@ -1980,51 +2156,47 @@ private fun FigmaMoviesContent(
             ?: displayMovies.firstOrNull()
     }
 
-    LazyColumn(
-        modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(start = 28.dp, end = 28.dp, top = 12.dp, bottom = 64.dp),
-        verticalArrangement = Arrangement.spacedBy(24.dp)
-    ) {
+    BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+        val spacing = 16.dp
+        val contentWidth = (maxWidth - 56.dp).coerceAtLeast(200.dp)
+        val isPortraitLayout = true
+        val columns = if (isPortraitLayout) {
+            calculatePortraitColumns(contentWidth, minCardWidth = 185.dp, spacing = spacing)
+        } else {
+            calculateLandscapeColumns(contentWidth, minCardWidth = 260.dp, spacing = spacing)
+        }
+        val movieRows = remember(displayMovies, columns) { displayMovies.chunked(columns) }
+
+        LazyColumn(
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(start = 28.dp, end = 28.dp, top = 12.dp, bottom = 64.dp),
+            verticalArrangement = Arrangement.spacedBy(24.dp)
+        ) {
         item(key = "movies_header_row") {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.Bottom
             ) {
-                Column {
-                    Text(
-                        text = "EXPLORE THE COLLECTION",
-                        color = Color(0xFF94A3B8),
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.Bold,
-                        letterSpacing = 1.6.sp
-                    )
-                    Spacer(modifier = Modifier.height(4.dp))
-                    Text(
-                        text = "Movies",
-                        color = Color.White,
-                        fontSize = 32.sp,
-                        fontWeight = FontWeight.ExtraBold,
-                        letterSpacing = (-0.5).sp
-                    )
-                    Spacer(modifier = Modifier.height(4.dp))
-                    Text(
-                        text = "Your private cinema collection stored in Google Drive.",
-                        color = Color(0xFF94A3B8),
-                        fontSize = 12.sp
-                    )
-                }
+                Text(
+                    text = "Movies",
+                    color = Color.White,
+                    fontSize = 28.sp,
+                    fontWeight = FontWeight.Bold,
+                    letterSpacing = (-0.5).sp
+                )
 
                 Column(horizontalAlignment = Alignment.End) {
                     Text(
                         text = "${displayMovies.size}",
-                        color = Color.White,
+                        color = ClotubeStudioTokens.TextPrimary,
                         fontSize = 24.sp,
-                        fontWeight = FontWeight.Black
+                        fontWeight = FontWeight.Black,
+                        style = ClotubeStudioTokens.TabularNumericStyle
                     )
                     Text(
                         text = if (groupMoviesByLanguage && selectedLanguage != "All") "$selectedLanguage movies" else "movies available",
-                        color = Color(0xFF64748B),
+                        color = ClotubeStudioTokens.TextMuted,
                         fontSize = 11.sp
                     )
                 }
@@ -2126,16 +2298,13 @@ private fun FigmaMoviesContent(
                 }
             }
         } else {
-            // Dynamic Movies Grid: 5 columns landscape (16:9.5)
-            val columns = 5
-            val cardAspectRatio = (16f / 9.5f)
-            val rows = displayMovies.chunked(columns)
-            itemsIndexed(rows, key = { _, row -> row.joinToString { it.id } }) { rowIndex, rowItems ->
+            // Dynamic Movies Grid: responsive auto-fit columns
+            itemsIndexed(movieRows, key = { rowIndex, row -> "${columns}_${rowIndex}_${row.joinToString(",") { it.id }}" }) { rowIndex, rowItems ->
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(14.dp)
+                    horizontalArrangement = Arrangement.spacedBy(spacing)
                 ) {
-                    for (i in 0 until 5) {
+                    for (i in 0 until columns) {
                         val item = rowItems.getOrNull(i)
                         if (item != null) {
                             val index = rowIndex * columns + i
@@ -2153,7 +2322,7 @@ private fun FigmaMoviesContent(
                                         userEmail = userEmail,
                                         accessToken = accessToken,
                                         onClick = { onMovieClick(item) },
-                                        modifier = Modifier.fillMaxWidth().aspectRatio(cardAspectRatio),
+                                        modifier = Modifier.fillMaxWidth(),
                                         isSeries = false
                                     )
                                 }
@@ -2165,6 +2334,7 @@ private fun FigmaMoviesContent(
                 }
             }
         }
+    }
     }
 }
 
@@ -2201,50 +2371,57 @@ private fun OttLanguageMovieShelf(
             ) {
                 Text(
                     text = "${movies.size}",
-                    color = Color(0xFF94A3B8),
+                    color = ClotubeStudioTokens.TextSecondary,
                     fontSize = 11.sp,
-                    fontWeight = FontWeight.Bold
+                    fontWeight = FontWeight.Bold,
+                    style = ClotubeStudioTokens.TabularNumericStyle
                 )
             }
         }
 
         Spacer(modifier = Modifier.height(14.dp))
 
-        // 5-column wrapped grid with landscape cards
-        val rows = movies.chunked(5)
-        Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
-            rows.forEachIndexed { rowIndex, rowItems ->
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(14.dp)
-                ) {
-                    for (i in 0 until 5) {
-                        val item = rowItems.getOrNull(i)
-                        if (item != null) {
-                            val index = rowIndex * 5 + i
-                            FluidEntranceContainer(
-                                index = index,
-                                modifier = Modifier.weight(1f)
-                            ) {
-                                MediaCardContextMenuBox(
-                                    item = item,
-                                    userEmail = userEmail,
-                                    accessToken = accessToken
+        // Responsive wrapped grid with borderless 2:3 poster cards
+        BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+            val spacing = 16.dp
+            val columns = if (isPortraitLayout) {
+                calculatePortraitColumns(maxWidth, minCardWidth = 185.dp, spacing = spacing)
+            } else {
+                calculateLandscapeColumns(maxWidth, minCardWidth = 260.dp, spacing = spacing)
+            }
+            val rows = remember(movies, columns) { movies.chunked(columns) }
+            Column(verticalArrangement = Arrangement.spacedBy(24.dp)) {
+                rows.forEachIndexed { rowIndex, rowItems ->
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(spacing)
+                    ) {
+                        for (i in 0 until columns) {
+                            val item = rowItems.getOrNull(i)
+                            if (item != null) {
+                                val index = rowIndex * columns + i
+                                FluidEntranceContainer(
+                                    index = index,
+                                    modifier = Modifier.weight(1f)
                                 ) {
-                                    DesktopSeriesGridCard(
-                                        seriesItem = item,
+                                    MediaCardContextMenuBox(
+                                        item = item,
                                         userEmail = userEmail,
-                                        accessToken = accessToken,
-                                        onClick = { onMovieClick(item) },
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .aspectRatio(16f / 9.5f),
-                                        isSeries = false
-                                    )
+                                        accessToken = accessToken
+                                    ) {
+                                        DesktopSeriesGridCard(
+                                            seriesItem = item,
+                                            userEmail = userEmail,
+                                            accessToken = accessToken,
+                                            onClick = { onMovieClick(item) },
+                                            modifier = Modifier.fillMaxWidth(),
+                                            isSeries = false
+                                        )
+                                    }
                                 }
+                            } else {
+                                Spacer(modifier = Modifier.weight(1f))
                             }
-                        } else {
-                            Spacer(modifier = Modifier.weight(1f))
                         }
                     }
                 }
@@ -2277,7 +2454,6 @@ private fun MovieHeroBillboard(
             .height(340.dp)
             .clip(RoundedCornerShape(16.dp))
             .background(Color(0xFF0B0F17))
-            .border(1.dp, Color(0xFF1A2233), RoundedCornerShape(16.dp))
     ) {
         HeroRightFadeBackdrop(
             bitmap = bannerBitmap,
@@ -2468,51 +2644,42 @@ private fun FigmaSeriesContent(
         }
     }
 
-    LazyColumn(
-        modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(start = 28.dp, end = 28.dp, top = 12.dp, bottom = 64.dp),
-        verticalArrangement = Arrangement.spacedBy(24.dp)
-    ) {
+    BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+        val spacing = 16.dp
+        val contentWidth = (maxWidth - 56.dp).coerceAtLeast(200.dp)
+        val columns = calculatePortraitColumns(contentWidth, minCardWidth = 185.dp, spacing = spacing)
+        val seriesRows = remember(filteredSeries, columns) { filteredSeries.chunked(columns) }
+
+        LazyColumn(
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(start = 28.dp, end = 28.dp, top = 12.dp, bottom = 64.dp),
+            verticalArrangement = Arrangement.spacedBy(24.dp)
+        ) {
         item(key = "series_header_row") {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.Bottom
             ) {
-                Column {
-                    Text(
-                        text = "STORIES THAT KEEP GOING",
-                        color = Color(0xFF94A3B8),
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.Bold,
-                        letterSpacing = 1.6.sp
-                    )
-                    Spacer(modifier = Modifier.height(4.dp))
-                    Text(
-                        text = "Series",
-                        color = Color.White,
-                        fontSize = 32.sp,
-                        fontWeight = FontWeight.ExtraBold,
-                        letterSpacing = (-0.5).sp
-                    )
-                    Spacer(modifier = Modifier.height(4.dp))
-                    Text(
-                        text = "Complete series and seasons discovered in your Google Drive.",
-                        color = Color(0xFF94A3B8),
-                        fontSize = 12.sp
-                    )
-                }
+                Text(
+                    text = "Series",
+                    color = Color.White,
+                    fontSize = 28.sp,
+                    fontWeight = FontWeight.Bold,
+                    letterSpacing = (-0.5).sp
+                )
 
                 Column(horizontalAlignment = Alignment.End) {
                     Text(
                         text = "${series.size}",
-                        color = Color.White,
+                        color = ClotubeStudioTokens.TextPrimary,
                         fontSize = 24.sp,
-                        fontWeight = FontWeight.Black
+                        fontWeight = FontWeight.Black,
+                        style = ClotubeStudioTokens.TabularNumericStyle
                     )
                     Text(
                         text = "series in your library",
-                        color = Color(0xFF64748B),
+                        color = ClotubeStudioTokens.TextMuted,
                         fontSize = 11.sp
                     )
                 }
@@ -2562,17 +2729,16 @@ private fun FigmaSeriesContent(
             }
         }
 
-        // 5-Column Series Grid
-        val rows = filteredSeries.chunked(5)
-        itemsIndexed(rows, key = { _, row -> row.joinToString { it.id } }) { rowIndex, rowItems ->
+        // Responsive Auto-Fit Series Grid (Borderless 2:3 Posters)
+        itemsIndexed(seriesRows, key = { rowIndex, row -> "${columns}_${rowIndex}_${row.joinToString(",") { it.id }}" }) { rowIndex, rowItems ->
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(14.dp)
+                horizontalArrangement = Arrangement.spacedBy(spacing)
             ) {
-                for (i in 0 until 5) {
+                for (i in 0 until columns) {
                     val item = rowItems.getOrNull(i)
                     if (item != null) {
-                        val index = rowIndex * 5 + i
+                        val index = rowIndex * columns + i
                         FluidEntranceContainer(
                             index = index,
                             modifier = Modifier.weight(1f)
@@ -2587,7 +2753,7 @@ private fun FigmaSeriesContent(
                                     userEmail = userEmail,
                                     accessToken = accessToken,
                                     onClick = { onSeriesClick(item, null) },
-                                    modifier = Modifier.fillMaxWidth().aspectRatio(16f / 9.5f),
+                                    modifier = Modifier.fillMaxWidth(),
                                     isSeries = true
                                 )
                             }
@@ -2598,6 +2764,7 @@ private fun FigmaSeriesContent(
                 }
             }
         }
+    }
     }
 }
 
@@ -2635,7 +2802,6 @@ private fun SeriesHeroBillboard(
             .height(340.dp)
             .clip(RoundedCornerShape(16.dp))
             .background(Color(0xFF0B0F17))
-            .border(1.dp, Color(0xFF1A2233), RoundedCornerShape(16.dp))
     ) {
         HeroRightFadeBackdrop(
             bitmap = bannerBitmap,
@@ -3224,26 +3390,13 @@ fun DesktopSeriesGridCard(
 
     val cardScale by animateFloatAsState(
         targetValue = when {
-            isPressed -> 0.97f
-            isHovered -> 1.03f
+            isPressed -> 0.98f
+            isHovered -> 1.022f
             else -> 1.0f
         },
         animationSpec = com.clotube.desktop.ui.motion.FluidMotionKit.SilkSpring,
         label = "series_card_scale"
     )
-
-    // Studio Top-Lit Glass Border (Replaces cyan rectangle box)
-    val hoveredBorderBrush = remember {
-        Brush.verticalGradient(
-            colors = listOf(Color(0x55FFFFFF), Color(0x14FFFFFF))
-        )
-    }
-
-    val defaultBorderBrush = remember {
-        Brush.verticalGradient(
-            colors = listOf(Color(0xFF222B3D), Color(0xFF131824))
-        )
-    }
 
     val posterKey = remember(seriesItem.id, isSeries) {
         if (isSeries) DesktopCanonicalImageCache.seriesPosterKey(seriesItem.id)
@@ -3277,28 +3430,29 @@ fun DesktopSeriesGridCard(
     val showWatchedBadge = cardWatchlistStatus == WatchlistStatus.WATCHED ||
         (cardWatchlistStatus == null && !isExplicitlyRemoved && isCardHistoryWatched)
 
-    Box(
-        modifier = modifier
-            .graphicsLayer {
-                scaleX = cardScale
-                scaleY = cardScale
-                clip = false
+    val genreSummary = remember(seriesItem.genre) {
+        seriesItem.genre.split("•", ",")
+            .map { it.trim() }
+            .filter {
+                it.isNotBlank() &&
+                !it.equals("Movie", ignoreCase = true) &&
+                !it.equals("Series", ignoreCase = true) &&
+                !it.equals("TV Series", ignoreCase = true)
             }
-            .shadow(
-                elevation = if (isHovered) 14.dp else 3.dp,
-                shape = RoundedCornerShape(12.dp),
-                ambientColor = Color(0x40000000),
-                spotColor = Color(0x99000000)
-            )
-            .clip(RoundedCornerShape(12.dp))
-            .background(Color(0xFF0F141F))
-            .border(
-                border = BorderStroke(
-                    width = 1.dp,
-                    brush = if (isHovered || isPressed) hoveredBorderBrush else defaultBorderBrush
-                ),
-                shape = RoundedCornerShape(12.dp)
-            )
+            .take(2)
+            .joinToString(" • ")
+    }
+
+    val metadataLine = remember(seriesItem.releaseYear, genreSummary, isSeries) {
+        val fallbackLabel = if (isSeries) "Series" else "Movie"
+        listOfNotNull(
+            seriesItem.releaseYear.takeIf { it.isNotBlank() },
+            genreSummary.ifBlank { fallbackLabel }
+        ).joinToString(" • ")
+    }
+
+    Column(
+        modifier = modifier
             .pointerHoverIcon(PointerIcon.Hand)
             .clickable(
                 interactionSource = interactionSource,
@@ -3306,7 +3460,25 @@ fun DesktopSeriesGridCard(
                 onClick = onClick
             )
     ) {
-        Box(modifier = Modifier.fillMaxSize()) {
+        // Borderless 2:3 Full-Bleed Poster Frame
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .aspectRatio(2f / 3f)
+                .graphicsLayer {
+                    scaleX = cardScale
+                    scaleY = cardScale
+                    clip = false
+                }
+                .shadow(
+                    elevation = if (isHovered) 14.dp else 0.dp,
+                    shape = SeriesCardPosterShape,
+                    ambientColor = Color(0x99000000),
+                    spotColor = Color(0x99000000)
+                )
+                .clip(SeriesCardPosterShape)
+                .background(ClotubeStudioTokens.ElevatedSurface)
+        ) {
             if (posterBitmap != null) {
                 Image(
                     bitmap = posterBitmap,
@@ -3315,68 +3487,74 @@ fun DesktopSeriesGridCard(
                     modifier = Modifier.fillMaxSize()
                 )
             } else {
+                TypographicFallbackPoster(
+                    title = seriesItem.title,
+                    year = seriesItem.releaseYear.takeIf { it.isNotBlank() },
+                    isSeries = isSeries,
+                    modifier = Modifier.fillMaxSize()
+                )
+            }
+
+            // Hover Top-Edge Specular Sheen + Bottom-End Frosted Play Disc
+            if (isHovered) {
                 Box(
                     modifier = Modifier
-                        .fillMaxSize()
-                        .background(Color(0xFF141A26)),
+                        .fillMaxWidth()
+                        .height(2.dp)
+                        .align(Alignment.TopCenter)
+                        .background(SeriesCardHoverSheenBrush)
+                )
+
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(10.dp)
+                        .size(34.dp)
+                        .clip(CircleShape)
+                        .background(Color(0xD9090C12))
+                        .border(1.dp, Color(0x2EFFFFFF), CircleShape),
                     contentAlignment = Alignment.Center
                 ) {
-                    Text(
-                        text = seriesItem.title.take(1),
-                        color = Color(0xFF94A3B8),
-                        fontSize = 24.sp,
-                        fontWeight = FontWeight.Bold
+                    Icon(
+                        imageVector = Icons.Rounded.PlayArrow,
+                        contentDescription = "Play",
+                        tint = Color.White,
+                        modifier = Modifier.size(18.dp)
                     )
                 }
             }
 
-            // Dark vignette overlay
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(
-                        Brush.verticalGradient(
-                            listOf(
-                                Color.Transparent,
-                                Color(0x66080B11),
-                                Color(0xF2080B11)
-                            )
-                        )
-                    )
-            )
-
-            // Season Count / Movie Badge
+            // Season Count Pill (Top Right, borderless translucent)
             if (seasonCount > 0) {
                 Surface(
-                    shape = RoundedCornerShape(4.dp),
-                    color = Color(0xD90C111C),
-                    border = BorderStroke(1.dp, Color(0xFF242E40)),
+                    shape = RoundedCornerShape(5.dp),
+                    color = Color(0xCC090D14),
                     modifier = Modifier
                         .align(Alignment.TopEnd)
-                        .padding(10.dp)
+                        .padding(8.dp)
                 ) {
                     Text(
-                        text = "$seasonCount${if (seasonCount == 1) "Season" else "Seasons"}",
+                        text = "$seasonCount ${if (seasonCount == 1) "Season" else "Seasons"}",
                         color = Color(0xFFCBD5E1),
                         fontSize = 10.sp,
                         fontWeight = FontWeight.Bold,
+                        style = ClotubeStudioTokens.TabularNumericStyle,
                         modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
                     )
                 }
             }
 
-            // Top-Left Watchlist Status Badge
+            // Top-Left Watchlist Status Badge (borderless translucent pill)
             if (showWatchedBadge) {
                 Surface(
-                    shape = RoundedCornerShape(6.dp),
-                    color = Color(0xD90A0E17),
-                    border = BorderStroke(1.dp, Color(0x4010B981)),
+                    shape = RoundedCornerShape(5.dp),
+                    color = Color(0xCC090D14),
                     modifier = Modifier
                         .align(Alignment.TopStart)
-                        .padding(10.dp)
+                        .padding(8.dp)
                 ) {
                     Row(
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
@@ -3384,7 +3562,7 @@ fun DesktopSeriesGridCard(
                             imageVector = Icons.Rounded.CheckCircle,
                             contentDescription = "Watched",
                             tint = Color(0xFF10B981),
-                            modifier = Modifier.size(12.dp)
+                            modifier = Modifier.size(11.dp)
                         )
                         Text(
                             text = "Watched",
@@ -3396,27 +3574,26 @@ fun DesktopSeriesGridCard(
                 }
             } else if (cardWatchlistStatus == WatchlistStatus.WATCH_LATER) {
                 Surface(
-                    shape = RoundedCornerShape(6.dp),
-                    color = Color(0xD90A0E17),
-                    border = BorderStroke(1.dp, Color(0x4760A5FA)),
+                    shape = RoundedCornerShape(5.dp),
+                    color = Color(0xCC090D14),
                     modifier = Modifier
                         .align(Alignment.TopStart)
-                        .padding(10.dp)
+                        .padding(8.dp)
                 ) {
                     Row(
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.Bookmark,
                             contentDescription = "Watch Later",
-                            tint = Color(0xFF60A5FA),
-                            modifier = Modifier.size(12.dp)
+                            tint = ClotubeStudioTokens.CinemaCobalt,
+                            modifier = Modifier.size(11.dp)
                         )
                         Text(
                             text = "Watch Later",
-                            color = Color(0xFF93C5FD),
+                            color = ClotubeStudioTokens.SoftIce,
                             fontSize = 10.sp,
                             fontWeight = FontWeight.SemiBold
                         )
@@ -3424,78 +3601,53 @@ fun DesktopSeriesGridCard(
                 }
             } else if (cardWatchlistStatus == WatchlistStatus.REWATCH) {
                 Surface(
-                    shape = RoundedCornerShape(6.dp),
-                    color = Color(0xD90A1020),
-                    border = BorderStroke(1.dp, Color(0x733877EE)),
+                    shape = RoundedCornerShape(5.dp),
+                    color = Color(0xCC090D14),
                     modifier = Modifier
                         .align(Alignment.TopStart)
-                        .padding(10.dp)
+                        .padding(8.dp)
                 ) {
                     Row(
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.Replay,
                             contentDescription = "Rewatch",
-                            tint = Color(0xFF60A5FA),
-                            modifier = Modifier.size(12.dp)
+                            tint = ClotubeStudioTokens.CinemaCobalt,
+                            modifier = Modifier.size(11.dp)
                         )
                         Text(
                             text = "Rewatch",
-                            color = Color(0xFF60A5FA),
+                            color = ClotubeStudioTokens.SoftIce,
                             fontSize = 10.sp,
                             fontWeight = FontWeight.SemiBold
                         )
                     }
                 }
             }
-
-            // Frosted Obsidian Play Disc on Hover
-            if (isHovered) {
-                Box(
-                    modifier = Modifier
-                        .align(Alignment.Center)
-                        .size(44.dp)
-                        .clip(CircleShape)
-                        .background(Color(0xD90A0E17))
-                        .border(1.dp, Color(0x33FFFFFF), CircleShape),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.PlayArrow,
-                        contentDescription = "Play",
-                        tint = Color.White,
-                        modifier = Modifier.size(24.dp)
-                    )
-                }
-            }
-
-            // Card Bottom Details
-            Column(
-                modifier = Modifier
-                    .align(Alignment.BottomStart)
-                    .padding(12.dp)
-            ) {
-                Text(
-                    text = seriesItem.title,
-                    color = Color.White,
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.Bold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-                Spacer(modifier = Modifier.height(2.dp))
-                Text(
-                    text = seriesItem.genre.ifBlank { "Series" },
-                    color = Color(0xFF94A3B8),
-                    fontSize = 11.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-            }
         }
+
+        Spacer(modifier = Modifier.height(9.dp))
+
+        Text(
+            text = seriesItem.title,
+            color = ClotubeStudioTokens.TextPrimary,
+            fontSize = 13.5.sp,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+        Spacer(modifier = Modifier.height(2.dp))
+        Text(
+            text = metadataLine,
+            color = ClotubeStudioTokens.TextMuted,
+            fontSize = 11.5.sp,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            style = ClotubeStudioTokens.TabularNumericStyle
+        )
     }
 }
 
@@ -3583,11 +3735,7 @@ private fun FigmaRecentsContent(
                         }
                         .pointerHoverIcon(if (!isClearing) PointerIcon.Hand else PointerIcon.Default),
                     shape = RoundedCornerShape(8.dp),
-                    color = if (isClearHovered) Color(0x1AE11D48) else Color(0xFF121622),
-                    border = BorderStroke(
-                        width = 1.dp,
-                        color = if (isClearHovered) Color(0x33FB7185) else Color(0xFF1E2838)
-                    )
+                    color = if (isClearHovered) Color(0x1AE11D48) else ClotubeStudioTokens.ElevatedSurface
                 ) {
                     Row(
                         modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
@@ -3621,9 +3769,8 @@ private fun FigmaRecentsContent(
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(340.dp)
-                    .clip(RoundedCornerShape(14.dp))
-                    .background(Color(0xFF0B0E16))
-                    .border(1.dp, Color(0xFF161D2B), RoundedCornerShape(14.dp)),
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(ClotubeStudioTokens.ElevatedSurface),
                 contentAlignment = Alignment.Center
             ) {
                 Column(
@@ -3714,23 +3861,11 @@ private fun DesktopRecentHistoryCard(
 ) {
     var isHovered by remember { mutableStateOf(false) }
 
-    val hoveredBorderBrush = remember {
-        Brush.verticalGradient(
-            colors = listOf(Color(0x55FFFFFF), Color(0x14FFFFFF))
-        )
-    }
-
-    val defaultBorderBrush = remember {
-        Brush.verticalGradient(
-            colors = listOf(Color(0xFF222B3D), Color(0xFF131824))
-        )
-    }
-
     Surface(
         modifier = modifier
             .fillMaxWidth()
             .height(84.dp)
-            .clip(RoundedCornerShape(12.dp))
+            .clip(RoundedCornerShape(10.dp))
             .clickable { onClick() }
             .pointerHoverIcon(PointerIcon.Hand)
             .pointerInput(Unit) {
@@ -3744,12 +3879,8 @@ private fun DesktopRecentHistoryCard(
                     }
                 }
             },
-        shape = RoundedCornerShape(12.dp),
-        color = if (isHovered) Color(0xFF141C2B) else Color(0xFF0F141F),
-        border = BorderStroke(
-            width = 1.dp,
-            brush = if (isHovered) hoveredBorderBrush else defaultBorderBrush
-        )
+        shape = RoundedCornerShape(10.dp),
+        color = if (isHovered) ClotubeStudioTokens.ElevatedHover else ClotubeStudioTokens.ElevatedSurface
     ) {
         Row(
             modifier = Modifier
@@ -3856,9 +3987,10 @@ private fun DesktopRecentHistoryCard(
                 val percent = (item.progressFraction * 100).toInt()
                 Text(
                     text = if (percent > 0) "$percent% watched" else "Not started",
-                    color = if (percent > 0) Color(0xFFCBD5E1) else Color(0xFF64748B),
+                    color = if (percent > 0) Color(0xFFCBD5E1) else ClotubeStudioTokens.TextMuted,
                     fontSize = 11.sp,
-                    fontWeight = if (percent > 0) FontWeight.Medium else FontWeight.Normal
+                    fontWeight = if (percent > 0) FontWeight.Medium else FontWeight.Normal,
+                    style = ClotubeStudioTokens.TabularNumericStyle
                 )
                 Spacer(modifier = Modifier.height(6.dp))
                 Box(
@@ -3873,11 +4005,7 @@ private fun DesktopRecentHistoryCard(
                             modifier = Modifier
                                 .fillMaxHeight()
                                 .fillMaxWidth(item.progressFraction.coerceIn(0.02f, 1f))
-                                .background(
-                                    Brush.horizontalGradient(
-                                        listOf(Color(0xFF2563EB), Color(0xFF60A5FA))
-                                    )
-                                )
+                                .background(ClotubeStudioTokens.CinemaCobalt)
                         )
                     }
                 }
@@ -4191,7 +4319,6 @@ fun FigmaHeroSlideshowBanner(
             .height(380.dp)
             .clip(RoundedCornerShape(18.dp))
             .background(Color(0xFF0B0F17))
-            .border(1.dp, Color(0xFF1B2333), RoundedCornerShape(18.dp))
     ) {
         val currentItem = shuffledItems[currentIndex.coerceIn(0, shuffledItems.lastIndex)]
         val outgoingItem = if (outgoingIndex in shuffledItems.indices) shuffledItems[outgoingIndex] else null
@@ -4355,7 +4482,6 @@ private fun HomeHeroSlotBanner(
                             colors = listOf(Color(0xFF10131B), Color(0xFF181C26), Color(0xFF10131B))
                         )
                     )
-                    .border(1.dp, Color(0xFF1B2333), RoundedCornerShape(18.dp))
             ) {
                 Column(
                     modifier = Modifier
@@ -4539,7 +4665,6 @@ private fun ContinueWatchingHeroBanner(
             .height(370.dp)
             .clip(RoundedCornerShape(18.dp))
             .background(Color(0xFF0B0F17))
-            .border(1.dp, Color(0xFF1B2333), RoundedCornerShape(18.dp))
     ) {
         HeroRightFadeBackdrop(
             bitmap = heroBitmap,
@@ -4688,7 +4813,6 @@ private fun FigmaHeroBanner(
             .height(370.dp)
             .clip(RoundedCornerShape(18.dp))
             .background(Color(0xFF0B0F17))
-            .border(1.dp, Color(0xFF1B2333), RoundedCornerShape(18.dp))
     ) {
         HeroRightFadeBackdrop(
             bitmap = heroBitmap,
@@ -4823,14 +4947,14 @@ private fun FigmaHeroBanner(
 
 @Composable
 private fun FigmaCarouselSection(
-    overline: String,
+    @Suppress("UNUSED_PARAMETER") overline: String = "",
     title: String,
     actionLabel: String,
     items: List<DesktopMediaItem>,
     accessToken: String = "",
     userEmail: String = "",
-    cardWidth: androidx.compose.ui.unit.Dp = 248.dp,
-    cardHeight: androidx.compose.ui.unit.Dp = 144.dp,
+    @Suppress("UNUSED_PARAMETER") cardWidth: androidx.compose.ui.unit.Dp = 180.dp,
+    @Suppress("UNUSED_PARAMETER") cardHeight: androidx.compose.ui.unit.Dp = 270.dp,
     trailingHeaderContent: (@Composable () -> Unit)? = null,
     onActionClick: () -> Unit,
     onItemClick: (DesktopMediaItem) -> Unit,
@@ -4842,23 +4966,13 @@ private fun FigmaCarouselSection(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.Bottom
         ) {
-            Column {
-                Text(
-                    text = overline,
-                    color = Color(0xFF94A3B8),
-                    fontSize = 10.sp,
-                    fontWeight = FontWeight.Bold,
-                    letterSpacing = 1.6.sp
-                )
-                Spacer(modifier = Modifier.height(3.dp))
-                Text(
-                    text = title,
-                    color = Color.White,
-                    fontSize = 22.sp,
-                    fontWeight = FontWeight.ExtraBold,
-                    letterSpacing = (-0.3).sp
-                )
-            }
+            Text(
+                text = title,
+                color = Color.White,
+                fontSize = 18.sp,
+                fontWeight = FontWeight.Bold,
+                letterSpacing = (-0.3).sp
+            )
 
             Row(
                 verticalAlignment = Alignment.CenterVertically,
@@ -4892,42 +5006,44 @@ private fun FigmaCarouselSection(
 
         Spacer(modifier = Modifier.height(14.dp))
 
-        // CAROUSEL LAZYROW WITH 16.dp OVERDRAW BUFFER
-        LazyRow(
-            modifier = Modifier
-                .fillMaxWidth()
-                .layout { measurable, constraints ->
-                    // Expand measurable width by 16dp on left and right so scaled cards never hit the clip boundary
-                    val overdraw = 16.dp.roundToPx()
-                    val placeable = measurable.measure(
-                        constraints.copy(
-                            maxWidth = if (constraints.hasBoundedWidth) constraints.maxWidth + (overdraw * 2) else constraints.maxWidth
-                        )
-                    )
-                    layout(constraints.maxWidth, placeable.height) {
-                        placeable.placeRelative(-overdraw, 0)
-                    }
-                },
-            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 8.dp),
-            horizontalArrangement = Arrangement.spacedBy(16.dp)
-        ) {
-            itemsIndexed(items, key = { _, it -> it.id }) { index, item ->
-                FluidEntranceContainer(index = index) {
-                    MediaCardContextMenuBox(
-                        item = item,
-                        userEmail = userEmail,
-                        accessToken = accessToken
-                    ) {
-                        DesktopFigmaMediaCard(
-                            item = item,
-                            accessToken = accessToken,
-                            userEmail = userEmail,
-                            onClick = { onItemClick(item) },
-                            modifier = Modifier
-                                .width(cardWidth)
-                                .height(cardHeight),
-                            isSeries = isSeriesSection || item.isSeries
-                        )
+        // Responsive Auto-Fit Single-Row Shelf (No Horizontal Scroll)
+        BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+            val spacing = 16.dp
+            val columns = calculatePortraitColumns(
+                availableWidth = maxWidth,
+                minCardWidth = 185.dp,
+                spacing = spacing
+            )
+            val visibleShelfItems = remember(items, columns) { items.take(columns) }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(spacing)
+            ) {
+                for (i in 0 until columns) {
+                    val item = visibleShelfItems.getOrNull(i)
+                    if (item != null) {
+                        FluidEntranceContainer(
+                            index = i,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            MediaCardContextMenuBox(
+                                item = item,
+                                userEmail = userEmail,
+                                accessToken = accessToken
+                            ) {
+                                DesktopFigmaMediaCard(
+                                    item = item,
+                                    accessToken = accessToken,
+                                    userEmail = userEmail,
+                                    onClick = { onItemClick(item) },
+                                    modifier = Modifier.fillMaxWidth(),
+                                    isSeries = isSeriesSection || item.isSeries
+                                )
+                            }
+                        }
+                    } else {
+                        Spacer(modifier = Modifier.weight(1f))
                     }
                 }
             }

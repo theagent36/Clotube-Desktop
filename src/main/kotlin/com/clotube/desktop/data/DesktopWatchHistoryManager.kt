@@ -968,7 +968,7 @@ object DesktopWatchHistoryManager {
                     isExplicitWatchedInList && !isActiveHeroRewatch
                 }
                 if (filteredItems.isNotEmpty()) {
-                    return enrichShelfSnapshotItems(email, filteredItems, movies, series)
+                    return enrichShelfSnapshotItems(email, filteredItems, movies, series).take(20)
                 }
             }
             if (heroSnap != null && !heroSnap.confirmedEmpty && heroSnap.mediaId.isNotBlank()) {
@@ -1246,7 +1246,7 @@ object DesktopWatchHistoryManager {
             )
         }
 
-        return items.sortedByDescending { it.timestamp }.take(10)
+        return items.sortedByDescending { it.timestamp }.take(20)
     }
 
     private fun enrichShelfSnapshotItems(

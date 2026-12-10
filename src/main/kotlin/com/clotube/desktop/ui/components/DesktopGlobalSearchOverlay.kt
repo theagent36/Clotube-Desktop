@@ -105,6 +105,8 @@ import com.clotube.desktop.media.DirectMemoryVideoPlayer
 import com.clotube.desktop.model.DesktopMediaItem
 import com.clotube.desktop.model.GlobalSearchResult
 import com.clotube.desktop.model.SearchMediaType
+import com.clotube.desktop.ui.theme.ClotubeStudioTokens
+import com.clotube.desktop.ui.theme.TypographicFallbackPoster
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -119,23 +121,23 @@ import java.awt.Desktop
 import java.net.URI
 import kotlin.math.min
 
-// Studio Obsidian & Ice Slate Palette
-private val ObsidianCanvas = Color(0xFF07090E)
-private val ObsidianOverlaySurface = Color(0xFF090A0F)
-private val ObsidianCardBase = Color(0xFF0F141F)
-private val ObsidianCardHover = Color(0xFF141C2B)
+// Studio Obsidian & Ice Slate Palette (backed by ClotubeStudioTokens)
+private val ObsidianCanvas = ClotubeStudioTokens.VoidCanvas
+private val ObsidianOverlaySurface = ClotubeStudioTokens.RecessedChrome
+private val ObsidianCardBase = ClotubeStudioTokens.ElevatedSurface
+private val ObsidianCardHover = ClotubeStudioTokens.ElevatedHover
 private val ObsidianDropdownSurface = Color(0xFF0B0E16)
-private val ObsidianSurface = Color(0xFF0F141F)
-private val ObsidianElevated = Color(0xFF141C2B)
+private val ObsidianSurface = ClotubeStudioTokens.ElevatedSurface
+private val ObsidianElevated = ClotubeStudioTokens.ElevatedHover
 private val ObsidianBorder = Color(0xFF222B3D)
 private val TopLitCardBorder = Brush.verticalGradient(listOf(Color(0xFF222B3D), Color(0xFF131824)))
 private val TopLitHoverBorder = Brush.verticalGradient(listOf(Color(0x55FFFFFF), Color(0x55FFFFFF)))
 
 // Studio Ice Blue & Semantic Accents (NO saturated royal-blue or neon colors)
-private val IceBlueIcon = Color(0xFF60A5FA)
-private val IceBlueText = Color(0xFF93C5FD)
-private val IceBlueFill = Color(0x2460A5FA)
-private val IceBlueBorder = Color(0x4760A5FA)
+private val IceBlueIcon = ClotubeStudioTokens.CinemaCobalt
+private val IceBlueText = ClotubeStudioTokens.SoftIce
+private val IceBlueFill = Color(0x245B9BF8)
+private val IceBlueBorder = Color(0x475B9BF8)
 
 private val EmeraldIcon = Color(0xFF10B981)
 private val EmeraldText = Color(0xFF6EE7B7)
@@ -143,16 +145,16 @@ private val EmeraldFill = Color(0x1F10B981)
 private val EmeraldBorder = Color(0x4010B981)
 
 private val SilverIcon = Color(0xFFCBD5E1)
-private val SilverText = Color(0xFFF1F5F9)
+private val SilverText = ClotubeStudioTokens.TextPrimary
 private val SilverFill = Color(0xFF1E2534)
 private val SilverBorder = Color(0x33FFFFFF)
 
 private val RoseText = Color(0xFFFB7185)
 private val RoseHoverFill = Color(0x1AE11D48)
 
-private val SlateMuted = Color(0xFF64748B)
-private val SlateSecondary = Color(0xFF94A3B8)
-private val TextPrimary = Color(0xFFF8FAFC)
+private val SlateMuted = ClotubeStudioTokens.TextMuted
+private val SlateSecondary = ClotubeStudioTokens.TextSecondary
+private val TextPrimary = ClotubeStudioTokens.StudioWhite
 private val TextBody = Color(0xFFCBD5E1)
 private val StarAmber = Color(0xFFFBBF24)
 
@@ -407,7 +409,7 @@ fun DesktopGlobalSearchOverlay(
                         onDismiss = onDismiss
                     )
 
-                    HorizontalDivider(color = Color(0xFF1B2130), thickness = 1.dp)
+                    HorizontalDivider(color = Color(0xFF161B26), thickness = 1.dp)
 
                     // Non-blocking inline remote search status bar (never hides 0 ms local Drive results)
                     if (isFetchingOnline) {
@@ -456,9 +458,9 @@ fun DesktopGlobalSearchOverlay(
                         )
                     } else {
                         LazyVerticalGrid(
-                            columns = GridCells.Adaptive(minSize = 195.dp),
+                            columns = GridCells.Adaptive(minSize = 192.dp),
                             horizontalArrangement = Arrangement.spacedBy(20.dp),
-                            verticalArrangement = Arrangement.spacedBy(28.dp),
+                            verticalArrangement = Arrangement.spacedBy(26.dp),
                             contentPadding = PaddingValues(top = 8.dp, bottom = 36.dp),
                             modifier = Modifier
                                 .fillMaxSize()
@@ -480,8 +482,7 @@ fun DesktopGlobalSearchOverlay(
                                         icon = Icons.Rounded.Folder,
                                         iconTint = Color(0xFF34D399),
                                         title = "In Drive Media",
-                                        countText = driveCountLabel,
-                                        subtitle = "Available for instant streaming from your Google Drive"
+                                        countText = driveCountLabel
                                     )
                                 }
 
@@ -549,8 +550,7 @@ fun DesktopGlobalSearchOverlay(
                                         icon = Icons.Rounded.TravelExplore,
                                         iconTint = IceBlueText,
                                         title = "Searched from the Cloud",
-                                        countText = cloudCountLabel,
-                                        subtitle = "External catalog matches (IMDb / TMDb)"
+                                        countText = cloudCountLabel
                                     )
                                 }
 
@@ -643,55 +643,35 @@ private fun SearchSectionHeader(
     icon: ImageVector,
     iconTint: Color,
     title: String,
-    countText: String,
-    subtitle: String
+    countText: String
 ) {
-    Column(
+    Row(
         modifier = Modifier
             .fillMaxWidth()
             .padding(top = 8.dp, bottom = 4.dp),
-        verticalArrangement = Arrangement.spacedBy(4.dp)
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp)
     ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp)
-        ) {
-            Box(
-                modifier = Modifier
-                    .size(28.dp)
-                    .clip(RoundedCornerShape(6.dp))
-                    .background(iconTint.copy(alpha = 0.14f)),
-                contentAlignment = Alignment.Center
-            ) {
-                Icon(
-                    imageVector = icon,
-                    contentDescription = null,
-                    tint = iconTint,
-                    modifier = Modifier.size(17.dp)
-                )
-            }
-
-            Text(
-                text = title,
-                color = TextPrimary,
-                fontSize = 17.sp,
-                fontWeight = FontWeight.Bold
-            )
-
-            Text(
-                text = countText,
-                color = SlateMuted,
-                fontSize = 12.sp,
-                fontWeight = FontWeight.Medium
-            )
-        }
+        Icon(
+            imageVector = icon,
+            contentDescription = null,
+            tint = iconTint,
+            modifier = Modifier.size(18.dp)
+        )
 
         Text(
-            text = subtitle,
-            color = SlateSecondary,
+            text = title,
+            color = TextPrimary,
+            fontSize = 17.sp,
+            fontWeight = FontWeight.Bold
+        )
+
+        Text(
+            text = countText,
+            color = ClotubeStudioTokens.TextMuted,
             fontSize = 12.sp,
-            modifier = Modifier.padding(start = 38.dp)
+            fontWeight = FontWeight.Medium,
+            style = ClotubeStudioTokens.TabularNumericStyle
         )
     }
 }
@@ -728,17 +708,16 @@ private fun SearchEmptyState(
         ) {
             Box(
                 modifier = Modifier
-                    .size(54.dp)
+                    .size(52.dp)
                     .clip(CircleShape)
-                    .background(ObsidianElevated)
-                    .border(1.dp, ObsidianBorder, CircleShape),
+                    .background(ClotubeStudioTokens.ElevatedSurface),
                 contentAlignment = Alignment.Center
             ) {
                 Icon(
                     imageVector = if (isFetchingOnline) Icons.Rounded.TravelExplore else Icons.Rounded.SearchOff,
                     contentDescription = null,
-                    tint = if (isFetchingOnline) IceBlueText else SlateMuted,
-                    modifier = Modifier.size(28.dp)
+                    tint = if (isFetchingOnline) ClotubeStudioTokens.SoftIce else ClotubeStudioTokens.TextMuted,
+                    modifier = Modifier.size(26.dp)
                 )
             }
             Text(
@@ -748,23 +727,22 @@ private fun SearchEmptyState(
                         "No results match the active filters for \"$cleanQuery\""
                     else -> "No results found for \"$cleanQuery\""
                 },
-                color = SlateSecondary,
+                color = ClotubeStudioTokens.TextSecondary,
                 fontSize = 14.sp,
                 fontWeight = FontWeight.Medium
             )
             if (hasActiveFilters && mergedResultsNotEmpty) {
                 Surface(
-                    shape = RoundedCornerShape(8.dp),
-                    color = IceBlueFill,
-                    border = BorderStroke(1.dp, IceBlueBorder),
+                    shape = RoundedCornerShape(7.dp),
+                    color = ClotubeStudioTokens.ElevatedSurface,
                     modifier = Modifier
-                        .clip(RoundedCornerShape(8.dp))
+                        .clip(RoundedCornerShape(7.dp))
                         .clickable { onResetFilters() }
                         .pointerHoverIcon(PointerIcon.Hand)
                 ) {
                     Text(
                         text = "Reset Filters",
-                        color = IceBlueText,
+                        color = ClotubeStudioTokens.SoftIce,
                         fontSize = 12.sp,
                         fontWeight = FontWeight.SemiBold,
                         modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp)
@@ -1014,7 +992,7 @@ private fun SearchFilterAndSortHeader(
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .background(Color(0xFF0C1018))
+            .background(ClotubeStudioTokens.VoidCanvas)
             .padding(horizontal = 28.dp, vertical = 10.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
@@ -1029,7 +1007,7 @@ private fun SearchFilterAndSortHeader(
                     .weight(1f)
                     .horizontalScroll(rememberScrollState()),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                horizontalArrangement = Arrangement.spacedBy(7.dp)
             ) {
                 SearchAvailabilityFilter.entries.forEach { option ->
                     CompactFilterChip(
@@ -1058,17 +1036,18 @@ private fun SearchFilterAndSortHeader(
             ) {
                 Text(
                     text = if (isFetchingOnline && resultCount == 0) "..." else "$resultCount found",
-                    color = SlateMuted,
+                    color = ClotubeStudioTokens.TextMuted,
                     fontSize = 11.5.sp,
-                    fontWeight = FontWeight.Medium
+                    fontWeight = FontWeight.Medium,
+                    style = ClotubeStudioTokens.TabularNumericStyle
                 )
 
                 Box(
                     modifier = Modifier
                         .size(24.dp)
                         .clip(CircleShape)
-                        .background(ObsidianSurface)
-                        .border(1.dp, ObsidianBorder, CircleShape)
+                        .background(Color(0xFF12151E))
+                        .border(1.dp, Color(0xFF1E2433), CircleShape)
                         .clickable { onDismiss() }
                         .pointerHoverIcon(PointerIcon.Hand),
                     contentAlignment = Alignment.Center
@@ -1076,7 +1055,7 @@ private fun SearchFilterAndSortHeader(
                     Icon(
                         imageVector = Icons.Rounded.Close,
                         contentDescription = "Close search",
-                        tint = SlateMuted,
+                        tint = Color(0xFF94A3B8),
                         modifier = Modifier.size(13.dp)
                     )
                 }
@@ -1089,7 +1068,7 @@ private fun SearchFilterAndSortHeader(
                 .fillMaxWidth()
                 .horizontalScroll(rememberScrollState()),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp)
+            horizontalArrangement = Arrangement.spacedBy(7.dp)
         ) {
             SearchWatchlistFilter.entries.forEach { option ->
                 CompactFilterChip(
@@ -1104,8 +1083,8 @@ private fun SearchFilterAndSortHeader(
             Icon(
                 imageVector = Icons.AutoMirrored.Rounded.Sort,
                 contentDescription = "Sort",
-                tint = SlateMuted,
-                modifier = Modifier.size(14.dp)
+                tint = Color(0xFF64748B),
+                modifier = Modifier.size(15.dp)
             )
 
             SearchSortOption.entries.forEach { option ->
@@ -1123,10 +1102,10 @@ private fun SearchFilterAndSortHeader(
 private fun FilterStripDivider() {
     Box(
         modifier = Modifier
-            .padding(horizontal = 3.dp)
+            .padding(horizontal = 4.dp)
             .width(1.dp)
-            .height(16.dp)
-            .background(Color(0xFF232B3D))
+            .height(18.dp)
+            .background(Color(0xFF1E2433))
     )
 }
 
@@ -1141,9 +1120,9 @@ private fun CompactFilterChip(
 
     val bgColor by animateColorAsState(
         targetValue = when {
-            selected -> IceBlueFill
-            hovered -> ObsidianCardHover
-            else -> ObsidianCardBase
+            selected -> Color(0xFFE2E8F0)
+            hovered -> Color(0xFF171C28)
+            else -> Color(0xFF12151E)
         },
         animationSpec = tween(140),
         label = "FilterChipBg"
@@ -1151,20 +1130,30 @@ private fun CompactFilterChip(
 
     val borderColor by animateColorAsState(
         targetValue = when {
-            selected -> IceBlueIcon
-            hovered -> Color(0xFF334155)
-            else -> ObsidianBorder
+            selected -> Color(0xFFE2E8F0)
+            hovered -> Color(0xFF2C354A)
+            else -> Color(0xFF1E2433)
         },
         animationSpec = tween(140),
         label = "FilterChipBorder"
     )
 
+    val textColor by animateColorAsState(
+        targetValue = when {
+            selected -> Color(0xFF090A0F)
+            hovered -> Color(0xFFE2E8F0)
+            else -> Color(0xFF94A3B8)
+        },
+        animationSpec = tween(140),
+        label = "FilterChipText"
+    )
+
     Surface(
-        shape = RoundedCornerShape(7.dp),
+        shape = RoundedCornerShape(20.dp),
         color = bgColor,
         border = BorderStroke(1.dp, borderColor),
         modifier = Modifier
-            .clip(RoundedCornerShape(7.dp))
+            .clip(RoundedCornerShape(20.dp))
             .clickable(
                 interactionSource = interaction,
                 indication = null,
@@ -1174,10 +1163,10 @@ private fun CompactFilterChip(
     ) {
         Text(
             text = label,
-            color = if (selected) TextPrimary else if (hovered) TextBody else SlateSecondary,
-            fontSize = 11.sp,
-            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-            modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
+            color = textColor,
+            fontSize = 11.5.sp,
+            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+            modifier = Modifier.padding(horizontal = 13.dp, vertical = 6.dp)
         )
     }
 }
@@ -1243,8 +1232,8 @@ private fun SearchPortraitMediaCard(
         label = "PortraitPosterShadow"
     )
 
-    val hoverBorderAlpha by animateFloatAsState(
-        targetValue = if (isHovered) 0.14f else 0f,
+    val hoverBorderProgress by animateFloatAsState(
+        targetValue = if (isHovered) 1f else 0f,
         animationSpec = tween(150),
         label = "PortraitPosterHoverBorder"
     )
@@ -1302,11 +1291,31 @@ private fun SearchPortraitMediaCard(
             }
             val parentName = result.parentSeriesItem?.title?.takeIf { it.isNotBlank() }
                 ?: result.originalTitle.ifBlank { "Series" }
-            "$epCode · $parentName"
+            "$epCode • $parentName"
         } else {
-            val yearText = result.year.ifBlank { "—" }
+            val rawGenre = result.genre
+                .ifBlank { result.driveMediaItem?.genre.orEmpty() }
+                .ifBlank { result.parentSeriesItem?.genre.orEmpty() }
+            val genreSummary = rawGenre.split("•", ",")
+                .map { it.trim() }
+                .filter {
+                    it.isNotBlank() &&
+                    !it.equals("Movie", ignoreCase = true) &&
+                    !it.equals("Series", ignoreCase = true) &&
+                    !it.equals("TV Series", ignoreCase = true)
+                }
+                .take(2)
+                .joinToString(" • ")
             val typeLabel = if (result.mediaType == SearchMediaType.TV_SERIES || result.isSeries) "Series" else "Movie"
-            "$yearText · $typeLabel"
+            if (genreSummary.isNotBlank()) {
+                listOfNotNull(
+                    result.year.takeIf { it.isNotBlank() },
+                    typeLabel,
+                    genreSummary
+                ).joinToString(" • ")
+            } else {
+                "${result.year.ifBlank { "—" }} • $typeLabel"
+            }
         }
     }
 
@@ -1352,7 +1361,7 @@ private fun SearchPortraitMediaCard(
                 )
                 .pointerHoverIcon(PointerIcon.Hand)
         ) {
-            // 2:3 Portrait Poster Frame
+            // 2:3 Portrait Poster Frame (Borderless at rest)
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -1363,18 +1372,18 @@ private fun SearchPortraitMediaCard(
                     }
                     .shadow(
                         elevation = shadowElevation,
-                        shape = RoundedCornerShape(8.dp),
-                        ambientColor = Color(0x80000000),
-                        spotColor = Color(0x80000000)
+                        shape = RoundedCornerShape(10.dp),
+                        ambientColor = Color(0x99000000),
+                        spotColor = Color(0x99000000)
                     )
-                    .clip(RoundedCornerShape(8.dp))
-                    .background(Color(0xFF0D1017))
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(ClotubeStudioTokens.ElevatedSurface)
                     .then(
-                        if (hoverBorderAlpha > 0f) {
+                        if (hoverBorderProgress > 0f) {
                             Modifier.border(
                                 width = 1.dp,
-                                color = Color.White.copy(alpha = hoverBorderAlpha),
-                                shape = RoundedCornerShape(8.dp)
+                                color = Color.White.copy(alpha = (0x24 / 255f) * hoverBorderProgress),
+                                shape = RoundedCornerShape(10.dp)
                             )
                         } else {
                             Modifier
@@ -1389,24 +1398,12 @@ private fun SearchPortraitMediaCard(
                         modifier = Modifier.fillMaxSize()
                     )
                 } else {
-                    // Quiet matte gradient fallback with understated centered glyph
-                    Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .background(
-                                Brush.verticalGradient(
-                                    colors = listOf(Color(0xFF131823), Color(0xFF0B0E15))
-                                )
-                            ),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Icon(
-                            imageVector = if (result.isSeries) Icons.Rounded.Tv else Icons.Rounded.Movie,
-                            contentDescription = null,
-                            tint = Color(0xFF334155),
-                            modifier = Modifier.size(22.dp)
-                        )
-                    }
+                    TypographicFallbackPoster(
+                        title = result.title,
+                        year = result.year.takeIf { it.isNotBlank() },
+                        isSeries = result.mediaType == SearchMediaType.TV_SERIES || result.isSeries,
+                        modifier = Modifier.fillMaxSize()
+                    )
                 }
 
                 // Top-Left Availability Pill (only shown when in Google Drive)
@@ -1427,7 +1424,7 @@ private fun SearchPortraitMediaCard(
                                 modifier = Modifier
                                     .size(6.dp)
                                     .clip(CircleShape)
-                                    .background(Color(0xFF34D399))
+                                    .background(Color(0xFF10B981))
                             )
                             Text(
                                 text = "In Drive",
@@ -1443,7 +1440,7 @@ private fun SearchPortraitMediaCard(
                 if (result.rating > 0.0) {
                     Surface(
                         shape = RoundedCornerShape(5.dp),
-                        color = Color(0xB8090D14),
+                        color = Color(0xCC090D14),
                         modifier = Modifier
                             .align(Alignment.TopEnd)
                             .padding(8.dp)
@@ -1463,7 +1460,8 @@ private fun SearchPortraitMediaCard(
                                 text = "%.1f".format(result.rating),
                                 color = TextPrimary,
                                 fontSize = 10.sp,
-                                fontWeight = FontWeight.Bold
+                                fontWeight = FontWeight.Bold,
+                                style = ClotubeStudioTokens.TabularNumericStyle
                             )
                         }
                     }
@@ -1475,7 +1473,7 @@ private fun SearchPortraitMediaCard(
             // Editorial Title + Year/Type Metadata
             Text(
                 text = result.title,
-                color = Color(0xFFF1F5F9),
+                color = ClotubeStudioTokens.TextPrimary,
                 fontSize = 13.5.sp,
                 fontWeight = FontWeight.SemiBold,
                 maxLines = 1,
@@ -1484,10 +1482,11 @@ private fun SearchPortraitMediaCard(
             Spacer(modifier = Modifier.height(2.dp))
             Text(
                 text = subtitleText,
-                color = Color(0xFF64748B),
+                color = ClotubeStudioTokens.TextMuted,
                 fontSize = 11.5.sp,
                 maxLines = 1,
-                overflow = TextOverflow.Ellipsis
+                overflow = TextOverflow.Ellipsis,
+                style = ClotubeStudioTokens.TabularNumericStyle
             )
         }
 
@@ -1568,18 +1567,12 @@ private fun WatchlistCardDropdownButton(
             label = "Rewatch"
         )
         WatchlistStatus.UNWATCHED, null -> WatchlistButtonStyle(
-            bg = if (triggerHovered || isDropdownExpanded) Color(0xFF181E2E) else Color(0xFF111520),
-            iconTint = Color(0xFF94A3B8),
+            bg = if (triggerHovered || isDropdownExpanded) ClotubeStudioTokens.ElevatedHover else ClotubeStudioTokens.ElevatedSurface,
+            iconTint = ClotubeStudioTokens.TextSecondary,
             textTint = Color(0xFFCBD5E1),
             icon = Icons.Rounded.Add,
             label = "Add to Watchlist"
         )
-    }
-
-    val triggerBorder = if (isUnset && (triggerHovered || isDropdownExpanded)) {
-        BorderStroke(1.dp, Color.White.copy(alpha = 0.08f))
-    } else {
-        null
     }
 
     var triggerWidthPx by remember { mutableIntStateOf(0) }
@@ -1593,9 +1586,8 @@ private fun WatchlistCardDropdownButton(
 
     Box(modifier = Modifier.fillMaxWidth()) {
         Surface(
-            shape = RoundedCornerShape(6.dp),
+            shape = RoundedCornerShape(7.dp),
             color = bgColor,
-            border = triggerBorder,
             modifier = Modifier
                 .fillMaxWidth()
                 .onSizeChanged {
@@ -1603,7 +1595,7 @@ private fun WatchlistCardDropdownButton(
                     triggerHeightPx = it.height
                 }
                 .height(30.dp)
-                .clip(RoundedCornerShape(6.dp))
+                .clip(RoundedCornerShape(7.dp))
                 .clickable(
                     interactionSource = triggerInteraction,
                     indication = null,

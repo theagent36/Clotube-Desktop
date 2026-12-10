@@ -34,6 +34,7 @@ data class ClotubeSettings(
     val backgroundEcoMode: Boolean = true,
     val launchMaximized: Boolean = true,
     val groupMoviesByLanguage: Boolean = true,
+    val ambientModeEnabled: Boolean = true,
 
     // 4. Audio & Subtitles
     val rememberVolume: Boolean = true,
@@ -71,8 +72,15 @@ object DesktopAppSettings {
                     parsed.subtitleScalePercent.coerceIn(25, 300)
                 }
 
+                val ambientEnabled = if (jsonObj.has("ambientModeEnabled")) {
+                    jsonObj.get("ambientModeEnabled").asBoolean
+                } else {
+                    true
+                }
+
                 parsed.copy(
-                    subtitleScalePercent = migratedScale
+                    subtitleScalePercent = migratedScale,
+                    ambientModeEnabled = ambientEnabled
                 )
             } else {
                 ClotubeSettings()

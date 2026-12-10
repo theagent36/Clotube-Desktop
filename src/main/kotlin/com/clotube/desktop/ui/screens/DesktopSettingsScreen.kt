@@ -60,6 +60,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
 import com.clotube.desktop.data.DesktopAppSettings
+import com.clotube.desktop.ui.theme.ClotubeStudioTokens
 import com.clotube.desktop.update.DesktopUpdateManager
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -131,19 +132,19 @@ fun DesktopSettingsScreen(
         Row(
             modifier = Modifier
                 .fillMaxSize()
-                .background(Color(0xFF07090E))
+                .background(ClotubeStudioTokens.VoidCanvas)
         ) {
             // LEFT SUB-NAV: Categories Pane
             Column(
                 modifier = Modifier
                     .width(260.dp)
                     .fillMaxHeight()
-                    .background(Color(0xFF090C12))
+                    .background(ClotubeStudioTokens.RecessedChrome)
                     .padding(horizontal = 16.dp, vertical = 24.dp)
             ) {
                 Text(
                     text = "SETTINGS",
-                    color = Color(0xFF38BDF8),
+                    color = ClotubeStudioTokens.TextMuted,
                     fontSize = 11.sp,
                     fontWeight = FontWeight.Bold,
                     letterSpacing = 1.4.sp,
@@ -166,23 +167,18 @@ fun DesktopSettingsScreen(
                     )
                     val containerFill by animateColorAsState(
                         targetValue = when {
-                            isSelected -> Color(0xFF131926)
-                            isTabHovered -> Color(0xFF0E131D)
+                            isSelected -> ClotubeStudioTokens.ElevatedSurface
+                            isTabHovered -> ClotubeStudioTokens.ElevatedSurface.copy(alpha = 0.65f)
                             else -> Color.Transparent
                         },
                         animationSpec = tween(200, easing = EmphasizedDecel),
                         label = "SettingsRailFill"
                     )
-                    val containerStroke by animateColorAsState(
-                        targetValue = if (isSelected) Color(0xFF223047) else Color.Transparent,
-                        animationSpec = tween(200),
-                        label = "SettingsRailStroke"
-                    )
                     val iconColor by animateColorAsState(
                         targetValue = when {
-                            isSelected -> Color(0xFF60A5FA)
+                            isSelected -> ClotubeStudioTokens.CinemaCobalt
                             isTabHovered -> Color(0xFFCBD5E1)
-                            else -> Color(0xFF64748B)
+                            else -> ClotubeStudioTokens.TextMuted
                         },
                         animationSpec = tween(200),
                         label = "SettingsRailIcon"
@@ -191,7 +187,7 @@ fun DesktopSettingsScreen(
                         targetValue = when {
                             isSelected -> Color.White
                             isTabHovered -> Color(0xFFE2E8F0)
-                            else -> Color(0xFF94A3B8)
+                            else -> ClotubeStudioTokens.TextSecondary
                         },
                         animationSpec = tween(200),
                         label = "SettingsRailText"
@@ -208,8 +204,7 @@ fun DesktopSettingsScreen(
                             ) { activeTab = tab }
                             .pointerHoverIcon(PointerIcon.Hand),
                         shape = RoundedCornerShape(8.dp),
-                        color = containerFill,
-                        border = BorderStroke(1.dp, containerStroke)
+                        color = containerFill
                     ) {
                         Row(
                             modifier = Modifier
@@ -223,7 +218,7 @@ fun DesktopSettingsScreen(
                                     .width(3.dp)
                                     .height(pillHeight)
                                     .clip(RoundedCornerShape(2.dp))
-                                    .background(Color(0xFF60A5FA))
+                                    .background(ClotubeStudioTokens.CinemaCobalt)
                             )
                             Icon(
                                 imageVector = tab.icon,
@@ -247,7 +242,7 @@ fun DesktopSettingsScreen(
                 modifier = Modifier
                     .fillMaxHeight()
                     .width(1.dp)
-                    .background(Color(0xFF141923))
+                    .background(ClotubeStudioTokens.HairlineDivider)
             )
 
             // RIGHT WORKSPACE: Direction-Aware Animated Page Container
@@ -319,27 +314,13 @@ fun DesktopSettingsScreen(
                     verticalArrangement = Arrangement.spacedBy(24.dp)
                 ) {
                     // Header
-                    Column {
-                        Text(
-                            text = currentTab.label,
-                            color = Color.White,
-                            fontSize = 24.sp,
-                            fontWeight = FontWeight.Bold
-                        )
-                        Spacer(modifier = Modifier.height(4.dp))
-                        Text(
-                            text = when (currentTab) {
-                                SettingsTab.ACCOUNT -> "Manage your connected Google Account and cloud media indexing preferences."
-                                SettingsTab.PLAYBACK -> "Configure media pre-buffering, autoplay behaviors, and seek step intervals."
-                                SettingsTab.DISPLAY -> "Direct3D 11 hardware decoding, monitor frame pacing, and background eco modes."
-                                SettingsTab.AUDIO_SUBS -> "Preferred languages, default subtitle states, and persistent audio volume."
-                                SettingsTab.STORAGE -> "Local disk usage for artwork, series metadata caches, and watch history."
-                                SettingsTab.ABOUT -> "Application architecture, bundled 64-bit LibVLC core, and local stream proxy."
-                            },
-                            color = Color(0xFF94A3B8),
-                            fontSize = 12.sp
-                        )
-                    }
+                    Text(
+                        text = currentTab.label,
+                        color = Color.White,
+                        fontSize = 22.sp,
+                        fontWeight = FontWeight.Bold,
+                        letterSpacing = (-0.4).sp
+                    )
 
                     when (currentTab) {
                     SettingsTab.ACCOUNT -> {
@@ -411,7 +392,7 @@ fun DesktopSettingsScreen(
                                     showToast(if (it) "Cloud history sync enabled" else "Cloud history sync paused")
                                 }
                             )
-                            HorizontalDivider(color = Color(0xFF161D2B), modifier = Modifier.padding(vertical = 12.dp))
+                            HorizontalDivider(color = ClotubeStudioTokens.HairlineDivider, modifier = Modifier.padding(vertical = 12.dp))
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -419,7 +400,7 @@ fun DesktopSettingsScreen(
                             ) {
                                 Column(modifier = Modifier.weight(1f).padding(end = 16.dp)) {
                                     Text("Delta Library Revalidation", color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
-                                    Text("Check Google Drive for newly added movies and series in the background.", color = Color(0xFF94A3B8), fontSize = 11.sp)
+                                    Text("Check Google Drive for newly added movies and series in the background.", color = ClotubeStudioTokens.TextSecondary, fontSize = 11.sp)
                                 }
                                 Surface(
                                     modifier = Modifier
@@ -437,8 +418,7 @@ fun DesktopSettingsScreen(
                                         }
                                         .pointerHoverIcon(if (!isRescanning) PointerIcon.Hand else PointerIcon.Default),
                                     shape = RoundedCornerShape(8.dp),
-                                    color = Color(0xFF141A26),
-                                    border = BorderStroke(1.dp, Color(0xFF222B3D))
+                                    color = ClotubeStudioTokens.ElevatedHover
                                 ) {
                                     Row(
                                         modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
@@ -476,7 +456,7 @@ fun DesktopSettingsScreen(
                                     showToast(if (it) "Playback resume enabled" else "Playback will start from 00:00")
                                 }
                             )
-                            HorizontalDivider(color = Color(0xFF161D2B), modifier = Modifier.padding(vertical = 12.dp))
+                            HorizontalDivider(color = ClotubeStudioTokens.HairlineDivider, modifier = Modifier.padding(vertical = 12.dp))
                             SettingsToggleRow(
                                 title = "Auto-Play Next Episode",
                                 subtitle = "Automatically start the next episode when the current one finishes.",
@@ -486,7 +466,7 @@ fun DesktopSettingsScreen(
                                     showToast(if (it) "Auto-play enabled" else "Auto-play disabled")
                                 }
                             )
-                            HorizontalDivider(color = Color(0xFF161D2B), modifier = Modifier.padding(vertical = 12.dp))
+                            HorizontalDivider(color = ClotubeStudioTokens.HairlineDivider, modifier = Modifier.padding(vertical = 12.dp))
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -536,7 +516,7 @@ fun DesktopSettingsScreen(
                                     )
                                 }
                             )
-                            HorizontalDivider(color = Color(0xFF161D2B), modifier = Modifier.padding(vertical = 12.dp))
+                            HorizontalDivider(color = ClotubeStudioTokens.HairlineDivider, modifier = Modifier.padding(vertical = 12.dp))
                             SettingsToggleRow(
                                 title = "Cinema Color & Dynamic Range Optimization",
                                 subtitle = "Expands 16-235 limited range to 0-255 full PC levels and enriches saturation for 4K HDR and BluRay streams.",
@@ -549,7 +529,7 @@ fun DesktopSettingsScreen(
                                     )
                                 }
                             )
-                            HorizontalDivider(color = Color(0xFF161D2B), modifier = Modifier.padding(vertical = 12.dp))
+                            HorizontalDivider(color = ClotubeStudioTokens.HairlineDivider, modifier = Modifier.padding(vertical = 12.dp))
                             SettingsToggleRow(
                                 title = "Background Eco Mode",
                                 subtitle = "Freeze Compose render cycles and drop GPU usage when the app window is minimized.",
@@ -558,7 +538,7 @@ fun DesktopSettingsScreen(
                                     DesktopAppSettings.update { copy(backgroundEcoMode = it) }
                                 }
                             )
-                            HorizontalDivider(color = Color(0xFF161D2B), modifier = Modifier.padding(vertical = 12.dp))
+                            HorizontalDivider(color = ClotubeStudioTokens.HairlineDivider, modifier = Modifier.padding(vertical = 12.dp))
                             SettingsToggleRow(
                                 title = "Battery Saver (Cap at 60 FPS)",
                                 subtitle = "Restrict Compose UI frame pacing to 60 FPS on high refresh displays (120Hz-165Hz+).",
@@ -567,7 +547,7 @@ fun DesktopSettingsScreen(
                                     DesktopAppSettings.update { copy(batterySaver60Fps = it) }
                                 }
                             )
-                            HorizontalDivider(color = Color(0xFF161D2B), modifier = Modifier.padding(vertical = 12.dp))
+                            HorizontalDivider(color = ClotubeStudioTokens.HairlineDivider, modifier = Modifier.padding(vertical = 12.dp))
                             SettingsToggleRow(
                                 title = "Group Movies by Language",
                                 subtitle = "Separate movies into OTT-style language shelves (Bengali, Hindi, English) across the Movies catalog.",
@@ -594,7 +574,7 @@ fun DesktopSettingsScreen(
                                     showToast(if (it) "Volume persistence enabled" else "Volume resets to 100% on start")
                                 }
                             )
-                            HorizontalDivider(color = Color(0xFF161D2B), modifier = Modifier.padding(vertical = 12.dp))
+                            HorizontalDivider(color = ClotubeStudioTokens.HairlineDivider, modifier = Modifier.padding(vertical = 12.dp))
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -614,7 +594,7 @@ fun DesktopSettingsScreen(
                                     labelProvider = { it }
                                 )
                             }
-                            HorizontalDivider(color = Color(0xFF161D2B), modifier = Modifier.padding(vertical = 12.dp))
+                            HorizontalDivider(color = ClotubeStudioTokens.HairlineDivider, modifier = Modifier.padding(vertical = 12.dp))
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -674,7 +654,12 @@ fun DesktopSettingsScreen(
                                 Column(modifier = Modifier.weight(1f).padding(end = 16.dp)) {
                                     Text("Disk Cache Consumption", color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
                                     val mb = "%.2f MB".format(cacheSizeBytes / (1024.0 * 1024.0))
-                                    Text("Local poster thumbnails and series episode data: $mb", color = Color(0xFF94A3B8), fontSize = 11.sp)
+                                    Text(
+                                        text = "Local poster thumbnails and series episode data: $mb",
+                                        color = ClotubeStudioTokens.TextSecondary,
+                                        fontSize = 11.sp,
+                                        style = ClotubeStudioTokens.TabularNumericStyle
+                                    )
                                 }
                                 val canClearCache = !isCacheClearing && cacheSizeBytes > 0L
                                 Surface(
@@ -685,8 +670,7 @@ fun DesktopSettingsScreen(
                                         }
                                         .pointerHoverIcon(if (canClearCache) PointerIcon.Hand else PointerIcon.Default),
                                     shape = RoundedCornerShape(8.dp),
-                                    color = if (canClearCache) Color(0xFF141A26) else Color(0xFF0F141E),
-                                    border = BorderStroke(1.dp, if (canClearCache) Color(0xFF222B3D) else Color(0xFF19202D))
+                                    color = if (canClearCache) ClotubeStudioTokens.ElevatedHover else ClotubeStudioTokens.RecessedChrome
                                 ) {
                                     Row(
                                         modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
@@ -708,7 +692,7 @@ fun DesktopSettingsScreen(
                                     }
                                 }
                             }
-                            HorizontalDivider(color = Color(0xFF161D2B), modifier = Modifier.padding(vertical = 12.dp))
+                            HorizontalDivider(color = ClotubeStudioTokens.HairlineDivider, modifier = Modifier.padding(vertical = 12.dp))
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -743,12 +727,18 @@ fun DesktopSettingsScreen(
                         SoftwareUpdateSettingsCard()
                         SettingsCard {
                             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                                Text("Application Version", color = Color(0xFF94A3B8), fontSize = 12.sp)
-                                Text("Clotube Windows v${DesktopUpdateManager.getCurrentAppVersion()}", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                                Text("Application Version", color = ClotubeStudioTokens.TextSecondary, fontSize = 12.sp)
+                                Text(
+                                    text = "Clotube Windows v${DesktopUpdateManager.getCurrentAppVersion()}",
+                                    color = Color.White,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    style = ClotubeStudioTokens.TabularNumericStyle
+                                )
                             }
-                            HorizontalDivider(color = Color(0xFF161D2B), modifier = Modifier.padding(vertical = 10.dp))
+                            HorizontalDivider(color = ClotubeStudioTokens.HairlineDivider, modifier = Modifier.padding(vertical = 10.dp))
                             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                                Text("Decoding Engine", color = Color(0xFF94A3B8), fontSize = 12.sp)
+                                Text("Decoding Engine", color = ClotubeStudioTokens.TextSecondary, fontSize = 12.sp)
                                 val engineText = if (settings.hardwareAcceleration) {
                                     "GPU Hardware Accelerated (D3D11VA / DXVA2)"
                                 } else {
@@ -756,28 +746,33 @@ fun DesktopSettingsScreen(
                                 }
                                 Text(
                                     text = engineText,
-                                    color = if (settings.hardwareAcceleration) Color(0xFF38BDF8) else Color(0xFFF59E0B),
+                                    color = if (settings.hardwareAcceleration) ClotubeStudioTokens.SoftIce else Color(0xFFF59E0B),
                                     fontSize = 12.sp,
                                     fontWeight = FontWeight.Bold
                                 )
                             }
-                            HorizontalDivider(color = Color(0xFF161D2B), modifier = Modifier.padding(vertical = 10.dp))
+                            HorizontalDivider(color = ClotubeStudioTokens.HairlineDivider, modifier = Modifier.padding(vertical = 10.dp))
                             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                                Text("UI Pipeline", color = Color(0xFF94A3B8), fontSize = 12.sp)
+                                Text("UI Pipeline", color = ClotubeStudioTokens.TextSecondary, fontSize = 12.sp)
                                 Text("Jetpack Compose Multiplatform (Skia D3D)", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Bold)
                             }
-                            HorizontalDivider(color = Color(0xFF161D2B), modifier = Modifier.padding(vertical = 10.dp))
+                            HorizontalDivider(color = ClotubeStudioTokens.HairlineDivider, modifier = Modifier.padding(vertical = 10.dp))
                             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                                Text("Local Stream Daemon", color = Color(0xFF94A3B8), fontSize = 12.sp)
-                                Text("127.0.0.1 (LocalStreamServer)", color = Color(0xFF38BDF8), fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                                Text("Local Stream Daemon", color = ClotubeStudioTokens.TextSecondary, fontSize = 12.sp)
+                                Text(
+                                    text = "127.0.0.1 (LocalStreamServer)",
+                                    color = ClotubeStudioTokens.SoftIce,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    style = ClotubeStudioTokens.TabularNumericStyle
+                                )
                             }
-                            HorizontalDivider(color = Color(0xFF161D2B), modifier = Modifier.padding(vertical = 12.dp))
+                            HorizontalDivider(color = ClotubeStudioTokens.HairlineDivider, modifier = Modifier.padding(vertical = 12.dp))
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .clip(RoundedCornerShape(10.dp))
-                                    .background(Color(0xFF0B0F17))
-                                    .border(1.dp, Color(0x1AFFFFFF), RoundedCornerShape(10.dp))
+                                    .background(ClotubeStudioTokens.RecessedChrome)
                                     .padding(horizontal = 14.dp, vertical = 10.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.SpaceBetween
@@ -788,7 +783,7 @@ fun DesktopSettingsScreen(
                                 ) {
                                     Text(
                                         text = "Made by",
-                                        color = Color(0xFF94A3B8),
+                                        color = ClotubeStudioTokens.TextSecondary,
                                         fontSize = 12.sp,
                                         fontWeight = FontWeight.Medium
                                     )
@@ -803,8 +798,7 @@ fun DesktopSettingsScreen(
                                 Row(
                                     modifier = Modifier
                                         .clip(RoundedCornerShape(8.dp))
-                                        .background(Color(0x1A60A5FA))
-                                        .border(1.dp, Color(0x3360A5FA), RoundedCornerShape(8.dp))
+                                        .background(ClotubeStudioTokens.ElevatedHover)
                                         .clickable {
                                             runCatching {
                                                 if (java.awt.Desktop.isDesktopSupported()) {
@@ -819,14 +813,14 @@ fun DesktopSettingsScreen(
                                 ) {
                                     Text(
                                         text = "github.com/theagent36",
-                                        color = Color(0xFF60A5FA),
+                                        color = ClotubeStudioTokens.SoftIce,
                                         fontSize = 11.5.sp,
                                         fontWeight = FontWeight.SemiBold
                                     )
                                     Icon(
                                         imageVector = Icons.Rounded.OpenInNew,
                                         contentDescription = "Open GitHub Profile",
-                                        tint = Color(0xFF60A5FA),
+                                        tint = ClotubeStudioTokens.SoftIce,
                                         modifier = Modifier.size(13.dp)
                                     )
                                 }
@@ -874,7 +868,7 @@ fun DesktopSettingsScreen(
                     Icon(
                         imageVector = Icons.Rounded.CheckCircle,
                         contentDescription = null,
-                        tint = Color(0xFF38BDF8),
+                        tint = ClotubeStudioTokens.CinemaCobalt,
                         modifier = Modifier.size(16.dp)
                     )
                     Text(
@@ -962,7 +956,7 @@ fun StudioToggleSwitch(
     )
 
     val trackColor by animateColorAsState(
-        targetValue = if (checked) Color(0xFF2563EB) else Color(0xFF1B2230),
+        targetValue = if (checked) ClotubeStudioTokens.CinemaCobalt else ClotubeStudioTokens.ElevatedHover,
         animationSpec = tween(durationMillis = 200),
         label = "switch_track_color"
     )
@@ -973,11 +967,6 @@ fun StudioToggleSwitch(
             .height(24.dp)
             .clip(RoundedCornerShape(12.dp))
             .background(trackColor)
-            .border(
-                width = 1.dp,
-                color = if (checked) Color(0xFF3B82F6) else Color(0xFF263244),
-                shape = RoundedCornerShape(12.dp)
-            )
             .clickable(
                 interactionSource = remember { MutableInteractionSource() },
                 indication = null
@@ -1008,8 +997,7 @@ fun <T> StudioSegmentedControl(
         modifier = modifier
             .clip(RoundedCornerShape(8.dp)),
         shape = RoundedCornerShape(8.dp),
-        color = Color(0xFF0D111A),
-        border = BorderStroke(1.dp, Color(0xFF1A2230))
+        color = ClotubeStudioTokens.RecessedChrome
     ) {
         Row(
             modifier = Modifier.padding(3.dp),
@@ -1029,17 +1017,14 @@ fun <T> StudioSegmentedControl(
                         ) { onItemSelected(item) }
                         .pointerHoverIcon(PointerIcon.Hand),
                     shape = RoundedCornerShape(6.dp),
-                    color = if (isSelected) Color(0xFF1A2333) else Color.Transparent,
-                    border = BorderStroke(
-                        width = 1.dp,
-                        color = if (isSelected) Color(0xFF2E3B52) else Color.Transparent
-                    )
+                    color = if (isSelected) ClotubeStudioTokens.StudioWhite else ClotubeStudioTokens.ElevatedHover
                 ) {
                     Text(
                         text = labelProvider(item),
-                        color = if (isSelected) Color.White else Color(0xFF94A3B8),
+                        color = if (isSelected) ClotubeStudioTokens.StudioWhiteInk else ClotubeStudioTokens.TextSecondary,
                         fontSize = 11.sp,
                         fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                        style = ClotubeStudioTokens.TabularNumericStyle,
                         modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
                     )
                 }
@@ -1140,8 +1125,7 @@ private fun SettingsCard(content: @Composable ColumnScope.() -> Unit) {
     Surface(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(12.dp),
-        color = Color(0xFF0E131C),
-        border = BorderStroke(1.dp, Brush.verticalGradient(listOf(Color(0xFF222B3D), Color(0xFF131824))))
+        color = ClotubeStudioTokens.ElevatedSurface
     ) {
         Column(
             modifier = Modifier.padding(20.dp),
@@ -1182,8 +1166,7 @@ fun SoftwareUpdateSettingsCard() {
 
     Surface(
         shape = RoundedCornerShape(12.dp),
-        color = Color(0xFF0E131C),
-        border = BorderStroke(1.dp, Color(0xFF1A2230)),
+        color = ClotubeStudioTokens.ElevatedSurface,
         modifier = Modifier.fillMaxWidth()
     ) {
         Column(
@@ -1208,8 +1191,9 @@ fun SoftwareUpdateSettingsCard() {
                     )
                     Text(
                         text = "Installed version: v$currentVersion • Source: GitHub Releases",
-                        color = Color(0xFF94A3B8),
-                        fontSize = 12.sp
+                        color = ClotubeStudioTokens.TextSecondary,
+                        fontSize = 12.sp,
+                        style = ClotubeStudioTokens.TabularNumericStyle
                     )
                 }
 
@@ -1217,10 +1201,10 @@ fun SoftwareUpdateSettingsCard() {
                     onClick = { DesktopUpdateManager.checkForUpdatesManually() },
                     enabled = !isChecking,
                     colors = ButtonDefaults.buttonColors(
-                        containerColor = Color.White,
-                        contentColor = Color(0xFF090A0F),
+                        containerColor = ClotubeStudioTokens.StudioWhite,
+                        contentColor = ClotubeStudioTokens.StudioWhiteInk,
                         disabledContainerColor = Color(0xFF1E293B),
-                        disabledContentColor = Color(0xFF64748B)
+                        disabledContentColor = ClotubeStudioTokens.TextMuted
                     ),
                     shape = RoundedCornerShape(8.dp),
                     contentPadding = PaddingValues(horizontal = 16.dp, vertical = 9.dp),
@@ -1278,7 +1262,7 @@ fun SoftwareUpdateSettingsCard() {
                 }
             }
 
-            HorizontalDivider(color = Color(0xFF161D2B))
+            HorizontalDivider(color = ClotubeStudioTokens.HairlineDivider)
 
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -1301,22 +1285,22 @@ fun SoftwareUpdateSettingsCard() {
                         )
                         Surface(
                             shape = RoundedCornerShape(6.dp),
-                            color = Color(0x2460A5FA),
-                            border = BorderStroke(1.dp, Color(0x4760A5FA))
+                            color = ClotubeStudioTokens.ElevatedHover
                         ) {
                             Text(
                                 text = "v$currentVersion",
-                                color = Color(0xFF93C5FD),
+                                color = ClotubeStudioTokens.SoftIce,
                                 fontSize = 10.sp,
                                 fontWeight = FontWeight.Bold,
                                 fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace,
+                                style = ClotubeStudioTokens.TabularNumericStyle,
                                 modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
                             )
                         }
                     }
                     Text(
                         text = "View new features, performance upgrades, and fixes introduced in recent builds.",
-                        color = Color(0xFF94A3B8),
+                        color = ClotubeStudioTokens.TextSecondary,
                         fontSize = 12.sp
                     )
                 }
@@ -1334,8 +1318,7 @@ fun SoftwareUpdateSettingsCard() {
                         )
                         .pointerHoverIcon(PointerIcon.Hand),
                     shape = RoundedCornerShape(8.dp),
-                    color = if (isWhatsNewHovered) Color(0xFF1A2233) else Color(0xFF141A26),
-                    border = BorderStroke(1.dp, if (isWhatsNewHovered) Color(0xFF334155) else Color(0xFF222B3D))
+                    color = if (isWhatsNewHovered) Color(0xFF1D2436) else ClotubeStudioTokens.ElevatedHover
                 ) {
                     Row(
                         modifier = Modifier.padding(horizontal = 14.dp, vertical = 9.dp),
@@ -1345,7 +1328,7 @@ fun SoftwareUpdateSettingsCard() {
                         Icon(
                             imageVector = Icons.Rounded.AutoAwesome,
                             contentDescription = null,
-                            tint = Color(0xFF60A5FA),
+                            tint = ClotubeStudioTokens.CinemaCobalt,
                             modifier = Modifier.size(15.dp)
                         )
                         Text(

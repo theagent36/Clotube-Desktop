@@ -24,7 +24,6 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
-import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsHoveredAsState
@@ -49,6 +48,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
@@ -61,11 +61,16 @@ import androidx.compose.ui.input.pointer.PointerIcon
 import androidx.compose.ui.input.pointer.pointerHoverIcon
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.layout.onGloballyPositioned
+import com.clotube.desktop.ui.components.AmbientModeIcon
 import com.clotube.desktop.ui.components.CinemaColorFilter
+import com.clotube.desktop.ui.components.LiveVideoAmbientProducer
 import com.clotube.desktop.ui.components.PacedBufferingSpinner
 import com.clotube.desktop.ui.components.SubtitleCanvasOverlay
 import com.clotube.desktop.ui.components.SubtitleScaleOsdBadge
 import com.clotube.desktop.ui.components.onCtrlScrollSubtitleScale
+import com.clotube.desktop.ui.theme.ClotubeStudioTokens
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -222,6 +227,7 @@ fun DesktopMoviePlayerScreen(
     val cinemaColor = DesktopAppSettings.state.cinemaColorEnhancement
     val activeColorFilter = if (cinemaColor) CinemaColorFilter.ToneMappedColorFilter else null
     val shouldResume = DesktopAppSettings.state.resumePlayback
+    val ambientEnabled = DesktopAppSettings.state.ambientModeEnabled
 
     var subtitleScalePercent by remember {
         mutableIntStateOf(DesktopAppSettings.state.subtitleScalePercent)
@@ -652,10 +658,24 @@ fun DesktopMoviePlayerScreen(
         }
     }
 
+    var viewportBounds by remember { mutableStateOf<Rect?>(null) }
+
+    LiveVideoAmbientProducer(
+        player = activePlayer,
+        viewportBoundsInRoot = viewportBounds,
+        enabled = ambientEnabled && !isFullscreen
+    )
+
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(Color(0xFF07090E))
+            .background(
+                when {
+                    isFullscreen -> Color.Black
+                    ambientEnabled -> Color.Transparent
+                    else -> ClotubeStudioTokens.VoidCanvas
+                }
+            )
             .pointerHoverIcon(if (isCursorHidden) hiddenPointerIcon else PointerIcon.Default)
             .pointerInput(isFullscreen, currentPlayingMovie.id) {
                 awaitPointerEventScope {
@@ -738,12 +758,12 @@ fun DesktopMoviePlayerScreen(
                             verticalArrangement = Arrangement.spacedBy(16.dp)
                         ) {
                             PacedBufferingSpinner(
-                                color = Color(0xFF38BDF8),
+                                color = ClotubeStudioTokens.CinemaCobalt,
                                 size = 46.dp
                             )
                             Text(
                                 text = displayedMovieLoadingLabel,
-                                color = Color(0xFF94A3B8),
+                                color = ClotubeStudioTokens.TextSecondary,
                                 fontSize = 13.sp,
                                 fontWeight = FontWeight.Medium
                             )
@@ -754,7 +774,7 @@ fun DesktopMoviePlayerScreen(
                 // 2. Mid-Playback Buffering Indicator (Strictly blocked until initial overlay fade-out finishes)
                 if (!isMovieInitialOverlayActive && activePlayer?.isBuffering == true) {
                     PacedBufferingSpinner(
-                        color = Color(0xFF38BDF8),
+                        color = ClotubeStudioTokens.CinemaCobalt,
                         size = 46.dp,
                         modifier = Modifier.align(Alignment.Center)
                     )
@@ -1018,7 +1038,8 @@ fun DesktopMoviePlayerScreen(
                             elevation = 12.dp,
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .aspectRatio(16f / 9.5f)
+                                .aspectRatio(16f / 9f)
+                                .onGloballyPositioned { viewportBounds = it.boundsInRoot() }
                         ) {
                             Box(modifier = Modifier.fillMaxSize().background(Color.Black)) {
                                 val tick = activePlayer?.frameTick ?: 0
@@ -1243,7 +1264,7 @@ fun DesktopMoviePlayerScreen(
                             Column(modifier = Modifier.fillMaxWidth()) {
                                 Text(
                                     text = "NOW PLAYING",
-                                    color = Color(0xFF38BDF8),
+                                    color = ClotubeStudioTokens.SoftIce,
                                     fontSize = 11.sp,
                                     fontWeight = FontWeight.Bold,
                                     letterSpacing = 1.2.sp
@@ -1291,13 +1312,15 @@ fun DesktopMoviePlayerScreen(
                                                 text = "$ratingVal / 10",
                                                 color = Color.White,
                                                 fontWeight = FontWeight.Bold,
-                                                fontSize = 12.sp
+                                                fontSize = 12.sp,
+                                                style = ClotubeStudioTokens.TabularNumericStyle
                                             )
                                             if (ratingCnt.isNotBlank()) {
                                                 Text(
                                                     text = "($ratingCnt)",
-                                                    color = Color(0xFF94A3B8),
-                                                    fontSize = 11.sp
+                                                    color = ClotubeStudioTokens.TextSecondary,
+                                                    fontSize = 11.sp,
+                                                    style = ClotubeStudioTokens.TabularNumericStyle
                                                 )
                                             }
                                         }
@@ -1311,9 +1334,10 @@ fun DesktopMoviePlayerScreen(
                                 if (displayGenres.isNotBlank()) metaParts.add(displayGenres)
                                 Text(
                                     text = metaParts.joinToString("  •  "),
-                                    color = Color(0xFF94A3B8),
+                                    color = ClotubeStudioTokens.TextSecondary,
                                     fontSize = 13.sp,
-                                    fontWeight = FontWeight.Medium
+                                    fontWeight = FontWeight.Medium,
+                                    style = ClotubeStudioTokens.TabularNumericStyle
                                 )
 
                                 if (displayDirector.isNotBlank()) {
@@ -1370,14 +1394,6 @@ fun DesktopMoviePlayerScreen(
                             .weight(0.32f)
                             .fillMaxHeight()
                     ) {
-                        Text(
-                            text = "COLLECTION",
-                            color = Color(0xFF64748B),
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.Bold,
-                            letterSpacing = 1.sp
-                        )
-                        Spacer(modifier = Modifier.height(2.dp))
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceBetween,
@@ -1391,8 +1407,9 @@ fun DesktopMoviePlayerScreen(
                             )
                             Text(
                                 text = "${allMovies.size} titles",
-                                color = Color(0xFF64748B),
-                                fontSize = 12.sp
+                                color = ClotubeStudioTokens.TextMuted,
+                                fontSize = 12.sp,
+                                style = ClotubeStudioTokens.TabularNumericStyle
                             )
                         }
 
@@ -1407,18 +1424,6 @@ fun DesktopMoviePlayerScreen(
                                 val isSelected = movie.id == currentPlayingMovie.id
                                 val interactionSource = remember { MutableInteractionSource() }
                                 val isHovered by interactionSource.collectIsHoveredAsState()
-
-                                val hoveredBorderBrush = remember {
-                                    Brush.verticalGradient(
-                                        colors = listOf(Color(0x55FFFFFF), Color(0x14FFFFFF))
-                                    )
-                                }
-
-                                val defaultBorderBrush = remember {
-                                    Brush.verticalGradient(
-                                        colors = listOf(Color(0xFF222B3D), Color(0xFF131824))
-                                    )
-                                }
 
                                 val watchlistStatus = remember(movie.id, movie.title, userEmail, watchlistRevision) {
                                     DesktopWatchlistManager.getStatusForMedia(userEmail, movie.title, movie.id)
@@ -1449,18 +1454,10 @@ fun DesktopMoviePlayerScreen(
                                     Surface(
                                         shape = RoundedCornerShape(10.dp),
                                         color = when {
-                                            isSelected -> Color(0xFF121D2F)
-                                            isHovered -> Color(0xFF141C2B)
-                                            else -> Color(0xFF0F141F)
+                                            isSelected -> Color(0xFF131C2E)
+                                            isHovered -> ClotubeStudioTokens.ElevatedHover
+                                            else -> ClotubeStudioTokens.ElevatedSurface
                                         },
-                                        border = BorderStroke(
-                                            width = if (isSelected) 1.5.dp else 1.dp,
-                                            brush = when {
-                                                isSelected -> SolidColor(Color(0xFF38BDF8))
-                                                isHovered -> hoveredBorderBrush
-                                                else -> defaultBorderBrush
-                                            }
-                                        ),
                                         modifier = Modifier
                                             .fillMaxWidth()
                                             .clickable(
@@ -1477,16 +1474,31 @@ fun DesktopMoviePlayerScreen(
                                             .pointerHoverIcon(PointerIcon.Hand)
                                     ) {
                                         Row(
-                                            modifier = Modifier.padding(10.dp),
+                                            modifier = Modifier.padding(
+                                                start = if (isSelected) 4.dp else 10.dp,
+                                                end = 10.dp,
+                                                top = 10.dp,
+                                                bottom = 10.dp
+                                            ),
                                             verticalAlignment = Alignment.CenterVertically
                                         ) {
+                                            if (isSelected) {
+                                                Box(
+                                                    modifier = Modifier
+                                                        .width(3.dp)
+                                                        .height(24.dp)
+                                                        .clip(RoundedCornerShape(2.dp))
+                                                        .background(ClotubeStudioTokens.CinemaCobalt)
+                                                )
+                                                Spacer(modifier = Modifier.width(8.dp))
+                                            }
                                             // Movie Thumbnail Box
                                             Box(
                                                 modifier = Modifier
                                                     .width(76.dp)
                                                     .height(48.dp)
                                                     .clip(RoundedCornerShape(6.dp))
-                                                    .background(Color(0xFF0A0D14))
+                                                    .background(ClotubeStudioTokens.RecessedChrome)
                                             ) {
                                                 val railThumbBitmap = rememberCanonicalArtwork(
                                                     canonicalKey = DesktopCanonicalImageCache.moviePosterKey(movie.id),
@@ -1501,15 +1513,25 @@ fun DesktopMoviePlayerScreen(
                                                         modifier = Modifier.fillMaxSize()
                                                     )
                                                 } else {
+                                                    val monogram = remember(movie.title) {
+                                                        movie.title.trim().take(2).uppercase().ifBlank { "MV" }
+                                                    }
                                                     Box(
-                                                        modifier = Modifier.fillMaxSize(),
+                                                        modifier = Modifier
+                                                            .fillMaxSize()
+                                                            .background(
+                                                                Brush.verticalGradient(
+                                                                    listOf(Color(0xFF192234), Color(0xFF0C1018))
+                                                                )
+                                                            ),
                                                         contentAlignment = Alignment.Center
                                                     ) {
-                                                        Icon(
-                                                            imageVector = Icons.Default.Movie,
-                                                            contentDescription = null,
-                                                            tint = Color(0xFF475569),
-                                                            modifier = Modifier.size(20.dp)
+                                                        Text(
+                                                            text = monogram,
+                                                            color = ClotubeStudioTokens.TextSecondary,
+                                                            fontSize = 13.sp,
+                                                            fontWeight = FontWeight.Bold,
+                                                            letterSpacing = 0.8.sp
                                                         )
                                                     }
                                                 }
@@ -1530,10 +1552,11 @@ fun DesktopMoviePlayerScreen(
                                                 Spacer(modifier = Modifier.height(2.dp))
                                                 Text(
                                                     text = "${movie.genres}  • ${movie.durationFormatted}",
-                                                    color = Color(0xFF94A3B8),
+                                                    color = ClotubeStudioTokens.TextSecondary,
                                                     fontSize = 11.sp,
                                                     maxLines = 1,
-                                                    overflow = TextOverflow.Ellipsis
+                                                    overflow = TextOverflow.Ellipsis,
+                                                    style = ClotubeStudioTokens.TabularNumericStyle
                                                 )
                                             }
 
@@ -1548,7 +1571,7 @@ fun DesktopMoviePlayerScreen(
                                                         Icon(
                                                             imageVector = Icons.Rounded.GraphicEq,
                                                             contentDescription = "Now Playing",
-                                                            tint = Color(0xFF60A5FA),
+                                                            tint = ClotubeStudioTokens.CinemaCobalt,
                                                             modifier = Modifier.size(18.dp)
                                                         )
                                                     }
@@ -1564,7 +1587,7 @@ fun DesktopMoviePlayerScreen(
                                                         Icon(
                                                             imageVector = Icons.Rounded.Bookmark,
                                                             contentDescription = "Watch Later",
-                                                            tint = Color(0xFF60A5FA),
+                                                            tint = ClotubeStudioTokens.CinemaCobalt,
                                                             modifier = Modifier.size(19.dp)
                                                         )
                                                     }
@@ -1572,7 +1595,7 @@ fun DesktopMoviePlayerScreen(
                                                         Icon(
                                                             imageVector = Icons.Rounded.Replay,
                                                             contentDescription = "Rewatch",
-                                                            tint = Color(0xFF3877EE),
+                                                            tint = ClotubeStudioTokens.SoftIce,
                                                             modifier = Modifier.size(19.dp)
                                                         )
                                                     }
@@ -1637,7 +1660,7 @@ private fun SeekFeedbackIndicator(
                 Icon(
                     imageVector = if (direction == SeekFeedbackDirection.REWIND) Icons.Default.FastRewind else Icons.Default.FastForward,
                     contentDescription = null,
-                    tint = Color(0xFF60A5FA),
+                    tint = ClotubeStudioTokens.CinemaCobalt,
                     modifier = Modifier.size(26.dp)
                 )
                 Spacer(modifier = Modifier.height(2.dp))
@@ -1647,7 +1670,8 @@ private fun SeekFeedbackIndicator(
                     color = Color.White,
                     fontSize = 13.sp,
                     fontFamily = FontFamily.Monospace,
-                    fontWeight = FontWeight.Bold
+                    fontWeight = FontWeight.Bold,
+                    style = ClotubeStudioTokens.TabularNumericStyle
                 )
             }
         }
@@ -1715,7 +1739,7 @@ private fun InPlayerSettingsPopup(
         Card(
             shape = RoundedCornerShape(12.dp),
             backgroundColor = Color(0xF20F1420),
-            border = BorderStroke(1.dp, Color(0xFF263248)),
+            border = null,
             elevation = 16.dp,
             modifier = Modifier
                 .widthIn(min = 220.dp, max = 290.dp)
@@ -1754,12 +1778,12 @@ private fun InPlayerSettingsPopup(
                             Icon(
                                 imageVector = Icons.Default.Add,
                                 contentDescription = "Add Subtitle File",
-                                tint = Color(0xFF60A5FA),
+                                tint = ClotubeStudioTokens.CinemaCobalt,
                                 modifier = Modifier.size(16.dp)
                             )
                             Text(
                                 text = "Add Subtitle File...",
-                                color = Color(0xFF60A5FA),
+                                color = ClotubeStudioTokens.CinemaCobalt,
                                 fontSize = 12.sp,
                                 fontWeight = FontWeight.SemiBold
                             )
@@ -1873,7 +1897,7 @@ private fun MenuOptionItem(
     ) {
         Text(
             text = label,
-            color = if (isSelected) Color(0xFF60A5FA) else Color.White,
+            color = if (isSelected) ClotubeStudioTokens.CinemaCobalt else Color.White,
             fontSize = 13.sp,
             fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
             maxLines = 1,
@@ -1882,7 +1906,7 @@ private fun MenuOptionItem(
         if (isSelected) {
             Text(
                 text = "✓",
-                color = Color(0xFF60A5FA),
+                color = ClotubeStudioTokens.CinemaCobalt,
                 fontSize = 14.sp,
                 fontWeight = FontWeight.Bold,
                 modifier = Modifier.padding(start = 8.dp)
@@ -1900,6 +1924,7 @@ fun SlickVolumeSlider(
     onVolumeChange: (Int) -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val currentOnVolumeChange by rememberUpdatedState(onVolumeChange)
     var isDragging by remember { mutableStateOf(false) }
     val volumeFraction = (volume / 100f).coerceIn(0f, 1f)
 
@@ -1916,7 +1941,7 @@ fun SlickVolumeSlider(
                     val width = size.width.toFloat()
                     if (width > 0f) {
                         val frac = (down.position.x / width).coerceIn(0f, 1f)
-                        onVolumeChange((frac * 100).roundToInt())
+                        currentOnVolumeChange((frac * 100).roundToInt())
                     }
 
                     val pointerId = down.id
@@ -1927,7 +1952,7 @@ fun SlickVolumeSlider(
                             change.consume()
                             if (width > 0f) {
                                 val frac = (change.position.x / width).coerceIn(0f, 1f)
-                                onVolumeChange((frac * 100).roundToInt())
+                                currentOnVolumeChange((frac * 100).roundToInt())
                             }
                             isDragging = false
                             break
@@ -1935,7 +1960,7 @@ fun SlickVolumeSlider(
                             change.consume()
                             if (width > 0f) {
                                 val frac = (change.position.x / width).coerceIn(0f, 1f)
-                                onVolumeChange((frac * 100).roundToInt())
+                                currentOnVolumeChange((frac * 100).roundToInt())
                             }
                         }
                     }
@@ -1962,7 +1987,7 @@ fun SlickVolumeSlider(
                     .clip(RoundedCornerShape(2.dp))
                     .background(
                         Brush.horizontalGradient(
-                            colors = listOf(Color(0xFF1D4ED8), Color(0xFF60A5FA))
+                            colors = listOf(Color(0xFF2563EB), ClotubeStudioTokens.CinemaCobalt)
                         )
                     )
             )
@@ -1984,7 +2009,7 @@ fun SlickVolumeSlider(
                 .size(thumbSize)
                 .shadow(3.dp, CircleShape)
                 .clip(CircleShape)
-                .background(Color.White)
+                .background(ClotubeStudioTokens.CinemaCobalt)
         )
     }
 }
@@ -2060,7 +2085,7 @@ private fun InteractivePlayerTimecode(
         )
         Text(
             text = rightSideText,
-            color = if (showRemainingTime) Color(0xFF93C5FD) else Color(0xFFCBD5E1),
+            color = if (showRemainingTime) ClotubeStudioTokens.SoftIce else Color(0xFFCBD5E1),
             fontSize = 12.sp,
             fontFamily = FontFamily.Monospace,
             fontWeight = FontWeight.Medium,
@@ -2079,62 +2104,58 @@ private fun IsolatedPlayerScrubber(
     onSeek: ((Long) -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
-    val latestTimeMsProvider by rememberUpdatedState(timeMsProvider)
-    val latestDurationMsProvider by rememberUpdatedState(durationMsProvider)
+    val currentPlayer by rememberUpdatedState(player)
+    val currentTimeProvider by rememberUpdatedState(timeMsProvider)
+    val currentDurationProvider by rememberUpdatedState(durationMsProvider)
+    val currentOnScrubbingStateChange by rememberUpdatedState(onScrubbingStateChange)
+    val currentOnSeek by rememberUpdatedState(onSeek)
 
     var isScrubbing by remember { mutableStateOf(false) }
     var scrubProgress by remember { mutableFloatStateOf(0f) }
     var isTimelineHovered by remember { mutableStateOf(false) }
     var hoverFraction by remember { mutableFloatStateOf(0f) }
-    var pendingSeekFraction by remember { mutableStateOf<Float?>(null) }
+    var optimisticSeekMs by remember(player?.boundMediaId) { mutableLongStateOf(-1L) }
+    var optimisticSetAtMs by remember(player?.boundMediaId) { mutableLongStateOf(0L) }
     val density = LocalDensity.current
 
-    val liveFraction by remember(player) {
+    // Clear optimistic seek lock once LibVLC catches up or 2500ms timeout elapses
+    LaunchedEffect(optimisticSeekMs) {
+        val targetMs = optimisticSeekMs
+        if (targetMs < 0L) return@LaunchedEffect
+        while (isActive && optimisticSeekMs == targetMs) {
+            val elapsed = System.currentTimeMillis() - optimisticSetAtMs
+            val curTime = currentTimeProvider().let { t ->
+                if (t > 0L) t else (currentPlayer?.currentTimeMs ?: 0L)
+            }
+            if (kotlin.math.abs(curTime - targetMs) <= 2500L || elapsed > 2500L) {
+                optimisticSeekMs = -1L
+                break
+            }
+            delay(100L)
+        }
+    }
+
+    val rawFraction by remember {
         derivedStateOf {
-            val p = player
-            val dur = latestDurationMsProvider().let { d ->
-                if (d > 0L) d else (p?.totalDurationMs ?: 0L)
+            val totalDur = currentDurationProvider().let { d ->
+                if (d > 0L) d else (currentPlayer?.totalDurationMs ?: 0L)
             }
-            if (dur <= 0L) {
-                0f
-            } else {
-                val cur = latestTimeMsProvider().let { t ->
-                    if (t > 0L) t else (p?.currentTimeMs ?: 0L)
+            if (totalDur > 0L) {
+                val effTime = if (optimisticSeekMs >= 0L && (System.currentTimeMillis() - optimisticSetAtMs) <= 2500L) {
+                    optimisticSeekMs
+                } else {
+                    currentTimeProvider().let { t ->
+                        if (t > 0L) t else (currentPlayer?.currentTimeMs ?: 0L)
+                    }
                 }
-                (cur.toFloat() / dur.toFloat()).coerceIn(0f, 1f)
+                (effTime.toFloat() / totalDur.toFloat()).coerceIn(0f, 1f)
+            } else {
+                0f
             }
         }
     }
 
-    // Auto-clear pendingSeekFraction once playback catches up or timeout expires
-    LaunchedEffect(pendingSeekFraction, liveFraction) {
-        val target = pendingSeekFraction ?: return@LaunchedEffect
-        val totalDur = latestDurationMsProvider().let { d ->
-            if (d > 0L) d else (player?.totalDurationMs ?: 0L)
-        }
-        val targetMs = (target * totalDur).toLong()
-        val curMs = latestTimeMsProvider().let { t ->
-            if (t > 0L) t else (player?.currentTimeMs ?: 0L)
-        }
-        if (totalDur > 0L && kotlin.math.abs(curMs - targetMs) <= 2500L) {
-            pendingSeekFraction = null
-        }
-    }
-
-    LaunchedEffect(pendingSeekFraction) {
-        if (pendingSeekFraction != null) {
-            delay(1500L)
-            pendingSeekFraction = null
-        }
-    }
-
-    val activeFraction = when {
-        isScrubbing -> scrubProgress.coerceIn(0f, 1f)
-        pendingSeekFraction != null -> pendingSeekFraction!!.coerceIn(0f, 1f)
-        else -> liveFraction
-    }
-
-    val currentFraction = activeFraction
+    val currentFraction = if (isScrubbing) scrubProgress.coerceIn(0f, 1f) else rawFraction
 
     val trackHeight by animateDpAsState(
         targetValue = if (isTimelineHovered || isScrubbing) 6.dp else 3.5.dp,
@@ -2152,25 +2173,6 @@ private fun IsolatedPlayerScrubber(
         label = "scrubber_thumb_size"
     )
 
-    val onValueChange: (Float) -> Unit = { fraction ->
-        isScrubbing = true
-        scrubProgress = fraction
-        onScrubbingStateChange?.invoke(true)
-    }
-
-    val onValueChangeFinished: () -> Unit = {
-        val totalDur = latestDurationMsProvider().let { d ->
-            if (d > 0L) d else (player?.totalDurationMs ?: 0L)
-        }
-        if (totalDur > 0L) {
-            val targetMs = (scrubProgress * totalDur).toLong()
-            pendingSeekFraction = scrubProgress
-            if (onSeek != null) onSeek(targetMs) else player?.seekToTime(targetMs)
-        }
-        isScrubbing = false
-        onScrubbingStateChange?.invoke(false)
-    }
-
     BoxWithConstraints(
         modifier = modifier
             .fillMaxWidth()
@@ -2178,8 +2180,8 @@ private fun IsolatedPlayerScrubber(
     ) {
         val containerWidthPx = with(density) { maxWidth.toPx() }
         val thumbRadiusPx = with(density) { (thumbSize / 2).toPx() }
-        val totalDuration = latestDurationMsProvider().let { d ->
-            if (d > 0L) d else (player?.totalDurationMs ?: 0L)
+        val totalDuration = currentDurationProvider().let { d ->
+            if (d > 0L) d else (currentPlayer?.totalDurationMs ?: 0L)
         }
         val isSeekable = totalDuration > 0L
 
@@ -2187,8 +2189,7 @@ private fun IsolatedPlayerScrubber(
             modifier = Modifier
                 .fillMaxSize()
                 .pointerHoverIcon(if (isSeekable) PointerIcon.Hand else PointerIcon.Default)
-                .pointerInput(isSeekable) {
-                    if (!isSeekable) return@pointerInput
+                .pointerInput(Unit) {
                     awaitPointerEventScope {
                         while (true) {
                             val event = awaitPointerEvent()
@@ -2205,35 +2206,52 @@ private fun IsolatedPlayerScrubber(
                         }
                     }
                 }
-                .pointerInput(isSeekable) {
-                    if (!isSeekable) return@pointerInput
-                    detectTapGestures(
-                        onPress = { offset ->
-                            val frac = (offset.x / size.width.toFloat()).coerceIn(0f, 1f)
-                            onValueChange(frac)
-                            val released = tryAwaitRelease()
-                            if (released) {
-                                onValueChangeFinished()
+                .pointerInput(Unit) {
+                    awaitEachGesture {
+                        val down = awaitFirstDown(requireUnconsumed = false)
+                        down.consume()
+                        val width = size.width.toFloat().coerceAtLeast(1f)
+                        val initialFraction = (down.position.x / width).coerceIn(0f, 1f)
+                        isScrubbing = true
+                        scrubProgress = initialFraction
+                        hoverFraction = initialFraction
+                        currentOnScrubbingStateChange?.invoke(true)
+
+                        val pointerId = down.id
+                        var finalFraction = initialFraction
+                        while (true) {
+                            val event = awaitPointerEvent()
+                            val change = event.changes.firstOrNull { it.id == pointerId } ?: break
+                            finalFraction = (change.position.x / width).coerceIn(0f, 1f)
+                            hoverFraction = finalFraction
+                            if (!change.pressed) {
+                                change.consume()
+                                break
+                            } else {
+                                change.consume()
+                                scrubProgress = finalFraction
                             }
                         }
-                    )
-                }
-                .pointerInput(isSeekable) {
-                    if (!isSeekable) return@pointerInput
-                    detectDragGestures(
-                        onDragStart = { offset ->
-                            val frac = (offset.x / size.width.toFloat()).coerceIn(0f, 1f)
-                            onValueChange(frac)
-                        },
-                        onDrag = { change, _ ->
-                            change.consume()
-                            val frac = (change.position.x / size.width.toFloat()).coerceIn(0f, 1f)
-                            hoverFraction = frac
-                            onValueChange(frac)
-                        },
-                        onDragEnd = { onValueChangeFinished() },
-                        onDragCancel = { onValueChangeFinished() }
-                    )
+
+                        scrubProgress = finalFraction
+                        isScrubbing = false
+                        currentOnScrubbingStateChange?.invoke(false)
+
+                        val totalDur = currentDurationProvider().let { d ->
+                            if (d > 0L) d else (currentPlayer?.totalDurationMs ?: 0L)
+                        }
+                        if (totalDur > 0L) {
+                            val targetMs = (finalFraction * totalDur).toLong()
+                            optimisticSeekMs = targetMs
+                            optimisticSetAtMs = System.currentTimeMillis()
+                            val seekHandler = currentOnSeek
+                            if (seekHandler != null) {
+                                seekHandler(targetMs)
+                            } else {
+                                currentPlayer?.seekToTime(targetMs)
+                            }
+                        }
+                    }
                 },
             contentAlignment = Alignment.CenterStart
         ) {
@@ -2266,7 +2284,7 @@ private fun IsolatedPlayerScrubber(
                         .clip(RoundedCornerShape(3.dp))
                         .background(
                             Brush.horizontalGradient(
-                                colors = listOf(Color(0xFF1D4ED8), Color(0xFF60A5FA))
+                                colors = listOf(Color(0xFF2563EB), ClotubeStudioTokens.CinemaCobalt)
                             )
                         )
                 )
@@ -2285,7 +2303,7 @@ private fun IsolatedPlayerScrubber(
                     .size(thumbSize)
                     .shadow(4.dp, CircleShape, spotColor = Color(0x66000000))
                     .clip(CircleShape)
-                    .background(Color(0xFF60A5FA))
+                    .background(ClotubeStudioTokens.CinemaCobalt)
             )
 
             // Floating Magnetic Timecode Tooltip Bubble
@@ -2313,7 +2331,8 @@ private fun IsolatedPlayerScrubber(
                         color = Color(0xFFE2E8F0),
                         fontSize = 10.sp,
                         fontWeight = FontWeight.Bold,
-                        fontFamily = FontFamily.Monospace
+                        fontFamily = FontFamily.Monospace,
+                        style = ClotubeStudioTokens.TabularNumericStyle
                     )
                 }
             }
@@ -2489,11 +2508,26 @@ private fun BottomTransportBar(
                 )
             }
 
-            // Right Controls: [Caption] -> [Audio Track] -> [Speed] -> [Fullscreen]
+            // Right Controls: [Ambient Mode] -> [Caption] -> [Audio Track] -> [Speed] -> [Fullscreen]
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
+                val ambientEnabled = DesktopAppSettings.state.ambientModeEnabled
+                IconButton(
+                    onClick = {
+                        DesktopAppSettings.update { copy(ambientModeEnabled = !ambientEnabled) }
+                    },
+                    modifier = Modifier
+                        .size(30.dp)
+                        .pointerHoverIcon(PointerIcon.Hand)
+                ) {
+                    AmbientModeIcon(
+                        tint = if (ambientEnabled) ClotubeStudioTokens.CinemaCobalt else Color(0xFF94A3B8),
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+
                 // 1. Caption / Subtitles Button
                 FluidMovieTransportIconButton(
                     onClick = { onTogglePopup(PlayerPopupType.SUBTITLES) },
@@ -2555,6 +2589,7 @@ private fun BottomTransportBar(
                         color = Color(0xFFCBD5E1),
                         fontSize = 11.sp,
                         fontWeight = FontWeight.Bold,
+                        style = ClotubeStudioTokens.TabularNumericStyle,
                         modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp)
                     )
                 }
@@ -2619,9 +2654,9 @@ private fun FluidMovieTransportIconButton(
             contentDescription = contentDescription,
             tint = when {
                 !enabled -> Color(0xFF475569)
-                active -> Color(0xFF60A5FA)
+                active -> ClotubeStudioTokens.CinemaCobalt
                 isHovered -> Color(0xFFF1F5F9)
-                else -> Color(0xFF94A3B8)
+                else -> ClotubeStudioTokens.TextSecondary
             },
             modifier = Modifier.size(iconSize)
         )

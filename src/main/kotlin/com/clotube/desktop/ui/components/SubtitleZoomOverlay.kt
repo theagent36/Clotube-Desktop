@@ -192,7 +192,7 @@ fun SubtitleScaleOsdBadge(
         Surface(
             shape = RoundedCornerShape(10.dp),
             color = Color(0xCC0B0E16),
-            border = BorderStroke(1.dp, Color(0x6600E5FF)),
+            border = BorderStroke(1.dp, com.clotube.desktop.ui.theme.ClotubeStudioTokens.CinemaCobalt.copy(alpha = 0.40f)),
             shadowElevation = 10.dp
         ) {
             Row(
@@ -203,7 +203,7 @@ fun SubtitleScaleOsdBadge(
                 Icon(
                     imageVector = Icons.Rounded.Subtitles,
                     contentDescription = null,
-                    tint = Color(0xFF00E5FF),
+                    tint = com.clotube.desktop.ui.theme.ClotubeStudioTokens.CinemaCobalt,
                     modifier = Modifier.size(18.dp)
                 )
                 Text(
@@ -211,7 +211,8 @@ fun SubtitleScaleOsdBadge(
                     color = Color.White,
                     fontSize = 13.sp,
                     fontFamily = FontFamily.Monospace,
-                    fontWeight = FontWeight.Bold
+                    fontWeight = FontWeight.Bold,
+                    style = com.clotube.desktop.ui.theme.ClotubeStudioTokens.TabularNumericStyle
                 )
             }
         }

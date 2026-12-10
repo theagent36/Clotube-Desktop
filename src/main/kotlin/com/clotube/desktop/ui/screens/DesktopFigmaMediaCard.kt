@@ -43,7 +43,14 @@ import com.clotube.desktop.data.WatchlistStatus
 import com.clotube.desktop.image.DesktopCanonicalImageCache
 import com.clotube.desktop.image.rememberCanonicalArtwork
 import com.clotube.desktop.model.DesktopMediaItem
+import com.clotube.desktop.ui.theme.ClotubeStudioTokens
+import com.clotube.desktop.ui.theme.TypographicFallbackPoster
 import kotlinx.coroutines.launch
+
+private val MediaCardPosterShape = RoundedCornerShape(10.dp)
+private val MediaCardHoverSheenBrush = Brush.verticalGradient(
+    colors = listOf(Color(0x2EFFFFFF), Color.Transparent)
+)
 
 @Composable
 fun DesktopFigmaMediaCard(
@@ -63,25 +70,13 @@ fun DesktopFigmaMediaCard(
 
     val cardScale by animateFloatAsState(
         targetValue = when {
-            isPressed -> 0.97f
-            isHovered -> 1.03f
+            isPressed -> 0.98f
+            isHovered -> 1.022f
             else -> 1.0f
         },
         animationSpec = com.clotube.desktop.ui.motion.FluidMotionKit.SilkSpring,
         label = "media_card_scale"
     )
-
-    val hoveredBorderBrush = remember {
-        Brush.verticalGradient(
-            colors = listOf(Color(0x55FFFFFF), Color(0x14FFFFFF))
-        )
-    }
-
-    val defaultBorderBrush = remember {
-        Brush.verticalGradient(
-            colors = listOf(Color(0xFF222B3D), Color(0xFF131824))
-        )
-    }
 
     val canonicalKey = remember(item.id, isSeries) {
         if (isSeries) DesktopCanonicalImageCache.seriesPosterKey(item.id)
@@ -110,28 +105,29 @@ fun DesktopFigmaMediaCard(
     val showWatchedBadge = cardWatchlistStatus == WatchlistStatus.WATCHED ||
         (cardWatchlistStatus == null && !isExplicitlyRemoved && isCardHistoryWatched)
 
-    Box(
-        modifier = modifier
-            .graphicsLayer {
-                scaleX = cardScale
-                scaleY = cardScale
-                clip = false
+    val genreSummary = remember(item.genre) {
+        item.genre.split("•", ",")
+            .map { it.trim() }
+            .filter {
+                it.isNotBlank() &&
+                !it.equals("Movie", ignoreCase = true) &&
+                !it.equals("Series", ignoreCase = true) &&
+                !it.equals("TV Series", ignoreCase = true)
             }
-            .shadow(
-                elevation = if (isHovered) 14.dp else 3.dp,
-                shape = RoundedCornerShape(12.dp),
-                ambientColor = Color(0x40000000),
-                spotColor = Color(0x99000000)
-            )
-            .clip(RoundedCornerShape(12.dp))
-            .background(Color(0xFF0F141F))
-            .border(
-                border = BorderStroke(
-                    width = 1.dp,
-                    brush = if (isHovered || isPressed) hoveredBorderBrush else defaultBorderBrush
-                ),
-                shape = RoundedCornerShape(12.dp)
-            )
+            .take(2)
+            .joinToString(" • ")
+    }
+
+    val metadataLine = remember(item.releaseYear, genreSummary, isSeries) {
+        val fallbackLabel = if (isSeries) "Series" else "Movie"
+        listOfNotNull(
+            item.releaseYear.takeIf { it.isNotBlank() },
+            genreSummary.ifBlank { fallbackLabel }
+        ).joinToString(" • ")
+    }
+
+    Column(
+        modifier = modifier
             .pointerHoverIcon(PointerIcon.Hand)
             .clickable(
                 interactionSource = interactionSource,
@@ -145,215 +141,203 @@ fun DesktopFigmaMediaCard(
                 }
             )
     ) {
-        // Thumbnail Image Layer
-        if (thumbnailBitmap != null) {
-            Image(
-                bitmap = thumbnailBitmap,
-                contentDescription = item.title,
-                contentScale = ContentScale.Crop,
-                modifier = Modifier.fillMaxSize()
-            )
-        } else {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(
-                        Brush.linearGradient(
-                            listOf(Color(0xFF1E293B), Color(0xFF090D16))
-                        )
-                    ),
-                contentAlignment = Alignment.Center
-            ) {
-                Column(
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    modifier = Modifier.padding(12.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Movie,
-                        contentDescription = null,
-                        tint = Color(0xFF475569),
-                        modifier = Modifier.size(28.dp)
-                    )
-                    Spacer(modifier = Modifier.height(6.dp))
-                    Text(
-                        text = item.title,
-                        color = Color(0xFF94A3B8),
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Medium,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-            }
-        }
-
-        // Frosted Obsidian Play Disc on Hover
-        if (isHovered) {
-            Box(
-                modifier = Modifier
-                    .align(Alignment.Center)
-                .size(44.dp)
-                .clip(CircleShape)
-                .background(Color(0xD90A0E17))
-                .border(1.dp, Color(0x33FFFFFF), CircleShape),
-                contentAlignment = Alignment.Center
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.PlayArrow,
-                    contentDescription = "Play",
-                    tint = Color.White,
-                    modifier = Modifier.size(24.dp)
-                )
-            }
-        }
-
-        // Duration Pill (Top Right)
-        if (item.durationMs > 0L) {
-            Surface(
-                shape = RoundedCornerShape(4.dp),
-                color = Color(0xCC0C111C),
-                border = BorderStroke(1.dp, Color(0xFF263346)),
-                modifier = Modifier
-                    .align(Alignment.TopEnd)
-                    .padding(8.dp)
-            ) {
-                Text(
-                    text = formatDurationBadge(item.durationMs),
-                    color = Color(0xFFCBD5E1),
-                    fontSize = 10.sp,
-                    fontWeight = FontWeight.Bold,
-                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
-                )
-            }
-        }
-
-        // Top-Left Watchlist Status Badge
-        if (showWatchedBadge) {
-            Surface(
-                shape = RoundedCornerShape(6.dp),
-                color = Color(0xD90A0E17),
-                border = BorderStroke(1.dp, Color(0x4010B981)),
-                modifier = Modifier
-                    .align(Alignment.TopStart)
-                    .padding(8.dp)
-            ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.CheckCircle,
-                        contentDescription = "Watched",
-                        tint = Color(0xFF10B981),
-                        modifier = Modifier.size(11.dp)
-                    )
-                    Text(
-                        text = "Watched",
-                        color = Color(0xFF6EE7B7),
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                }
-            }
-        } else if (cardWatchlistStatus == WatchlistStatus.WATCH_LATER) {
-            Surface(
-                shape = RoundedCornerShape(6.dp),
-                color = Color(0xD90A0E17),
-                border = BorderStroke(1.dp, Color(0x4760A5FA)),
-                modifier = Modifier
-                    .align(Alignment.TopStart)
-                    .padding(8.dp)
-            ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Bookmark,
-                        contentDescription = "Watch Later",
-                        tint = Color(0xFF60A5FA),
-                        modifier = Modifier.size(11.dp)
-                    )
-                    Text(
-                        text = "Watch Later",
-                        color = Color(0xFF93C5FD),
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                }
-            }
-        } else if (cardWatchlistStatus == WatchlistStatus.REWATCH) {
-            Surface(
-                shape = RoundedCornerShape(6.dp),
-                color = Color(0xD90A1020),
-                border = BorderStroke(1.dp, Color(0x733877EE)),
-                modifier = Modifier
-                    .align(Alignment.TopStart)
-                    .padding(8.dp)
-            ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Replay,
-                        contentDescription = "Rewatch",
-                        tint = Color(0xFF60A5FA),
-                        modifier = Modifier.size(11.dp)
-                    )
-                    Text(
-                        text = "Rewatch",
-                        color = Color(0xFF60A5FA),
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                }
-            }
-        }
-
-        // Metadata Scrim (Bottom)
+        // Borderless 2:3 Full-Bleed Poster Frame
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .align(Alignment.BottomStart)
-                .background(
-                    Brush.verticalGradient(
-                        listOf(Color.Transparent, Color(0xCC05070B), Color(0xF205070B))
-                    )
+                .aspectRatio(2f / 3f)
+                .graphicsLayer {
+                    scaleX = cardScale
+                    scaleY = cardScale
+                    clip = false
+                }
+                .shadow(
+                    elevation = if (isHovered) 14.dp else 0.dp,
+                    shape = MediaCardPosterShape,
+                    ambientColor = Color(0x99000000),
+                    spotColor = Color(0x99000000)
                 )
-                .padding(horizontal = 12.dp, vertical = 8.dp)
+                .clip(MediaCardPosterShape)
+                .background(ClotubeStudioTokens.ElevatedSurface)
         ) {
-            Column {
-                Text(
-                    text = item.title,
-                    color = Color.White,
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.Bold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
+            if (thumbnailBitmap != null) {
+                Image(
+                    bitmap = thumbnailBitmap,
+                    contentDescription = item.title,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize()
                 )
-                Spacer(modifier = Modifier.height(2.dp))
-                Text(
-                    text = item.genre.ifBlank { "Movie" },
-                    color = Color(0xFF94A3B8),
-                    fontSize = 11.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
+            } else {
+                TypographicFallbackPoster(
+                    title = item.title,
+                    year = item.releaseYear.takeIf { it.isNotBlank() },
+                    isSeries = isSeries,
+                    modifier = Modifier.fillMaxSize()
+                )
+            }
+
+            // Hover Top-Edge Specular Sheen + Bottom-End Frosted Play Disc
+            if (isHovered) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(2.dp)
+                        .align(Alignment.TopCenter)
+                        .background(MediaCardHoverSheenBrush)
+                )
+
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(10.dp)
+                        .size(34.dp)
+                        .clip(CircleShape)
+                        .background(Color(0xD9090C12))
+                        .border(1.dp, Color(0x2EFFFFFF), CircleShape),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.PlayArrow,
+                        contentDescription = "Play",
+                        tint = Color.White,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+            }
+
+            // Duration Pill (Top Right)
+            if (item.durationMs > 0L) {
+                Surface(
+                    shape = RoundedCornerShape(5.dp),
+                    color = Color(0xCC090D14),
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(8.dp)
+                ) {
+                    Text(
+                        text = formatDurationBadge(item.durationMs),
+                        color = Color(0xFFCBD5E1),
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold,
+                        style = ClotubeStudioTokens.TabularNumericStyle,
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                    )
+                }
+            }
+
+            // Top-Left Watchlist Status Badge (borderless translucent pill)
+            if (showWatchedBadge) {
+                Surface(
+                    shape = RoundedCornerShape(5.dp),
+                    color = Color(0xCC090D14),
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .padding(8.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.CheckCircle,
+                            contentDescription = "Watched",
+                            tint = Color(0xFF10B981),
+                            modifier = Modifier.size(11.dp)
+                        )
+                        Text(
+                            text = "Watched",
+                            color = Color(0xFF6EE7B7),
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                }
+            } else if (cardWatchlistStatus == WatchlistStatus.WATCH_LATER) {
+                Surface(
+                    shape = RoundedCornerShape(5.dp),
+                    color = Color(0xCC090D14),
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .padding(8.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Bookmark,
+                            contentDescription = "Watch Later",
+                            tint = ClotubeStudioTokens.CinemaCobalt,
+                            modifier = Modifier.size(11.dp)
+                        )
+                        Text(
+                            text = "Watch Later",
+                            color = ClotubeStudioTokens.SoftIce,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                }
+            } else if (cardWatchlistStatus == WatchlistStatus.REWATCH) {
+                Surface(
+                    shape = RoundedCornerShape(5.dp),
+                    color = Color(0xCC090D14),
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .padding(8.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Replay,
+                            contentDescription = "Rewatch",
+                            tint = ClotubeStudioTokens.CinemaCobalt,
+                            modifier = Modifier.size(11.dp)
+                        )
+                        Text(
+                            text = "Rewatch",
+                            color = ClotubeStudioTokens.SoftIce,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                }
+            }
+
+            // Flash Ripple Layer Triggered on Click
+            if (clickFlashAlpha.value > 0f) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(Color.White.copy(alpha = clickFlashAlpha.value * 0.4f))
                 )
             }
         }
 
-        // Flash Ripple Layer Triggered on Click
-        if (clickFlashAlpha.value > 0f) {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(Color.White.copy(alpha = clickFlashAlpha.value * 0.4f))
-            )
-        }
+        Spacer(modifier = Modifier.height(9.dp))
+
+        Text(
+            text = item.title,
+            color = ClotubeStudioTokens.TextPrimary,
+            fontSize = 13.5.sp,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+        Spacer(modifier = Modifier.height(2.dp))
+        Text(
+            text = metadataLine,
+            color = ClotubeStudioTokens.TextMuted,
+            fontSize = 11.5.sp,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            style = ClotubeStudioTokens.TabularNumericStyle
+        )
     }
 }
 

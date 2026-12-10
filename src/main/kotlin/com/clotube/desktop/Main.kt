@@ -95,7 +95,14 @@ private fun applyWin32ImmersiveDarkMode(window: java.awt.Window) {
             arrayOf(hwndPtr, 35, captionColor.pointer, 4)
         )
 
-        // 3. Windows 11 DWMWA_TEXT_COLOR = 36 (White: 0x00FFFFFF)
+        // 3. Windows 11 DWMWA_BORDER_COLOR = 34 (#141923 hairline border)
+        val borderColor = IntByReference(0x00141923)
+        dwmSetWindowAttribute.invoke(
+            Int::class.java,
+            arrayOf(hwndPtr, 34, borderColor.pointer, 4)
+        )
+
+        // 4. Windows 11 DWMWA_TEXT_COLOR = 36 (White: 0x00FFFFFF)
         val textColor = IntByReference(0x00FFFFFF)
         dwmSetWindowAttribute.invoke(
             Int::class.java,

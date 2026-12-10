@@ -39,11 +39,14 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
@@ -53,6 +56,7 @@ import androidx.compose.ui.input.pointer.PointerIcon
 import androidx.compose.ui.input.pointer.pointerHoverIcon
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -81,10 +85,12 @@ import com.clotube.desktop.model.DesktopSeries
 import com.clotube.desktop.ui.state.HeroSlotStateMachine
 import com.clotube.desktop.ui.components.PacedEqualizerBars
 import com.clotube.desktop.ui.components.PacedLoadingSpinner
+import com.clotube.desktop.ui.components.LiveVideoAmbientProducer
 import com.clotube.desktop.ui.components.SubtitleCanvasOverlay
 import com.clotube.desktop.ui.components.SubtitleScaleOsdBadge
 import com.clotube.desktop.ui.components.onCtrlScrollSubtitleScale
 import com.clotube.desktop.ui.motion.FluidMotionKit
+import com.clotube.desktop.ui.theme.ClotubeStudioTokens
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
@@ -233,7 +239,7 @@ fun DesktopSeriesDetailScreen(
         Box(
             modifier = modifier
                 .fillMaxSize()
-                .background(Color(0xFF06080C)),
+                .background(ClotubeStudioTokens.VoidCanvas),
             contentAlignment = Alignment.Center
         ) {
             Column(
@@ -241,13 +247,13 @@ fun DesktopSeriesDetailScreen(
                 verticalArrangement = Arrangement.spacedBy(16.dp)
             ) {
                 CircularProgressIndicator(
-                    color = Color(0xFF38BDF8),
+                    color = ClotubeStudioTokens.CinemaCobalt,
                     strokeWidth = 3.5.dp,
                     modifier = Modifier.size(46.dp)
                 )
                 Text(
                     text = "Indexing series information from google drive takes time for the first time",
-                    color = Color(0xFF94A3B8),
+                    color = ClotubeStudioTokens.TextSecondary,
                     fontSize = 13.sp,
                     fontWeight = FontWeight.Medium
                 )
@@ -629,42 +635,15 @@ fun DesktopSeriesDetailScreen(
         return
     }
 
-    // Top-lit directional gradient borders simulating ambient overhead lighting
-    val topLitPanelBorder = remember {
-        Brush.verticalGradient(
-            colors = listOf(
-                Color(0xFF243247), // Catches overhead light
-                Color(0xFF101724)  // Fades into shadow at the base
-            )
-        )
-    }
+    // Live YouTube-Style Ambient Mode state
+    val ambientEnabled = DesktopAppSettings.state.ambientModeEnabled
+    var viewportBounds by remember { mutableStateOf<Rect?>(null) }
 
-    val topLitCardBorderDefault = remember {
-        Brush.verticalGradient(
-            colors = listOf(
-                Color(0xFF1E2838),
-                Color(0xFF101622)
-            )
-        )
-    }
-
-    val topLitCardBorderHover = remember {
-        Brush.verticalGradient(
-            colors = listOf(
-                Color(0x55FFFFFF),
-                Color(0x14FFFFFF)
-            )
-        )
-    }
-
-    val topLitCardBorderSelected = remember {
-        Brush.verticalGradient(
-            colors = listOf(
-                Color(0xFF38BDF8),
-                Color(0xFF0284C7)
-            )
-        )
-    }
+    LiveVideoAmbientProducer(
+        player = player,
+        viewportBoundsInRoot = viewportBounds,
+        enabled = ambientEnabled && !isFullscreen
+    )
 
     val screenFocusRequester = remember { FocusRequester() }
 
@@ -674,328 +653,359 @@ fun DesktopSeriesDetailScreen(
         } catch (_: Throwable) {}
     }
 
-    LazyColumn(
+    val listState = rememberLazyListState()
+
+    Box(
         modifier = modifier
             .fillMaxSize()
-            .background(Color(0xFF06080C))
-            .focusRequester(screenFocusRequester)
-            .focusable()
-            .onKeyEvent { event ->
-                if (event.type == KeyEventType.KeyDown) {
-                    when (event.key) {
-                        Key.N -> {
-                            nextEpisode?.let { switchToEpisode(it) }
-                            true
-                        }
-                        Key.P -> {
-                            prevEpisode?.let { switchToEpisode(it) }
-                            true
-                        }
-                        else -> false
-                    }
-                } else false
-            },
-        contentPadding = PaddingValues(start = 28.dp, end = 28.dp, top = 12.dp, bottom = 48.dp),
-        verticalArrangement = Arrangement.spacedBy(20.dp)
+            .background(
+                when {
+                    isFullscreen -> Color.Black
+                    ambientEnabled -> Color.Transparent
+                    else -> ClotubeStudioTokens.VoidCanvas
+                }
+            )
     ) {
-        // 1. Breadcrumb Action
-        item(key = "breadcrumb") {
-            val backInteraction = remember { MutableInteractionSource() }
-            val isBackHovered by backInteraction.collectIsHoveredAsState()
-
-            Row(
-                modifier = Modifier
-                    .clip(RoundedCornerShape(6.dp))
-                    .clickable(
-                        interactionSource = backInteraction,
-                        indication = null
-                    ) {
-                        saveActiveEpisodeProgress()
-                        onBack()
+        LazyColumn(
+            state = listState,
+            modifier = Modifier
+                .fillMaxSize()
+                .background(
+                    when {
+                        isFullscreen -> Color.Black
+                        ambientEnabled -> Color.Transparent
+                        else -> ClotubeStudioTokens.VoidCanvas
                     }
-                    .pointerHoverIcon(PointerIcon.Hand)
-                    .padding(vertical = 4.dp, horizontal = 4.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                Icon(
-                    imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
-                    contentDescription = "Back",
-                    tint = if (isBackHovered) Color.White else Color(0xFF94A3B8),
-                    modifier = Modifier.size(15.dp)
                 )
-                Text(
-                    text = "Back to Series",
-                    color = if (isBackHovered) Color.White else Color(0xFF94A3B8),
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.Medium
-                )
-            }
-        }
-
-        // 2. Series Header Block
-        item(key = "series_header_block") {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.Bottom
-            ) {
-                Column {
-                    Text(
-                        text = "CLOTUBE ORIGINAL SERIES",
-                        color = Color(0xFF38BDF8),
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.Bold,
-                        letterSpacing = 1.6.sp
-                    )
-                    Spacer(modifier = Modifier.height(4.dp))
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(14.dp)
-                    ) {
-                        Text(
-                            text = series.title,
-                            color = Color.White,
-                            fontSize = 36.sp,
-                            fontWeight = FontWeight.ExtraBold,
-                            letterSpacing = (-0.5).sp
-                        )
-
-                        // Status Pill Button next to series title
-                        var statusDropdownExpanded by remember { mutableStateOf(false) }
-                        Box {
-                            Surface(
-                                shape = RoundedCornerShape(20.dp),
-                                color = when (currentSeriesStatus) {
-                                    WatchlistStatus.WATCHED -> Color(0x1F10B981)
-                                    WatchlistStatus.WATCH_LATER -> Color(0x2460A5FA)
-                                    WatchlistStatus.REWATCH -> Color(0x2B3877EE)
-                                    WatchlistStatus.UNWATCHED, null -> Color(0xFF1E293B)
-                                },
-                                border = BorderStroke(
-                                    1.dp,
-                                    when (currentSeriesStatus) {
-                                        WatchlistStatus.WATCHED -> Color(0x4010B981)
-                                        WatchlistStatus.WATCH_LATER -> Color(0x4760A5FA)
-                                        WatchlistStatus.REWATCH -> Color(0x7360A5FA)
-                                        WatchlistStatus.UNWATCHED, null -> Color(0xFF334155)
-                                    }
-                                ),
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(20.dp))
-                                    .clickable { statusDropdownExpanded = true }
-                                    .pointerHoverIcon(PointerIcon.Hand)
-                            ) {
-                                Row(
-                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(5.dp)
-                                ) {
-                                    Icon(
-                                        imageVector = when (currentSeriesStatus) {
-                                            WatchlistStatus.WATCHED -> Icons.Rounded.Check
-                                            WatchlistStatus.WATCH_LATER -> Icons.Rounded.Bookmark
-                                            WatchlistStatus.REWATCH -> Icons.Rounded.Replay
-                                            WatchlistStatus.UNWATCHED, null -> Icons.Rounded.BookmarkBorder
-                                        },
-                                        contentDescription = null,
-                                        tint = when (currentSeriesStatus) {
-                                            WatchlistStatus.WATCHED -> Color(0xFF6EE7B7)
-                                            WatchlistStatus.WATCH_LATER -> Color(0xFF93C5FD)
-                                            WatchlistStatus.REWATCH -> Color(0xFF60A5FA)
-                                            WatchlistStatus.UNWATCHED, null -> Color(0xFF94A3B8)
-                                        },
-                                        modifier = Modifier.size(13.dp)
-                                    )
-                                    Text(
-                                        text = currentSeriesStatus?.takeIf { it != WatchlistStatus.UNWATCHED }?.label ?: "Add to Watchlist",
-                                        color = when (currentSeriesStatus) {
-                                            WatchlistStatus.WATCHED -> Color(0xFF6EE7B7)
-                                            WatchlistStatus.WATCH_LATER -> Color(0xFF93C5FD)
-                                            WatchlistStatus.REWATCH -> Color(0xFF60A5FA)
-                                            WatchlistStatus.UNWATCHED, null -> Color(0xFFCBD5E1)
-                                        },
-                                        fontSize = 11.sp,
-                                        fontWeight = FontWeight.SemiBold
-                                    )
-                                    Icon(
-                                        imageVector = Icons.Rounded.ArrowDropDown,
-                                        contentDescription = null,
-                                        tint = Color(0xFF94A3B8),
-                                        modifier = Modifier.size(14.dp)
-                                    )
-                                }
+                .focusRequester(screenFocusRequester)
+                .focusable()
+                .onKeyEvent { event ->
+                    if (event.type == KeyEventType.KeyDown) {
+                        when (event.key) {
+                            Key.N -> {
+                                nextEpisode?.let { switchToEpisode(it) }
+                                true
                             }
+                            Key.P -> {
+                                prevEpisode?.let { switchToEpisode(it) }
+                                true
+                            }
+                            else -> false
+                        }
+                    } else false
+                },
+            contentPadding = PaddingValues(bottom = 48.dp),
+            verticalArrangement = Arrangement.spacedBy(20.dp)
+        ) {
+            // 1 + 2. Breadcrumb & Series Header Area
+            item(key = "series_header_block") {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 28.dp, end = 28.dp, top = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(18.dp)
+                ) {
+                    // Breadcrumb Action
+                    val backInteraction = remember { MutableInteractionSource() }
+                    val isBackHovered by backInteraction.collectIsHoveredAsState()
 
-                            val canRemoveFromWatchlist = currentSeriesStatus != null && currentSeriesStatus != WatchlistStatus.UNWATCHED
-
-                            DropdownMenu(
-                                expanded = statusDropdownExpanded,
-                                onDismissRequest = { statusDropdownExpanded = false },
-                                modifier = Modifier
-                                    .background(Color(0xFF0F141F))
-                                    .border(1.dp, Color(0xFF263248), RoundedCornerShape(8.dp))
+                    Row(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .clickable(
+                                interactionSource = backInteraction,
+                                indication = null
                             ) {
-                                WatchlistStatus.selectableStatuses.forEach { status ->
-                                    val isSelected = currentSeriesStatus == status
-                                    val activeColor = when (status) {
-                                        WatchlistStatus.WATCHED -> Color(0xFF6EE7B7)
-                                        WatchlistStatus.WATCH_LATER -> Color(0xFF93C5FD)
-                                        WatchlistStatus.REWATCH -> Color(0xFF60A5FA)
-                                        WatchlistStatus.UNWATCHED -> Color(0xFF94A3B8)
-                                    }
-                                    val statusIcon = when (status) {
-                                        WatchlistStatus.WATCHED -> Icons.Rounded.CheckCircle
-                                        WatchlistStatus.WATCH_LATER -> Icons.Rounded.BookmarkAdd
-                                        WatchlistStatus.REWATCH -> Icons.Rounded.Replay
-                                        WatchlistStatus.UNWATCHED -> Icons.Rounded.BookmarkBorder
-                                    }
-                                    DropdownMenuItem(
-                                        text = {
-                                            Row(
-                                                verticalAlignment = Alignment.CenterVertically,
-                                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                            ) {
-                                                Icon(
-                                                    imageVector = statusIcon,
-                                                    contentDescription = status.label,
-                                                    tint = activeColor,
-                                                    modifier = Modifier.size(15.dp)
-                                                )
-                                                Text(
-                                                    text = status.label,
-                                                    color = if (isSelected) activeColor else Color.White,
-                                                    fontSize = 12.sp,
-                                                    fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal
-                                                )
-                                            }
-                                        },
-                                        onClick = {
-                                            statusDropdownExpanded = false
-                                            coroutineScope.launch {
-                                                DesktopWatchlistManager.upsertEntry(
-                                                    email = userEmail,
-                                                    title = seriesItem.title,
-                                                    mediaType = WatchlistMediaType.SERIES,
-                                                    status = status,
-                                                    driveId = seriesItem.id,
-                                                    posterUrl = series.posterUrl.ifBlank { seriesItem.thumbnailUrl }
-                                                )
-                                                DesktopWatchlistSync.pushLocalWatchlist(userEmail, accessToken)
-                                            }
-                                        },
-                                        modifier = Modifier.pointerHoverIcon(PointerIcon.Hand)
-                                    )
-                                }
+                                saveActiveEpisodeProgress()
+                                onBack()
+                            }
+                            .pointerHoverIcon(PointerIcon.Hand)
+                            .padding(vertical = 4.dp, horizontal = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                            contentDescription = "Back",
+                            tint = if (isBackHovered) Color.White else ClotubeStudioTokens.TextSecondary,
+                            modifier = Modifier.size(15.dp)
+                        )
+                        Text(
+                            text = "Back to Series",
+                            color = if (isBackHovered) Color.White else ClotubeStudioTokens.TextSecondary,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium
+                        )
+                    }
 
-                                Box(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(vertical = 4.dp, horizontal = 10.dp)
-                                        .height(1.dp)
-                                        .background(Color(0xFF1E2638))
+                    // Series Header Block
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.Bottom
+                    ) {
+                        Column {
+                            Text(
+                                text = "CLOTUBE ORIGINAL SERIES",
+                                color = ClotubeStudioTokens.SoftIce,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold,
+                                letterSpacing = 1.6.sp
+                            )
+                            Spacer(modifier = Modifier.height(4.dp))
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(14.dp)
+                            ) {
+                                Text(
+                                    text = series.title,
+                                    color = Color.White,
+                                    fontSize = 36.sp,
+                                    fontWeight = FontWeight.ExtraBold,
+                                    letterSpacing = (-0.5).sp
                                 )
 
-                                DropdownMenuItem(
-                                    enabled = canRemoveFromWatchlist,
-                                    text = {
+                                // Status Pill Button next to series title
+                                var statusDropdownExpanded by remember { mutableStateOf(false) }
+                                Box {
+                                    Surface(
+                                        shape = RoundedCornerShape(20.dp),
+                                        color = when (currentSeriesStatus) {
+                                            WatchlistStatus.WATCHED -> Color(0x1F10B981)
+                                            WatchlistStatus.WATCH_LATER -> Color(0x245B9BF8)
+                                            WatchlistStatus.REWATCH -> Color(0x2B5B9BF8)
+                                            WatchlistStatus.UNWATCHED, null -> ClotubeStudioTokens.ElevatedSurface
+                                        },
+                                        border = BorderStroke(
+                                            1.dp,
+                                            when (currentSeriesStatus) {
+                                                WatchlistStatus.WATCHED -> Color(0x4010B981)
+                                                WatchlistStatus.WATCH_LATER -> Color(0x475B9BF8)
+                                                WatchlistStatus.REWATCH -> Color(0x735B9BF8)
+                                                WatchlistStatus.UNWATCHED, null -> Color(0xFF283449)
+                                            }
+                                        ),
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(20.dp))
+                                            .clickable { statusDropdownExpanded = true }
+                                            .pointerHoverIcon(PointerIcon.Hand)
+                                    ) {
                                         Row(
+                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
                                             verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                            horizontalArrangement = Arrangement.spacedBy(5.dp)
                                         ) {
                                             Icon(
-                                                imageVector = Icons.Rounded.BookmarkRemove,
-                                                contentDescription = "Remove from Watchlist",
-                                                tint = if (canRemoveFromWatchlist) Color(0xFFFCA5A5) else Color(0xFF475569),
-                                                modifier = Modifier.size(15.dp)
+                                                imageVector = when (currentSeriesStatus) {
+                                                    WatchlistStatus.WATCHED -> Icons.Rounded.Check
+                                                    WatchlistStatus.WATCH_LATER -> Icons.Rounded.Bookmark
+                                                    WatchlistStatus.REWATCH -> Icons.Rounded.Replay
+                                                    WatchlistStatus.UNWATCHED, null -> Icons.Rounded.BookmarkBorder
+                                                },
+                                                contentDescription = null,
+                                                tint = when (currentSeriesStatus) {
+                                                    WatchlistStatus.WATCHED -> Color(0xFF6EE7B7)
+                                                    WatchlistStatus.WATCH_LATER -> ClotubeStudioTokens.SoftIce
+                                                    WatchlistStatus.REWATCH -> ClotubeStudioTokens.CinemaCobalt
+                                                    WatchlistStatus.UNWATCHED, null -> ClotubeStudioTokens.TextSecondary
+                                                },
+                                                modifier = Modifier.size(13.dp)
                                             )
                                             Text(
-                                                text = "Remove from Watchlist",
-                                                color = if (canRemoveFromWatchlist) Color(0xFFFCA5A5) else Color(0xFF475569),
-                                                fontSize = 12.sp,
-                                                fontWeight = if (canRemoveFromWatchlist) FontWeight.Medium else FontWeight.Normal
+                                                text = currentSeriesStatus?.takeIf { it != WatchlistStatus.UNWATCHED }?.label ?: "Add to Watchlist",
+                                                color = when (currentSeriesStatus) {
+                                                    WatchlistStatus.WATCHED -> Color(0xFF6EE7B7)
+                                                    WatchlistStatus.WATCH_LATER -> ClotubeStudioTokens.SoftIce
+                                                    WatchlistStatus.REWATCH -> ClotubeStudioTokens.CinemaCobalt
+                                                    WatchlistStatus.UNWATCHED, null -> Color(0xFFCBD5E1)
+                                                },
+                                                fontSize = 11.sp,
+                                                fontWeight = FontWeight.SemiBold
+                                            )
+                                            Icon(
+                                                imageVector = Icons.Rounded.ArrowDropDown,
+                                                contentDescription = null,
+                                                tint = ClotubeStudioTokens.TextSecondary,
+                                                modifier = Modifier.size(14.dp)
                                             )
                                         }
-                                    },
-                                    onClick = {
-                                        statusDropdownExpanded = false
-                                        coroutineScope.launch {
-                                            val removed = DesktopWatchlistManager.removeMediaFromWatchlist(
-                                                email = userEmail,
-                                                title = seriesItem.title,
-                                                driveId = seriesItem.id
-                                            )
-                                            if (removed) {
-                                                DesktopWatchlistSync.pushLocalWatchlist(userEmail, accessToken)
-                                            }
-                                        }
-                                    },
-                                    modifier = if (canRemoveFromWatchlist) {
-                                        Modifier.pointerHoverIcon(PointerIcon.Hand)
-                                    } else {
-                                        Modifier
                                     }
-                                )
-                            }
-                        }
-                    }
-                    Spacer(modifier = Modifier.height(6.dp))
 
-                    val seasonsCountText = "${series.seasons.size} ${if (series.seasons.size == 1) "Season" else "Seasons"}"
-                    val metaTokens = listOf(
-                        series.releaseYear,
-                        series.ageRating,
-                        seasonsCountText,
-                        series.genres
-                    ).filter { it.isNotBlank() }
+                                    val canRemoveFromWatchlist = currentSeriesStatus != null && currentSeriesStatus != WatchlistStatus.UNWATCHED
 
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        metaTokens.forEachIndexed { index, token ->
-                            if (index > 0) {
-                                Text(
-                                    text = "•",
-                                    color = Color(0xFF475569),
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.Bold
-                                )
+                                    DropdownMenu(
+                                        expanded = statusDropdownExpanded,
+                                        onDismissRequest = { statusDropdownExpanded = false },
+                                        modifier = Modifier
+                                            .background(ClotubeStudioTokens.ElevatedSurface)
+                                            .border(1.dp, Color(0x1FFFFFFF), RoundedCornerShape(8.dp))
+                                    ) {
+                                        WatchlistStatus.selectableStatuses.forEach { status ->
+                                            val isSelected = currentSeriesStatus == status
+                                            val activeColor = when (status) {
+                                                WatchlistStatus.WATCHED -> Color(0xFF6EE7B7)
+                                                WatchlistStatus.WATCH_LATER -> ClotubeStudioTokens.SoftIce
+                                                WatchlistStatus.REWATCH -> ClotubeStudioTokens.CinemaCobalt
+                                                WatchlistStatus.UNWATCHED -> ClotubeStudioTokens.TextSecondary
+                                            }
+                                            val statusIcon = when (status) {
+                                                WatchlistStatus.WATCHED -> Icons.Rounded.CheckCircle
+                                                WatchlistStatus.WATCH_LATER -> Icons.Rounded.BookmarkAdd
+                                                WatchlistStatus.REWATCH -> Icons.Rounded.Replay
+                                                WatchlistStatus.UNWATCHED -> Icons.Rounded.BookmarkBorder
+                                            }
+                                            DropdownMenuItem(
+                                                text = {
+                                                    Row(
+                                                        verticalAlignment = Alignment.CenterVertically,
+                                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                                    ) {
+                                                        Icon(
+                                                            imageVector = statusIcon,
+                                                            contentDescription = status.label,
+                                                            tint = activeColor,
+                                                            modifier = Modifier.size(15.dp)
+                                                        )
+                                                        Text(
+                                                            text = status.label,
+                                                            color = if (isSelected) activeColor else Color.White,
+                                                            fontSize = 12.sp,
+                                                            fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal
+                                                        )
+                                                    }
+                                                },
+                                                onClick = {
+                                                    statusDropdownExpanded = false
+                                                    coroutineScope.launch {
+                                                        DesktopWatchlistManager.upsertEntry(
+                                                            email = userEmail,
+                                                            title = seriesItem.title,
+                                                            mediaType = WatchlistMediaType.SERIES,
+                                                            status = status,
+                                                            driveId = seriesItem.id,
+                                                            posterUrl = series.posterUrl.ifBlank { seriesItem.thumbnailUrl }
+                                                        )
+                                                        DesktopWatchlistSync.pushLocalWatchlist(userEmail, accessToken)
+                                                    }
+                                                },
+                                                modifier = Modifier.pointerHoverIcon(PointerIcon.Hand)
+                                            )
+                                        }
+
+                                        Box(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(vertical = 4.dp, horizontal = 10.dp)
+                                                .height(1.dp)
+                                                .background(ClotubeStudioTokens.HairlineDivider)
+                                        )
+
+                                        DropdownMenuItem(
+                                            enabled = canRemoveFromWatchlist,
+                                            text = {
+                                                Row(
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                                ) {
+                                                    Icon(
+                                                        imageVector = Icons.Rounded.BookmarkRemove,
+                                                        contentDescription = "Remove from Watchlist",
+                                                        tint = if (canRemoveFromWatchlist) Color(0xFFFCA5A5) else Color(0xFF475569),
+                                                        modifier = Modifier.size(15.dp)
+                                                    )
+                                                    Text(
+                                                        text = "Remove from Watchlist",
+                                                        color = if (canRemoveFromWatchlist) Color(0xFFFCA5A5) else Color(0xFF475569),
+                                                        fontSize = 12.sp,
+                                                        fontWeight = if (canRemoveFromWatchlist) FontWeight.Medium else FontWeight.Normal
+                                                    )
+                                                }
+                                            },
+                                            onClick = {
+                                                statusDropdownExpanded = false
+                                                coroutineScope.launch {
+                                                    val removed = DesktopWatchlistManager.removeMediaFromWatchlist(
+                                                        email = userEmail,
+                                                        title = seriesItem.title,
+                                                        driveId = seriesItem.id
+                                                    )
+                                                    if (removed) {
+                                                        DesktopWatchlistSync.pushLocalWatchlist(userEmail, accessToken)
+                                                    }
+                                                }
+                                            },
+                                            modifier = if (canRemoveFromWatchlist) {
+                                                Modifier.pointerHoverIcon(PointerIcon.Hand)
+                                            } else {
+                                                Modifier
+                                            }
+                                        )
+                                    }
+                                }
                             }
-                            Text(
-                                text = token,
-                                color = Color(0xFF94A3B8),
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.Medium
-                            )
+                            Spacer(modifier = Modifier.height(6.dp))
+
+                            val seasonsCountText = "${series.seasons.size} ${if (series.seasons.size == 1) "Season" else "Seasons"}"
+                            val metaTokens = listOf(
+                                series.releaseYear,
+                                series.ageRating,
+                                seasonsCountText,
+                                series.genres
+                            ).filter { it.isNotBlank() }
+
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                metaTokens.forEachIndexed { index, token ->
+                                    if (index > 0) {
+                                        Text(
+                                            text = "•",
+                                            color = Color(0xFF475569),
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                    }
+                                    Text(
+                                        text = token,
+                                        color = ClotubeStudioTokens.TextSecondary,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        style = ClotubeStudioTokens.TabularNumericStyle
+                                    )
+                                }
+                            }
                         }
                     }
                 }
             }
-        }
 
         // 3. MAIN SPLIT VIEW
         item(key = "main_split_view") {
+            var playerViewportHeightPx by remember { mutableIntStateOf(0) }
+            val density = LocalDensity.current
+
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(580.dp),
+                    .padding(horizontal = 28.dp),
                 horizontalArrangement = Arrangement.spacedBy(22.dp)
             ) {
-                // LEFT COLUMN: Viewport + Active Episode Info
+                // LEFT COLUMN: 16:9 Viewport + Active Episode Info
                 Column(
                     modifier = Modifier
                         .weight(0.67f)
-                        .fillMaxHeight(),
-                    verticalArrangement = Arrangement.spacedBy(16.dp)
                 ) {
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .weight(1f)
+                            .aspectRatio(16f / 9f)
+                            .onGloballyPositioned { coords ->
+                                viewportBounds = coords.boundsInRoot()
+                                playerViewportHeightPx = coords.size.height
+                            }
                             .clip(RoundedCornerShape(14.dp))
                             .background(Color.Black)
-                            .border(1.dp, topLitPanelBorder, RoundedCornerShape(14.dp))
                             .onCtrlScrollSubtitleScale(
                                 currentPercent = subtitleScalePercent,
                                 onScaleStep = { nextPercent ->
@@ -1065,14 +1075,17 @@ fun DesktopSeriesDetailScreen(
                         )
                     }
 
+                    Spacer(modifier = Modifier.height(16.dp))
+
                     activeEpisode?.let { ep ->
                         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                             Text(
                                 text = "EPISODE ${ep.episodeNumber}",
-                                color = Color(0xFF38BDF8),
+                                color = ClotubeStudioTokens.SoftIce,
                                 fontSize = 11.sp,
                                 fontWeight = FontWeight.Bold,
-                                letterSpacing = 1.4.sp
+                                letterSpacing = 1.4.sp,
+                                style = ClotubeStudioTokens.TabularNumericStyle
                             )
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
@@ -1089,14 +1102,15 @@ fun DesktopSeriesDetailScreen(
                                 Spacer(modifier = Modifier.width(12.dp))
                                 Text(
                                     text = ep.durationFormatted,
-                                    color = Color(0xFF94A3B8),
-                                    fontSize = 13.sp
+                                    color = ClotubeStudioTokens.TextSecondary,
+                                    fontSize = 13.sp,
+                                    style = ClotubeStudioTokens.TabularNumericStyle
                                 )
                             }
                             if (ep.synopsis.isNotBlank()) {
                                 Text(
                                     text = ep.synopsis,
-                                    color = Color(0xFF94A3B8),
+                                    color = ClotubeStudioTokens.TextSecondary,
                                     fontSize = 12.sp,
                                     lineHeight = 18.sp,
                                     maxLines = 3,
@@ -1108,10 +1122,14 @@ fun DesktopSeriesDetailScreen(
                 }
 
                 // RIGHT COLUMN: Episode List & Season Dropdown
+                val episodePanelHeight = with(density) {
+                    if (playerViewportHeightPx > 0) playerViewportHeightPx.toDp() else 460.dp
+                }
+
                 Surface(
                     modifier = Modifier
                         .weight(0.33f)
-                        .fillMaxHeight()
+                        .height(episodePanelHeight)
                         // Absorb nested scroll boundary deltas
                         .nestedScroll(episodeListScrollConnection)
                         // Consume mouse wheel events on Main pass after inner LazyColumn processes them
@@ -1125,9 +1143,9 @@ fun DesktopSeriesDetailScreen(
                                 }
                             }
                         },
-                    shape = RoundedCornerShape(16.dp),
-                    color = Color(0xFF0A0E17), // Stepped surface elevation
-                    border = BorderStroke(1.dp, topLitPanelBorder)
+                    shape = RoundedCornerShape(14.dp),
+                    color = ClotubeStudioTokens.RecessedChrome,
+                    border = null
                 ) {
                     Column(
                         modifier = Modifier
@@ -1142,7 +1160,7 @@ fun DesktopSeriesDetailScreen(
                             Column {
                                 Text(
                                     text = "EPISODE LIST",
-                                    color = Color(0xFF38BDF8),
+                                    color = ClotubeStudioTokens.SoftIce,
                                     fontSize = 10.sp,
                                     fontWeight = FontWeight.Bold,
                                     letterSpacing = 1.5.sp
@@ -1153,7 +1171,8 @@ fun DesktopSeriesDetailScreen(
                                     color = Color.White,
                                     fontSize = 18.sp,
                                     fontWeight = FontWeight.ExtraBold,
-                                    letterSpacing = (-0.2).sp
+                                    letterSpacing = (-0.2).sp,
+                                    style = ClotubeStudioTokens.TabularNumericStyle
                                 )
                             }
 
@@ -1165,8 +1184,7 @@ fun DesktopSeriesDetailScreen(
                                         .clickable { seasonDropdownExpanded = true }
                                         .pointerHoverIcon(PointerIcon.Hand),
                                     shape = RoundedCornerShape(8.dp),
-                                    color = Color(0xFF121622),
-                                    border = BorderStroke(1.dp, Color(0xFF1E2838))
+                                    color = ClotubeStudioTokens.ElevatedSurface
                                 ) {
                                     Row(
                                         modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
@@ -1177,12 +1195,13 @@ fun DesktopSeriesDetailScreen(
                                             text = currentSeason.title,
                                             color = Color.White,
                                             fontSize = 12.sp,
-                                            fontWeight = FontWeight.Medium
+                                            fontWeight = FontWeight.Medium,
+                                            style = ClotubeStudioTokens.TabularNumericStyle
                                         )
                                         Icon(
                                             imageVector = Icons.Rounded.KeyboardArrowDown,
                                             contentDescription = null,
-                                            tint = Color(0xFF94A3B8),
+                                            tint = ClotubeStudioTokens.TextSecondary,
                                             modifier = Modifier.size(15.dp)
                                         )
                                     }
@@ -1192,8 +1211,8 @@ fun DesktopSeriesDetailScreen(
                                     expanded = seasonDropdownExpanded,
                                     onDismissRequest = { seasonDropdownExpanded = false },
                                     modifier = Modifier
-                                        .background(Color(0xFF0E131C))
-                                        .border(1.dp, Color(0xFF1E2838), RoundedCornerShape(10.dp))
+                                        .background(ClotubeStudioTokens.ElevatedSurface)
+                                        .border(1.dp, Color(0x1FFFFFFF), RoundedCornerShape(10.dp))
                                 ) {
                                     series.seasons.forEach { season ->
                                         val isCurrent = season.seasonNumber == selectedSeasonNumber
@@ -1201,9 +1220,10 @@ fun DesktopSeriesDetailScreen(
                                             text = {
                                                 Text(
                                                     text = "${season.title} (${season.episodes.size} eps)",
-                                                    color = if (isCurrent) Color(0xFF60A5FA) else Color(0xFFCBD5E1),
+                                                    color = if (isCurrent) ClotubeStudioTokens.CinemaCobalt else Color(0xFFCBD5E1),
                                                     fontSize = 12.sp,
-                                                    fontWeight = if (isCurrent) FontWeight.Bold else FontWeight.Normal
+                                                    fontWeight = if (isCurrent) FontWeight.Bold else FontWeight.Normal,
+                                                    style = ClotubeStudioTokens.TabularNumericStyle
                                                 )
                                             },
                                             onClick = {
@@ -1235,7 +1255,7 @@ fun DesktopSeriesDetailScreen(
                                     modifier = Modifier
                                         .size(6.dp)
                                         .clip(CircleShape)
-                                        .background(if (areAllSeasonEpisodesWatched) Color(0xFF10B981) else Color(0xFF38BDF8))
+                                        .background(if (areAllSeasonEpisodesWatched) Color(0xFF10B981) else ClotubeStudioTokens.CinemaCobalt)
                                 )
                                 Text(
                                     text = if (seasonEpisodes.isEmpty()) {
@@ -1245,13 +1265,14 @@ fun DesktopSeriesDetailScreen(
                                     } else {
                                         "${seasonEpisodes.size} episodes ready"
                                     },
-                                    color = Color(0xFF94A3B8),
-                                    fontSize = 11.sp
+                                    color = ClotubeStudioTokens.TextSecondary,
+                                    fontSize = 11.sp,
+                                    style = ClotubeStudioTokens.TabularNumericStyle
                                 )
                             }
                             Text(
                                 text = if (areAllSeasonEpisodesWatched) "Mark all unwatched" else "Mark all watched",
-                                color = Color(0xFF38BDF8),
+                                color = ClotubeStudioTokens.SoftIce,
                                 fontSize = 11.sp,
                                 fontWeight = FontWeight.SemiBold,
                                 modifier = Modifier
@@ -1278,7 +1299,7 @@ fun DesktopSeriesDetailScreen(
                         }
 
                         Spacer(modifier = Modifier.height(12.dp))
-                        HorizontalDivider(color = Color(0xFF18202F), thickness = 1.dp)
+                        HorizontalDivider(color = ClotubeStudioTokens.HairlineDivider, thickness = 1.dp)
                         Spacer(modifier = Modifier.height(12.dp))
 
                         // Scrollable List of Episodes
@@ -1326,26 +1347,27 @@ fun DesktopSeriesDetailScreen(
                                         .pointerHoverIcon(PointerIcon.Hand),
                                     shape = RoundedCornerShape(10.dp),
                                     color = when {
-                                        isSelected -> Color(0xFF121D2F)
-                                        isHovered -> Color(0xFF141C2B)
-                                        else -> Color(0xFF0F141F)
-                                    },
-                                    border = BorderStroke(
-                                        width = if (isSelected) 1.5.dp else 1.dp,
-                                        brush = when {
-                                            isSelected -> SolidColor(Color(0xFF38BDF8))
-                                            isHovered -> Brush.verticalGradient(listOf(Color(0x55FFFFFF), Color(0x14FFFFFF)))
-                                            else -> Brush.verticalGradient(listOf(Color(0xFF222B3D), Color(0xFF131824)))
-                                        }
-                                    )
+                                        isSelected -> Color(0xFF131C2E)
+                                        isHovered -> ClotubeStudioTokens.ElevatedHover
+                                        else -> ClotubeStudioTokens.ElevatedSurface
+                                    }
                                 ) {
                                     Row(
                                         modifier = Modifier
                                             .fillMaxWidth()
-                                            .padding(8.dp),
+                                            .padding(start = if (isSelected) 4.dp else 8.dp, end = 8.dp, top = 8.dp, bottom = 8.dp),
                                         verticalAlignment = Alignment.CenterVertically,
                                         horizontalArrangement = Arrangement.spacedBy(10.dp)
                                     ) {
+                                        if (isSelected) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .width(3.dp)
+                                                    .height(24.dp)
+                                                    .clip(RoundedCornerShape(2.dp))
+                                                    .background(ClotubeStudioTokens.CinemaCobalt)
+                                            )
+                                        }
                                         // 16:9 Thumbnail Box
                                         Box(
                                             modifier = Modifier
@@ -1476,9 +1498,10 @@ fun DesktopSeriesDetailScreen(
                                                     ) {
                                                         Text(
                                                             text = "${ep.episodeNumber}",
-                                                            color = Color(0xFF94A3B8),
+                                                            color = ClotubeStudioTokens.TextSecondary,
                                                             fontSize = 10.sp,
-                                                            fontWeight = FontWeight.Bold
+                                                            fontWeight = FontWeight.Bold,
+                                                            style = ClotubeStudioTokens.TabularNumericStyle
                                                         )
                                                     }
                                                 }
@@ -1505,7 +1528,7 @@ fun DesktopSeriesDetailScreen(
                                                             .fillMaxWidth(epProgressFraction)
                                                             .background(
                                                                 Brush.horizontalGradient(
-                                                                    listOf(Color(0xFF1D4ED8), Color(0xFF60A5FA))
+                                                                    listOf(Color(0xFF2563EB), ClotubeStudioTokens.CinemaCobalt)
                                                                 )
                                                             )
                                                     )
@@ -1517,10 +1540,11 @@ fun DesktopSeriesDetailScreen(
                                         Column(modifier = Modifier.weight(1f)) {
                                             Text(
                                                 text = "EPISODE ${ep.episodeNumber}",
-                                                color = Color(0xFF38BDF8),
+                                                color = ClotubeStudioTokens.SoftIce,
                                                 fontSize = 9.sp,
                                                 fontWeight = FontWeight.Bold,
-                                                letterSpacing = 1.4.sp
+                                                letterSpacing = 1.4.sp,
+                                                style = ClotubeStudioTokens.TabularNumericStyle
                                             )
                                             Spacer(modifier = Modifier.height(2.dp))
                                             Text(
@@ -1538,9 +1562,10 @@ fun DesktopSeriesDetailScreen(
                                             ) {
                                                 Text(
                                                     text = ep.durationFormatted,
-                                                    color = Color(0xFF94A3B8),
+                                                    color = ClotubeStudioTokens.TextSecondary,
                                                     fontSize = 10.sp,
-                                                    fontWeight = FontWeight.Medium
+                                                    fontWeight = FontWeight.Medium,
+                                                    style = ClotubeStudioTokens.TabularNumericStyle
                                                 )
                                                 Text(
                                                     text = "•",
@@ -1550,7 +1575,7 @@ fun DesktopSeriesDetailScreen(
                                                 )
                                                 Text(
                                                     text = "Direct Stream",
-                                                    color = Color(0xFF64748B),
+                                                    color = ClotubeStudioTokens.TextMuted,
                                                     fontSize = 10.sp,
                                                     fontWeight = FontWeight.Medium
                                                 )
@@ -1566,7 +1591,7 @@ fun DesktopSeriesDetailScreen(
                                                 Icon(
                                                     imageVector = Icons.Rounded.GraphicEq,
                                                     contentDescription = "Playing",
-                                                    tint = Color(0xFF60A5FA),
+                                                    tint = ClotubeStudioTokens.CinemaCobalt,
                                                     modifier = Modifier.size(18.dp)
                                                 )
                                             }
@@ -1643,8 +1668,13 @@ fun DesktopSeriesDetailScreen(
 
         // 4. "ABOUT THE SERIES" SECTION
         item(key = "about_the_series") {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 28.dp)
+            ) {
             Spacer(modifier = Modifier.height(10.dp))
-            HorizontalDivider(color = Color(0xFF141A26), thickness = 1.dp)
+            HorizontalDivider(color = ClotubeStudioTokens.HairlineDivider, thickness = 1.dp)
             Spacer(modifier = Modifier.height(16.dp))
 
             Row(
@@ -1655,7 +1685,7 @@ fun DesktopSeriesDetailScreen(
                 Column(modifier = Modifier.weight(0.6f)) {
                     Text(
                         text = "ABOUT THE SERIES",
-                        color = Color(0xFF38BDF8),
+                        color = ClotubeStudioTokens.SoftIce,
                         fontSize = 10.sp,
                         fontWeight = FontWeight.Bold,
                         letterSpacing = 1.6.sp
@@ -1675,7 +1705,7 @@ fun DesktopSeriesDetailScreen(
 
                     Text(
                         text = series.synopsis.ifBlank { "No overview available for this series." },
-                        color = Color(0xFF94A3B8),
+                        color = ClotubeStudioTokens.TextSecondary,
                         fontSize = 13.sp,
                         lineHeight = 21.sp
                     )
@@ -1696,6 +1726,8 @@ fun DesktopSeriesDetailScreen(
                     }
                 }
             }
+            }
+        }
         }
     }
 }
@@ -1704,7 +1736,7 @@ fun DesktopSeriesDetailScreen(
 private fun AnimatedEqualizerBars(
     isPlaying: Boolean,
     modifier: Modifier = Modifier,
-    barColor: Color = Color(0xFF38BDF8)
+    barColor: Color = ClotubeStudioTokens.CinemaCobalt
 ) {
     PacedEqualizerBars(
         isPlaying = isPlaying,

@@ -18,7 +18,6 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
-import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
@@ -50,12 +49,14 @@ import androidx.compose.ui.input.pointer.pointerHoverIcon
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontFamily
+import com.clotube.desktop.ui.components.AmbientModeIcon
 import com.clotube.desktop.ui.components.CinemaColorFilter
 import com.clotube.desktop.ui.components.PacedLoadingSpinner
 import com.clotube.desktop.ui.components.SubtitleCanvasOverlay
 import com.clotube.desktop.ui.components.SubtitleScaleOsdBadge
 import com.clotube.desktop.ui.components.onCtrlScrollSubtitleScale
 import com.clotube.desktop.ui.motion.FluidMotionKit
+import com.clotube.desktop.ui.theme.ClotubeStudioTokens
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
@@ -67,6 +68,7 @@ import com.clotube.desktop.media.DirectMemoryVideoPlayer
 import com.clotube.desktop.media.LocalStreamServer
 import com.clotube.desktop.model.DesktopEpisode
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import uk.co.caprica.vlcj.player.base.MediaPlayer
 import uk.co.caprica.vlcj.player.base.MediaPlayerEventAdapter
 import androidx.compose.ui.input.pointer.PointerEventPass
@@ -805,13 +807,13 @@ private fun DesktopSeriesPlayerContent(
                     verticalArrangement = Arrangement.spacedBy(16.dp)
                 ) {
                     PacedLoadingSpinner(
-                        color = Color(0xFF38BDF8),
+                        color = ClotubeStudioTokens.CinemaCobalt,
                         modifier = Modifier.size(46.dp),
                         strokeWidth = 3.5.dp
                     )
                     Text(
                         text = displayedLoadingLabel,
-                        color = Color(0xFF94A3B8),
+                        color = ClotubeStudioTokens.TextSecondary,
                         fontSize = 13.sp,
                         fontWeight = FontWeight.Medium
                     )
@@ -822,7 +824,7 @@ private fun DesktopSeriesPlayerContent(
         // 2. Mid-Playback Network Buffering Spinner (Strictly blocked until initial overlay fade-out finishes)
         if (!isInitialOverlayActive && player?.isBuffering == true) {
             PacedLoadingSpinner(
-                color = Color(0xFF38BDF8),
+                color = ClotubeStudioTokens.CinemaCobalt,
                 modifier = Modifier
                     .size(46.dp)
                     .align(Alignment.Center),
@@ -902,11 +904,12 @@ private fun DesktopSeriesPlayerContent(
                         val subline = if (episodeTitle.isNotBlank()) "$epNumberText • $episodeTitle" else epNumberText
                         Text(
                             text = subline,
-                            color = Color(0xFF42A5F5),
+                            color = ClotubeStudioTokens.SoftIce,
                             fontSize = 13.sp,
                             fontWeight = FontWeight.Medium,
                             maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
+                            overflow = TextOverflow.Ellipsis,
+                            style = ClotubeStudioTokens.TabularNumericStyle
                         )
                     }
                 }
@@ -1004,10 +1007,11 @@ private fun DesktopSeriesPlayerContent(
                     ) {
                         Text(
                             text = "UP NEXT IN ${autoPlayCountdownSeconds}S",
-                            color = Color(0xFF38BDF8),
+                            color = ClotubeStudioTokens.SoftIce,
                             fontSize = 11.sp,
                             fontWeight = FontWeight.Bold,
-                            letterSpacing = 1.sp
+                            letterSpacing = 1.sp,
+                            style = ClotubeStudioTokens.TabularNumericStyle
                         )
                         Icon(
                             imageVector = Icons.Default.Close,
@@ -1180,7 +1184,7 @@ private fun SeriesSeekFeedbackIndicator(
                 Icon(
                     imageVector = if (direction == SeriesSeekFeedbackDirection.REWIND) Icons.Default.FastRewind else Icons.Default.FastForward,
                     contentDescription = null,
-                    tint = Color(0xFF60A5FA),
+                    tint = ClotubeStudioTokens.CinemaCobalt,
                     modifier = Modifier.size(24.dp)
                 )
                 Spacer(modifier = Modifier.height(2.dp))
@@ -1190,7 +1194,8 @@ private fun SeriesSeekFeedbackIndicator(
                     color = Color.White,
                     fontSize = 13.sp,
                     fontFamily = FontFamily.Monospace,
-                    fontWeight = FontWeight.Bold
+                    fontWeight = FontWeight.Bold,
+                    style = ClotubeStudioTokens.TabularNumericStyle
                 )
             }
         }
@@ -1242,7 +1247,7 @@ private fun SeriesInPlayerSettingsPopup(
         Surface(
             shape = RoundedCornerShape(12.dp),
             color = Color(0xF20B0E16), // Frosted obsidian glass
-            border = BorderStroke(1.dp, Color(0xFF1E2838)),
+            border = null,
             elevation = 16.dp,
             modifier = Modifier
                 .widthIn(min = 220.dp, max = 290.dp)
@@ -1287,12 +1292,12 @@ private fun SeriesInPlayerSettingsPopup(
                             Icon(
                                 imageVector = Icons.Default.Add,
                                 contentDescription = "Add Subtitle File",
-                                tint = Color(0xFF60A5FA),
+                                tint = ClotubeStudioTokens.CinemaCobalt,
                                 modifier = Modifier.size(16.dp)
                             )
                             Text(
                                 text = "Add Subtitle File...",
-                                color = Color(0xFF60A5FA),
+                                color = ClotubeStudioTokens.CinemaCobalt,
                                 fontSize = 12.sp,
                                 fontWeight = FontWeight.SemiBold
                             )
@@ -1433,7 +1438,7 @@ private fun SeriesMenuOptionItem(
     ) {
         Text(
             text = label,
-            color = if (isSelected) Color(0xFF60A5FA) else if (isHovered) Color(0xFFE2E8F0) else Color(0xFFCBD5E1),
+            color = if (isSelected) ClotubeStudioTokens.CinemaCobalt else if (isHovered) Color(0xFFE2E8F0) else Color(0xFFCBD5E1),
             fontSize = 13.sp,
             fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
             maxLines = 1,
@@ -1442,7 +1447,7 @@ private fun SeriesMenuOptionItem(
         if (isSelected) {
             Text(
                 text = "✓",
-                color = Color(0xFF60A5FA),
+                color = ClotubeStudioTokens.CinemaCobalt,
                 fontSize = 14.sp,
                 fontWeight = FontWeight.Bold,
                 modifier = Modifier.padding(start = 8.dp)
@@ -1526,7 +1531,7 @@ private fun IsolatedSeriesPlayerTimecode(
         )
         Text(
             text = formattedRightSide,
-            color = if (showRemainingTime) Color(0xFF93C5FD) else Color(0xFFCBD5E1),
+            color = if (showRemainingTime) ClotubeStudioTokens.SoftIce else Color(0xFFCBD5E1),
             fontSize = 12.sp,
             fontFamily = FontFamily.Monospace,
             fontWeight = FontWeight.Medium,
@@ -1551,27 +1556,59 @@ private fun IsolatedPlayerScrubber(
     var scrubProgress by remember(currentEpisodeId) { mutableFloatStateOf(0f) }
     var isTimelineHovered by remember(currentEpisodeId) { mutableStateOf(false) }
     var hoverFraction by remember(currentEpisodeId) { mutableFloatStateOf(0f) }
+    var optimisticSeekMs by remember(currentEpisodeId, player?.boundMediaId) { mutableLongStateOf(-1L) }
+    var optimisticSetAtMs by remember(currentEpisodeId, player?.boundMediaId) { mutableLongStateOf(0L) }
     val density = LocalDensity.current
 
     val synced = isPlayerSynced && (player == null || player.boundMediaId.isEmpty() || currentEpisodeId.isEmpty() || player.boundMediaId == currentEpisodeId)
 
-    val latestPlayer by rememberUpdatedState(player)
-    val latestSynced by rememberUpdatedState(synced)
-    val latestTimeMsProvider by rememberUpdatedState(timeMsProvider)
-    val latestDurationMsProvider by rememberUpdatedState(durationMsProvider)
-    val latestOnScrubbingStateChange by rememberUpdatedState(onScrubbingStateChange)
-    val latestOnSeek by rememberUpdatedState(onSeek)
+    val currentPlayer by rememberUpdatedState(player)
+    val currentSynced by rememberUpdatedState(synced)
+    val currentTimeProvider by rememberUpdatedState(timeMsProvider)
+    val currentDurationProvider by rememberUpdatedState(durationMsProvider)
+    val currentOnScrubbingStateChange by rememberUpdatedState(onScrubbingStateChange)
+    val currentOnSeek by rememberUpdatedState(onSeek)
 
-    val playbackProgress by remember(synced, currentEpisodeId, player) {
-        derivedStateOf {
-            if (!synced) return@derivedStateOf 0f
-            val quantizedMs = (latestTimeMsProvider().coerceAtLeast(0L) / 250L) * 250L
-            val totalMs = latestDurationMsProvider()
-            if (totalMs > 0L) (quantizedMs.toFloat() / totalMs.toFloat()).coerceIn(0f, 1f) else 0f
+    // Clear optimistic seek lock once LibVLC catches up or 2500ms timeout elapses
+    LaunchedEffect(optimisticSeekMs) {
+        val targetMs = optimisticSeekMs
+        if (targetMs < 0L) return@LaunchedEffect
+        while (isActive && optimisticSeekMs == targetMs) {
+            val elapsed = System.currentTimeMillis() - optimisticSetAtMs
+            val curTime = currentTimeProvider().let { t ->
+                if (t > 0L) t else (currentPlayer?.currentTimeMs ?: 0L)
+            }
+            if (kotlin.math.abs(curTime - targetMs) <= 2500L || elapsed > 2500L) {
+                optimisticSeekMs = -1L
+                break
+            }
+            delay(100L)
         }
     }
 
-    val currentFraction = if (isScrubbing) scrubProgress else playbackProgress
+    val rawFraction by remember {
+        derivedStateOf {
+            if (!currentSynced) return@derivedStateOf 0f
+            val totalMs = currentDurationProvider().let { d ->
+                if (d > 0L) d else (currentPlayer?.totalDurationMs ?: 0L)
+            }
+            if (totalMs > 0L) {
+                val effMs = if (optimisticSeekMs >= 0L && (System.currentTimeMillis() - optimisticSetAtMs) <= 2500L) {
+                    optimisticSeekMs
+                } else {
+                    val cur = currentTimeProvider().let { t ->
+                        if (t > 0L) t else (currentPlayer?.currentTimeMs ?: 0L)
+                    }
+                    (cur.coerceAtLeast(0L) / 250L) * 250L
+                }
+                (effMs.toFloat() / totalMs.toFloat()).coerceIn(0f, 1f)
+            } else {
+                0f
+            }
+        }
+    }
+
+    val currentFraction = if (isScrubbing) scrubProgress.coerceIn(0f, 1f) else rawFraction
 
     val trackHeight by animateDpAsState(
         targetValue = if (isTimelineHovered || isScrubbing) 6.dp else 3.5.dp,
@@ -1589,28 +1626,6 @@ private fun IsolatedPlayerScrubber(
         label = "scrubber_thumb_size"
     )
 
-    val onValueChange: (Float) -> Unit = { fraction ->
-        isScrubbing = true
-        scrubProgress = fraction
-        latestOnScrubbingStateChange?.invoke(true)
-    }
-
-    val onValueChangeFinished: () -> Unit = {
-        if (latestSynced) {
-            val totalDur = latestDurationMsProvider()
-            if (totalDur > 0L) {
-                val targetMs = (scrubProgress * totalDur).toLong()
-                val seekHandler = latestOnSeek
-                if (seekHandler != null) seekHandler(targetMs) else latestPlayer?.seekToTime(targetMs)
-            }
-        }
-        isScrubbing = false
-        latestOnScrubbingStateChange?.invoke(false)
-    }
-
-    val latestOnValueChange by rememberUpdatedState(onValueChange)
-    val latestOnValueChangeFinished by rememberUpdatedState(onValueChangeFinished)
-
     BoxWithConstraints(
         modifier = modifier
             .fillMaxWidth()
@@ -1618,14 +1633,13 @@ private fun IsolatedPlayerScrubber(
     ) {
         val containerWidthPx = with(density) { maxWidth.toPx() }
         val thumbRadiusPx = with(density) { (thumbSize / 2).toPx() }
-        val isSeekable = synced && latestDurationMsProvider() > 0L
+        val isSeekable = currentSynced && currentDurationProvider() > 0L
 
         Box(
             modifier = Modifier
                 .fillMaxSize()
                 .pointerHoverIcon(if (isSeekable) PointerIcon.Hand else PointerIcon.Default)
-                .pointerInput(isSeekable, currentEpisodeId, player) {
-                    if (!isSeekable) return@pointerInput
+                .pointerInput(Unit) {
                     awaitPointerEventScope {
                         while (true) {
                             val event = awaitPointerEvent()
@@ -1642,35 +1656,54 @@ private fun IsolatedPlayerScrubber(
                         }
                     }
                 }
-                .pointerInput(isSeekable, currentEpisodeId, player) {
-                    if (!isSeekable) return@pointerInput
-                    detectTapGestures(
-                        onPress = { offset ->
-                            val frac = (offset.x / size.width.toFloat()).coerceIn(0f, 1f)
-                            latestOnValueChange(frac)
-                            val released = tryAwaitRelease()
-                            if (released) {
-                                latestOnValueChangeFinished()
+                .pointerInput(Unit) {
+                    awaitEachGesture {
+                        val down = awaitFirstDown(requireUnconsumed = false)
+                        down.consume()
+                        val width = size.width.toFloat().coerceAtLeast(1f)
+                        val initialFraction = (down.position.x / width).coerceIn(0f, 1f)
+                        isScrubbing = true
+                        scrubProgress = initialFraction
+                        hoverFraction = initialFraction
+                        currentOnScrubbingStateChange?.invoke(true)
+
+                        val pointerId = down.id
+                        var finalFraction = initialFraction
+                        while (true) {
+                            val event = awaitPointerEvent()
+                            val change = event.changes.firstOrNull { it.id == pointerId } ?: break
+                            finalFraction = (change.position.x / width).coerceIn(0f, 1f)
+                            hoverFraction = finalFraction
+                            if (!change.pressed) {
+                                change.consume()
+                                break
+                            } else {
+                                change.consume()
+                                scrubProgress = finalFraction
                             }
                         }
-                    )
-                }
-                .pointerInput(isSeekable, currentEpisodeId, player) {
-                    if (!isSeekable) return@pointerInput
-                    detectDragGestures(
-                        onDragStart = { offset ->
-                            val frac = (offset.x / size.width.toFloat()).coerceIn(0f, 1f)
-                            latestOnValueChange(frac)
-                        },
-                        onDrag = { change, _ ->
-                            change.consume()
-                            val frac = (change.position.x / size.width.toFloat()).coerceIn(0f, 1f)
-                            hoverFraction = frac
-                            latestOnValueChange(frac)
-                        },
-                        onDragEnd = { latestOnValueChangeFinished() },
-                        onDragCancel = { latestOnValueChangeFinished() }
-                    )
+
+                        scrubProgress = finalFraction
+                        isScrubbing = false
+                        currentOnScrubbingStateChange?.invoke(false)
+
+                        if (currentSynced) {
+                            val totalDur = currentDurationProvider().let { d ->
+                                if (d > 0L) d else (currentPlayer?.totalDurationMs ?: 0L)
+                            }
+                            if (totalDur > 0L) {
+                                val targetMs = (finalFraction * totalDur).toLong()
+                                optimisticSeekMs = targetMs
+                                optimisticSetAtMs = System.currentTimeMillis()
+                                val seekHandler = currentOnSeek
+                                if (seekHandler != null) {
+                                    seekHandler(targetMs)
+                                } else {
+                                    currentPlayer?.seekToTime(targetMs)
+                                }
+                            }
+                        }
+                    }
                 },
             contentAlignment = Alignment.CenterStart
         ) {
@@ -1702,12 +1735,12 @@ private fun IsolatedPlayerScrubber(
                     .clip(RoundedCornerShape(3.dp))
                     .background(
                         Brush.horizontalGradient(
-                            listOf(Color(0xFF1D4ED8), Color(0xFF60A5FA))
+                            listOf(Color(0xFF2563EB), ClotubeStudioTokens.CinemaCobalt)
                         )
                     )
             )
 
-            // Scrubber Thumb (Restrained Studio Ice Blue)
+            // Scrubber Thumb (ClotubeStudioTokens.CinemaCobalt)
             Box(
                 modifier = Modifier
                     .offset {
@@ -1720,13 +1753,16 @@ private fun IsolatedPlayerScrubber(
                     .size(thumbSize)
                     .shadow(4.dp, CircleShape, spotColor = Color(0x66000000))
                     .clip(CircleShape)
-                    .background(Color(0xFF60A5FA))
+                    .background(ClotubeStudioTokens.CinemaCobalt)
             )
 
             // Floating Magnetic Timecode Tooltip Bubble (High-contrast glass)
-            if ((isTimelineHovered || isScrubbing) && latestDurationMsProvider() > 0L) {
+            val tooltipDurationMs = currentDurationProvider().let { d ->
+                if (d > 0L) d else (currentPlayer?.totalDurationMs ?: 0L)
+            }
+            if ((isTimelineHovered || isScrubbing) && tooltipDurationMs > 0L) {
                 val previewFraction = if (isScrubbing) currentFraction else hoverFraction
-                val previewTimeMs = (previewFraction * latestDurationMsProvider()).toLong()
+                val previewTimeMs = (previewFraction * tooltipDurationMs).toLong()
                 val tooltipWidthPx = with(density) { 62.dp.toPx() }
                 val tooltipOffsetXPx = (previewFraction * containerWidthPx) - (tooltipWidthPx / 2f)
 
@@ -1748,7 +1784,8 @@ private fun IsolatedPlayerScrubber(
                         color = Color(0xFFE2E8F0),
                         fontSize = 10.sp,
                         fontWeight = FontWeight.Bold,
-                        fontFamily = FontFamily.Monospace
+                        fontFamily = FontFamily.Monospace,
+                        style = ClotubeStudioTokens.TabularNumericStyle
                     )
                 }
             }
@@ -1948,11 +1985,26 @@ private fun SeriesBottomTransportBar(
                 )
             }
 
-            // Right Controls: Subtitles, Audio, Speed, Fullscreen
+            // Right Controls: Ambient Mode, Subtitles, Audio, Speed, Fullscreen
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
+                val ambientEnabled = DesktopAppSettings.state.ambientModeEnabled
+                IconButton(
+                    onClick = {
+                        DesktopAppSettings.update { copy(ambientModeEnabled = !ambientEnabled) }
+                    },
+                    modifier = Modifier
+                        .size(30.dp)
+                        .pointerHoverIcon(PointerIcon.Hand)
+                ) {
+                    AmbientModeIcon(
+                        tint = if (ambientEnabled) ClotubeStudioTokens.CinemaCobalt else Color(0xFF94A3B8),
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+
                 FluidTransportIconButton(
                     onClick = { onTogglePopup(SeriesPlayerPopupType.SUBTITLES) },
                     icon = Icons.Default.ClosedCaption,
@@ -2011,6 +2063,7 @@ private fun SeriesBottomTransportBar(
                         color = Color(0xFFCBD5E1),
                         fontSize = 11.sp,
                         fontWeight = FontWeight.Bold,
+                        style = ClotubeStudioTokens.TabularNumericStyle,
                         modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp)
                     )
                 }
@@ -2074,9 +2127,9 @@ private fun FluidTransportIconButton(
             contentDescription = contentDescription,
             tint = when {
                 !enabled -> Color(0xFF475569)
-                active -> Color(0xFF60A5FA)
+                active -> ClotubeStudioTokens.CinemaCobalt
                 isHovered -> Color(0xFFF1F5F9)
-                else -> Color(0xFF94A3B8)
+                else -> ClotubeStudioTokens.TextSecondary
             },
             modifier = Modifier.size(iconSize)
         )
@@ -2088,6 +2141,7 @@ private fun SeriesSlickVolumeSlider(
     volume: Int,
     onVolumeChange: (Int) -> Unit
 ) {
+    val currentOnVolumeChange by rememberUpdatedState(onVolumeChange)
     var isDragging by remember { mutableStateOf(false) }
     val volumeFraction = (volume / 100f).coerceIn(0f, 1f)
 
@@ -2104,7 +2158,7 @@ private fun SeriesSlickVolumeSlider(
                     val width = size.width.toFloat()
                     if (width > 0f) {
                         val frac = (down.position.x / width).coerceIn(0f, 1f)
-                        onVolumeChange((frac * 100).roundToInt())
+                        currentOnVolumeChange((frac * 100).roundToInt())
                     }
 
                     val pointerId = down.id
@@ -2115,7 +2169,7 @@ private fun SeriesSlickVolumeSlider(
                             change.consume()
                             if (width > 0f) {
                                 val frac = (change.position.x / width).coerceIn(0f, 1f)
-                                onVolumeChange((frac * 100).roundToInt())
+                                currentOnVolumeChange((frac * 100).roundToInt())
                             }
                             isDragging = false
                             break
@@ -2123,7 +2177,7 @@ private fun SeriesSlickVolumeSlider(
                             change.consume()
                             if (width > 0f) {
                                 val frac = (change.position.x / width).coerceIn(0f, 1f)
-                                onVolumeChange((frac * 100).roundToInt())
+                                currentOnVolumeChange((frac * 100).roundToInt())
                             }
                         }
                     }
@@ -2142,17 +2196,19 @@ private fun SeriesSlickVolumeSlider(
                 .background(Color(0x33FFFFFF))
         )
 
-        Box(
-            modifier = Modifier
-                .fillMaxWidth(volumeFraction)
-                .height(3.5.dp)
-                .clip(RoundedCornerShape(2.dp))
-                .background(
-                    Brush.horizontalGradient(
-                        colors = listOf(Color(0xFF1D4ED8), Color(0xFF60A5FA))
+        if (volumeFraction > 0f) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth(volumeFraction)
+                    .height(3.5.dp)
+                    .clip(RoundedCornerShape(2.dp))
+                    .background(
+                        Brush.horizontalGradient(
+                            colors = listOf(Color(0xFF2563EB), ClotubeStudioTokens.CinemaCobalt)
+                        )
                     )
-                )
-        )
+            )
+        }
 
         val thumbSize = if (isDragging) 11.dp else 9.dp
         Box(
@@ -2170,7 +2226,7 @@ private fun SeriesSlickVolumeSlider(
                 .size(thumbSize)
                 .shadow(3.dp, CircleShape)
                 .clip(CircleShape)
-                .background(Color.White)
+                .background(ClotubeStudioTokens.CinemaCobalt)
         )
     }
 }

@@ -53,6 +53,7 @@ import com.clotube.desktop.image.DesktopCanonicalImageCache
 import com.clotube.desktop.image.rememberCanonicalArtwork
 import com.clotube.desktop.model.DesktopMediaItem
 import com.clotube.desktop.network.DesktopNetworkMonitor
+import com.clotube.desktop.ui.theme.ClotubeStudioTokens
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -174,34 +175,33 @@ fun FigmaWatchlistContent(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.Bottom
         ) {
-            Column {
-                Text(
-                    text = "PERSISTENT LIBRARY TRACKER",
-                    color = Color(0xFF94A3B8),
-                    fontSize = 10.sp,
-                    fontWeight = FontWeight.Bold,
-                    letterSpacing = 1.6.sp
-                )
-                Spacer(modifier = Modifier.height(4.dp))
-                Text(
-                    text = "Watchlist",
-                    color = Color.White,
-                    fontSize = 28.sp,
-                    fontWeight = FontWeight.ExtraBold,
-                    letterSpacing = (-0.4).sp
-                )
-                Spacer(modifier = Modifier.height(4.dp))
-                Text(
-                    text = "Organized across Watched, Watch Later, and Re-watch—persisted even if removed from Drive.",
-                    color = Color(0xFF64748B),
-                    fontSize = 12.sp
-                )
-            }
+            Text(
+                text = "Watchlist",
+                color = Color.White,
+                fontSize = 28.sp,
+                fontWeight = FontWeight.Bold,
+                letterSpacing = (-0.5).sp
+            )
 
             Row(
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
+                Column(horizontalAlignment = Alignment.End) {
+                    Text(
+                        text = "${allEntries.size}",
+                        color = ClotubeStudioTokens.TextPrimary,
+                        fontSize = 20.sp,
+                        fontWeight = FontWeight.Bold,
+                        style = ClotubeStudioTokens.TabularNumericStyle
+                    )
+                    Text(
+                        text = if (allEntries.size == 1) "title tracked" else "titles tracked",
+                        color = ClotubeStudioTokens.TextMuted,
+                        fontSize = 11.sp
+                    )
+                }
+
                 AnimatedVisibility(
                     visible = refreshFeedback != null,
                     enter = fadeIn(animationSpec = tween(200)),
@@ -260,11 +260,7 @@ fun FigmaWatchlistContent(
 
                 Surface(
                     shape = RoundedCornerShape(8.dp),
-                    color = if (isRefreshHovered && !isRefreshingWatchlist) Color(0xFF1A2233) else Color(0xFF141A26),
-                    border = BorderStroke(
-                        width = 1.dp,
-                        color = if (isRefreshHovered && !isRefreshingWatchlist) Color(0xFF334155) else Color(0xFF222B3D)
-                    ),
+                    color = if (isRefreshHovered && !isRefreshingWatchlist) ClotubeStudioTokens.ElevatedHover else ClotubeStudioTokens.ElevatedSurface,
                     modifier = Modifier
                         .height(40.dp)
                         .clip(RoundedCornerShape(8.dp))
@@ -301,14 +297,14 @@ fun FigmaWatchlistContent(
                         Icon(
                             imageVector = Icons.Rounded.Refresh,
                             contentDescription = "Refresh watchlist",
-                            tint = if (isRefreshingWatchlist || isRefreshHovered) Color(0xFF60A5FA) else Color(0xFFCBD5E1),
+                            tint = if (isRefreshingWatchlist || isRefreshHovered) ClotubeStudioTokens.CinemaCobalt else Color(0xFFCBD5E1),
                             modifier = Modifier
                                 .size(16.dp)
                                 .graphicsLayer { rotationZ = iconRotation }
                         )
                         Text(
                             text = if (isRefreshingWatchlist) "Syncing..." else "Refresh",
-                            color = if (isRefreshingWatchlist) Color(0xFF93C5FD) else Color(0xFFE2E8F0),
+                            color = if (isRefreshingWatchlist) ClotubeStudioTokens.SoftIce else Color(0xFFE2E8F0),
                             fontSize = 13.sp,
                             fontWeight = FontWeight.SemiBold,
                             maxLines = 1
@@ -319,8 +315,8 @@ fun FigmaWatchlistContent(
                 Button(
                     onClick = { showAddDialog = true },
                     colors = ButtonDefaults.buttonColors(
-                        containerColor = Color.White,
-                        contentColor = Color(0xFF090A0F)
+                        containerColor = ClotubeStudioTokens.StudioWhite,
+                        contentColor = ClotubeStudioTokens.StudioWhiteInk
                     ),
                     shape = RoundedCornerShape(8.dp),
                     contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
@@ -331,13 +327,13 @@ fun FigmaWatchlistContent(
                     Icon(
                         imageVector = Icons.Rounded.Add,
                         contentDescription = "Add title",
-                        tint = Color(0xFF090A0F),
+                        tint = ClotubeStudioTokens.StudioWhiteInk,
                         modifier = Modifier.size(17.dp)
                     )
                     Spacer(modifier = Modifier.width(6.dp))
                     Text(
                         text = "Add Title",
-                        color = Color(0xFF090A0F),
+                        color = ClotubeStudioTokens.StudioWhiteInk,
                         fontSize = 13.sp,
                         fontWeight = FontWeight.Bold
                     )
@@ -359,18 +355,23 @@ fun FigmaWatchlistContent(
                 WatchlistFilter.entries.forEach { filter ->
                     val isSelected = selectedFilter == filter
                     val count = filterCounts[filter] ?: 0
+                    val chipInteraction = remember { MutableInteractionSource() }
+                    val isChipHovered by chipInteraction.collectIsHoveredAsState()
 
                     Surface(
                         modifier = Modifier
                             .clip(RoundedCornerShape(20.dp))
-                            .clickable { selectedFilter = filter }
+                            .clickable(
+                                interactionSource = chipInteraction,
+                                indication = null
+                            ) { selectedFilter = filter }
                             .pointerHoverIcon(PointerIcon.Hand),
                         shape = RoundedCornerShape(20.dp),
-                        color = if (isSelected) Color(0xFFE2E8F0) else Color(0xFF12151E),
-                        border = BorderStroke(
-                            width = 1.dp,
-                            color = if (isSelected) Color(0xFFE2E8F0) else Color(0xFF1E2433)
-                        )
+                        color = when {
+                            isSelected -> ClotubeStudioTokens.StudioWhite
+                            isChipHovered -> ClotubeStudioTokens.ElevatedHover
+                            else -> ClotubeStudioTokens.ElevatedSurface
+                        }
                     ) {
                         Row(
                             modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp),
@@ -379,7 +380,7 @@ fun FigmaWatchlistContent(
                         ) {
                             Text(
                                 text = filter.label,
-                                color = if (isSelected) Color(0xFF090A0F) else Color(0xFF94A3B8),
+                                color = if (isSelected) ClotubeStudioTokens.StudioWhiteInk else ClotubeStudioTokens.TextSecondary,
                                 fontSize = 12.sp,
                                 fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium
                             )
@@ -387,14 +388,15 @@ fun FigmaWatchlistContent(
                             Box(
                                 modifier = Modifier
                                     .clip(RoundedCornerShape(10.dp))
-                                    .background(if (isSelected) Color(0x26000000) else Color(0xFF1A202C))
+                                    .background(if (isSelected) Color(0x26000000) else ClotubeStudioTokens.ElevatedHover)
                                     .padding(horizontal = 6.dp, vertical = 1.dp)
                             ) {
                                 Text(
                                     text = "$count",
-                                    color = if (isSelected) Color(0xFF090A0F) else Color(0xFF64748B),
+                                    color = if (isSelected) ClotubeStudioTokens.StudioWhiteInk else ClotubeStudioTokens.TextMuted,
                                     fontSize = 10.sp,
-                                    fontWeight = FontWeight.Bold
+                                    fontWeight = FontWeight.Bold,
+                                    style = ClotubeStudioTokens.TabularNumericStyle
                                 )
                             }
                         }
@@ -407,11 +409,12 @@ fun FigmaWatchlistContent(
                     .width(250.dp)
                     .height(38.dp),
                 shape = RoundedCornerShape(20.dp),
-                color = Color(0xFF0E121B),
-                border = BorderStroke(
-                    width = 1.dp,
-                    color = if (isSearchFocused) Color(0xFF334155) else Color(0xFF1A2230)
-                )
+                color = ClotubeStudioTokens.ElevatedSurface,
+                border = if (isSearchFocused) {
+                    BorderStroke(1.dp, ClotubeStudioTokens.CinemaCobalt.copy(alpha = 0.45f))
+                } else {
+                    null
+                }
             ) {
                 Row(
                     modifier = Modifier
@@ -423,7 +426,7 @@ fun FigmaWatchlistContent(
                     Icon(
                         imageVector = Icons.Rounded.Search,
                         contentDescription = "Filter watchlist",
-                        tint = if (isSearchFocused) Color(0xFFCBD5E1) else Color(0xFF64748B),
+                        tint = if (isSearchFocused) ClotubeStudioTokens.CinemaCobalt else ClotubeStudioTokens.TextMuted,
                         modifier = Modifier.size(15.dp)
                     )
 
@@ -434,7 +437,7 @@ fun FigmaWatchlistContent(
                         if (filterQuery.isEmpty()) {
                             Text(
                                 text = "Filter watchlist...",
-                                color = Color(0xFF64748B),
+                                color = ClotubeStudioTokens.TextMuted,
                                 fontSize = 12.sp,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
@@ -445,7 +448,7 @@ fun FigmaWatchlistContent(
                             value = filterQuery,
                             onValueChange = { filterQuery = it },
                             singleLine = true,
-                            cursorBrush = SolidColor(Color(0xFF60A5FA)),
+                            cursorBrush = SolidColor(ClotubeStudioTokens.CinemaCobalt),
                             textStyle = TextStyle(
                                 color = Color.White,
                                 fontSize = 12.sp
@@ -490,9 +493,8 @@ fun FigmaWatchlistContent(
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(340.dp)
-                    .clip(RoundedCornerShape(14.dp))
-                    .background(Color(0xFF0B0E16))
-                    .border(1.dp, Color(0xFF161D2B), RoundedCornerShape(14.dp)),
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(ClotubeStudioTokens.ElevatedSurface),
                 contentAlignment = Alignment.Center
             ) {
                 Column(
@@ -689,14 +691,13 @@ private fun LazyListScope.watchlistCategorySection(
                         .fillMaxWidth()
                         .height(54.dp)
                         .clip(RoundedCornerShape(10.dp))
-                        .background(Color(0xFF0B0E16))
-                        .border(1.dp, Color(0xFF161D2B), RoundedCornerShape(10.dp))
+                        .background(ClotubeStudioTokens.ElevatedSurface)
                         .padding(horizontal = 16.dp),
                     contentAlignment = Alignment.CenterStart
                 ) {
                     Text(
                         text = emptyPlaceholder,
-                        color = Color(0xFF64748B),
+                        color = ClotubeStudioTokens.TextMuted,
                         fontSize = 12.sp
                     )
                 }
@@ -779,8 +780,7 @@ private fun WatchlistCategoryHeader(
             modifier = Modifier
                 .size(28.dp)
                 .clip(RoundedCornerShape(7.dp))
-                .background(accentColor.copy(alpha = 0.14f))
-                .border(1.dp, accentColor.copy(alpha = 0.30f), RoundedCornerShape(7.dp)),
+                .background(accentColor.copy(alpha = 0.14f)),
             contentAlignment = Alignment.Center
         ) {
             Icon(
@@ -801,21 +801,21 @@ private fun WatchlistCategoryHeader(
         Box(
             modifier = Modifier
                 .clip(RoundedCornerShape(10.dp))
-                .background(Color(0xFF141A26))
-                .border(1.dp, Color(0xFF1E2638), RoundedCornerShape(10.dp))
+                .background(ClotubeStudioTokens.ElevatedSurface)
                 .padding(horizontal = 8.dp, vertical = 2.dp)
         ) {
             Text(
                 text = "$count",
                 color = Color(0xFFCBD5E1),
                 fontSize = 11.sp,
-                fontWeight = FontWeight.Bold
+                fontWeight = FontWeight.Bold,
+                style = ClotubeStudioTokens.TabularNumericStyle
             )
         }
 
         Text(
             text = subtitle,
-            color = Color(0xFF64748B),
+            color = ClotubeStudioTokens.TextMuted,
             fontSize = 11.sp,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis
@@ -825,7 +825,7 @@ private fun WatchlistCategoryHeader(
             modifier = Modifier
                 .weight(1f)
                 .height(1.dp)
-                .background(Color(0xFF161D2B))
+                .background(ClotubeStudioTokens.HairlineDivider)
         )
 
         Icon(
@@ -850,18 +850,6 @@ private fun WatchlistRowCard(
 ) {
     var isHovered by remember { mutableStateOf(false) }
     val isAvailableInDrive = matchedMedia != null
-
-    val hoveredBorderBrush = remember {
-        Brush.verticalGradient(
-            colors = listOf(Color(0x55FFFFFF), Color(0x14FFFFFF))
-        )
-    }
-
-    val defaultBorderBrush = remember {
-        Brush.verticalGradient(
-            colors = listOf(Color(0xFF222B3D), Color(0xFF131824))
-        )
-    }
 
     val primaryPosterUrl = remember(matchedMedia?.thumbnailUrl, entry.posterUrl) {
         matchedMedia?.thumbnailUrl?.takeIf { it.isNotBlank() }
@@ -895,7 +883,7 @@ private fun WatchlistRowCard(
         modifier = Modifier
             .fillMaxWidth()
             .height(76.dp)
-            .clip(RoundedCornerShape(12.dp))
+            .clip(RoundedCornerShape(10.dp))
             .then(
                 if (isAvailableInDrive) {
                     Modifier.clickable { onOpenMedia() }.pointerHoverIcon(PointerIcon.Hand)
@@ -912,12 +900,8 @@ private fun WatchlistRowCard(
                     }
                 }
             },
-        shape = RoundedCornerShape(12.dp),
-        color = if (isHovered) Color(0xFF141C2B) else Color(0xFF0F141F),
-        border = BorderStroke(
-            width = 1.dp,
-            brush = if (isHovered) hoveredBorderBrush else defaultBorderBrush
-        )
+        shape = RoundedCornerShape(10.dp),
+        color = if (isHovered) ClotubeStudioTokens.ElevatedHover else ClotubeStudioTokens.ElevatedSurface
     ) {
         Row(
             modifier = Modifier
@@ -929,9 +913,8 @@ private fun WatchlistRowCard(
                 modifier = Modifier
                     .width(42.dp)
                     .height(56.dp)
-                    .clip(RoundedCornerShape(8.dp))
-                    .background(Color(0xFF161E2E))
-                    .border(1.dp, Color(0xFF222B3D), RoundedCornerShape(8.dp)),
+                    .clip(RoundedCornerShape(7.dp))
+                    .background(ClotubeStudioTokens.RecessedChrome),
                 contentAlignment = Alignment.Center
             ) {
                 if (thumbBitmap != null) {
@@ -946,7 +929,7 @@ private fun WatchlistRowCard(
                     Icon(
                         imageVector = if (entry.mediaType == WatchlistMediaType.SERIES) Icons.Rounded.Tv else Icons.Rounded.Movie,
                         contentDescription = null,
-                        tint = Color(0xFF60A5FA),
+                        tint = ClotubeStudioTokens.CinemaCobalt,
                         modifier = Modifier.size(19.dp)
                     )
                 }
@@ -970,14 +953,14 @@ private fun WatchlistRowCard(
                 ) {
                     Text(
                         text = entry.mediaType.label,
-                        color = Color(0xFF94A3B8),
+                        color = ClotubeStudioTokens.TextSecondary,
                         fontSize = 11.sp,
                         fontWeight = FontWeight.Medium
                     )
                     Text("•", color = Color(0xFF475569), fontSize = 11.sp)
                     Text(
                         text = if (isAvailableInDrive) "In Google Drive" else "Custom Entry (Off-Drive)",
-                        color = if (isAvailableInDrive) Color(0xFF60A5FA) else Color(0xFF64748B),
+                        color = if (isAvailableInDrive) ClotubeStudioTokens.SoftIce else ClotubeStudioTokens.TextMuted,
                         fontSize = 11.sp
                     )
                 }
@@ -986,8 +969,7 @@ private fun WatchlistRowCard(
             Row(
                 modifier = Modifier
                     .clip(RoundedCornerShape(8.dp))
-                    .background(Color(0xFF0B0E16))
-                    .border(1.dp, Color(0xFF1A2230), RoundedCornerShape(8.dp))
+                    .background(ClotubeStudioTokens.RecessedChrome)
                     .padding(3.dp),
                 horizontalArrangement = Arrangement.spacedBy(3.dp)
             ) {
