@@ -38,7 +38,6 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.ManageSearch
-import androidx.compose.material.icons.automirrored.rounded.Sort
 import androidx.compose.material.icons.automirrored.rounded.VolumeOff
 import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.*
@@ -52,6 +51,7 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -79,6 +79,7 @@ import androidx.compose.ui.semantics.setProgress
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
@@ -97,26 +98,28 @@ import com.clotube.desktop.data.ImdbCastCredit
 import com.clotube.desktop.data.ImdbPageDetail
 import com.clotube.desktop.data.ImdbRelatedTitle
 import com.clotube.desktop.data.PosterPair
-import com.clotube.desktop.data.RecentSearchEntry
 import com.clotube.desktop.data.TrailerInfo
+import com.clotube.desktop.data.TrailerQualityOption
 import com.clotube.desktop.data.WatchlistStatus
 import com.clotube.desktop.image.rememberCanonicalArtwork
 import com.clotube.desktop.media.DirectMemoryVideoPlayer
+import com.clotube.desktop.media.LocalStreamServer
 import com.clotube.desktop.model.DesktopMediaItem
 import com.clotube.desktop.model.GlobalSearchResult
 import com.clotube.desktop.model.SearchMediaType
+import com.clotube.desktop.ui.motion.LocalPosterTransitionState
+import com.clotube.desktop.ui.motion.trackPosterBounds
 import com.clotube.desktop.ui.theme.ClotubeStudioTokens
 import com.clotube.desktop.ui.theme.TypographicFallbackPoster
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import uk.co.caprica.vlcj.player.base.MediaPlayer
-import uk.co.caprica.vlcj.player.base.MediaPlayerEventAdapter
 import java.awt.Desktop
 import java.net.URI
 import kotlin.math.min
@@ -198,22 +201,194 @@ fun DesktopGlobalSearchOverlay(
     accessToken: String,
     movies: List<DesktopMediaItem>,
     series: List<DesktopMediaItem>,
-    onSelectRecentQuery: (String) -> Unit,
+    @Suppress("UNUSED_PARAMETER") onSelectRecentQuery: (String) -> Unit,
     onDismiss: () -> Unit,
     onOpenDriveMovie: (DesktopMediaItem) -> Unit,
     onOpenDriveSeries: (DesktopMediaItem, String?) -> Unit,
     @Suppress("UNUSED_PARAMETER") onOpenExternalPreview: (GlobalSearchResult) -> Unit,
+    onTrailerFullscreenChanged: (Boolean) -> Unit = {},
+    onDetailOrTrailerActiveChanged: (Boolean) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val cleanQuery = searchQuery.trim()
     val isQuerySearchable = cleanQuery.length >= 2
 
-    val recentSearchesRevision = DesktopSearchHistoryManager.recentSearchesRevision.intValue
-    val watchlistRevision = DesktopWatchlistManager.watchlistRevision.intValue
-    val historyRevision = DesktopWatchHistoryManager.historyRevision.intValue
-
     // Detail View Selection State (opens full IMDb-layout detail view inside search workspace)
     var selectedDetailResult by remember { mutableStateOf<GlobalSearchResult?>(null) }
+    var isTrailerFullscreen by remember { mutableStateOf(false) }
+
+    LaunchedEffect(cleanQuery) {
+        selectedDetailResult = null
+    }
+
+    LaunchedEffect(selectedDetailResult) {
+        if (selectedDetailResult == null) {
+            isTrailerFullscreen = false
+        }
+        onDetailOrTrailerActiveChanged(selectedDetailResult != null)
+    }
+
+    LaunchedEffect(isTrailerFullscreen) {
+        onTrailerFullscreenChanged(isTrailerFullscreen)
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            onTrailerFullscreenChanged(false)
+            onDetailOrTrailerActiveChanged(false)
+        }
+    }
+
+    // Full-Page Workspace Canvas anchored below top bar (64.dp), edge-to-edge in trailer fullscreen
+    Box(
+        modifier = modifier
+            .fillMaxSize()
+            .padding(top = if (isTrailerFullscreen) 0.dp else 64.dp)
+            .background(if (isTrailerFullscreen) Color.Black else ObsidianCanvas)
+    ) {
+        Surface(
+            color = ObsidianCanvas,
+            modifier = Modifier.fillMaxSize()
+        ) {
+            if (!isQuerySearchable) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(horizontal = 28.dp, vertical = 64.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.ManageSearch,
+                            contentDescription = null,
+                            tint = SlateMuted,
+                            modifier = Modifier.size(36.dp)
+                        )
+                        Text(
+                            text = "Type at least 2 characters to search your Drive and online catalogs...",
+                            color = SlateSecondary,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Medium
+                        )
+                    }
+                }
+            } else {
+                DesktopHybridSearchResultsPane(
+                    searchQuery = searchQuery,
+                    userEmail = userEmail,
+                    accessToken = accessToken,
+                    movies = movies,
+                    series = series,
+                    onOpenDriveSeries = onOpenDriveSeries,
+                    onSelectResultForDetail = { item -> selectedDetailResult = item },
+                    onDismiss = onDismiss,
+                    modifier = Modifier.fillMaxSize()
+                )
+            }
+        }
+
+        // Full-Bleed IMDb-Layout Detail View inside the Search Workspace
+        selectedDetailResult?.let { detailItem ->
+            ImdbStyleTitleDetailScreen(
+                result = detailItem,
+                searchQuery = searchQuery,
+                userEmail = userEmail,
+                accessToken = accessToken,
+                onCloseDetail = {
+                    isTrailerFullscreen = false
+                    selectedDetailResult = null
+                },
+                onPlayMovie = { mediaItem ->
+                    isTrailerFullscreen = false
+                    selectedDetailResult = null
+                    onOpenDriveMovie(mediaItem)
+                },
+                onOpenSeries = { seriesItem ->
+                    isTrailerFullscreen = false
+                    selectedDetailResult = null
+                    onOpenDriveSeries(seriesItem, null)
+                },
+                onSelectRelatedTitle = { related ->
+                    isTrailerFullscreen = false
+                    selectedDetailResult = resolveRelatedTitleToGlobalSearchResult(
+                        related = related,
+                        userEmail = userEmail,
+                        movies = movies,
+                        series = series
+                    )
+                },
+                onTrailerFullscreenChanged = { isTrailerFullscreen = it }
+            )
+        }
+    }
+}
+
+/**
+ * Resolves a related TMDB title click into an enriched [GlobalSearchResult], matching against
+ * local Google Drive movies/series via [DesktopDriveCatalogMatcher] when available.
+ */
+fun resolveRelatedTitleToGlobalSearchResult(
+    related: ImdbRelatedTitle,
+    userEmail: String,
+    movies: List<DesktopMediaItem>,
+    series: List<DesktopMediaItem>
+): GlobalSearchResult {
+    val onlineCandidate = GlobalSearchResult(
+        id = "tmdb_${if (related.isSeries) "tv" else "movie"}_${related.tmdbId}",
+        title = related.title,
+        mediaType = if (related.isSeries) SearchMediaType.TV_SERIES else SearchMediaType.MOVIE,
+        isInDrive = false,
+        year = related.year,
+        rating = related.rating,
+        posterUrl = related.posterUrl,
+        fallbackPosterUrl = related.fallbackPosterUrl.ifBlank { null },
+        imdbId = related.imdbId,
+        externalSource = "TMDb",
+        externalId = "tmdb_${if (related.isSeries) "tv" else "movie"}_${related.tmdbId}"
+    )
+    val localHits = DesktopGlobalSearchEngine.searchLocalDriveCatalog(
+        query = related.title,
+        userEmail = userEmail,
+        movies = movies,
+        series = series
+    )
+    val confirmedLocalHits = localHits.filter { localCandidate ->
+        DesktopDriveCatalogMatcher.matchesDriveItem(localCandidate, onlineCandidate)
+    }
+    return if (confirmedLocalHits.isNotEmpty()) {
+        DesktopDriveCatalogMatcher.mergeAndDeduplicate(
+            localResults = confirmedLocalHits,
+            onlineResults = listOf(onlineCandidate)
+        ).firstOrNull { it.isInDrive } ?: onlineCandidate
+    } else {
+        onlineCandidate
+    }
+}
+
+/**
+ * Inline Hybrid Global Search results pane combining 0 ms local Google Drive catalog hits with
+ * debounced (250 ms) online TMDB/Cinemeta/IMDb lookups merged via [DesktopDriveCatalogMatcher].
+ */
+@Composable
+fun DesktopHybridSearchResultsPane(
+    searchQuery: String,
+    userEmail: String,
+    accessToken: String,
+    movies: List<DesktopMediaItem>,
+    series: List<DesktopMediaItem>,
+    onOpenDriveSeries: (DesktopMediaItem, String?) -> Unit,
+    onSelectResultForDetail: (GlobalSearchResult) -> Unit,
+    onDismiss: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val cleanQuery = searchQuery.trim()
+    val isQuerySearchable = cleanQuery.length >= 2
+
+    val watchlistRevision = DesktopWatchlistManager.watchlistRevision.intValue
+    val historyRevision = DesktopWatchHistoryManager.historyRevision.intValue
 
     // 1. Filter & Sort State
     var availabilityFilter by remember { mutableStateOf(SearchAvailabilityFilter.ALL) }
@@ -240,7 +415,6 @@ fun DesktopGlobalSearchOverlay(
     var isFetchingOnline by remember { mutableStateOf(false) }
 
     LaunchedEffect(cleanQuery) {
-        selectedDetailResult = null
         if (cleanQuery.length < 2) {
             onlineResults = emptyList()
             isFetchingOnline = false
@@ -277,12 +451,25 @@ fun DesktopGlobalSearchOverlay(
         }
     }
 
+    val isDefaultUnfiltered =
+        availabilityFilter == SearchAvailabilityFilter.ALL &&
+        mediaTypeFilter == SearchMediaTypeFilter.ALL_TYPES &&
+        watchlistFilter == SearchWatchlistFilter.ANY_STATUS &&
+        sortOption == SearchSortOption.RELEVANCE
+
+    val prefersSeriesByQuery = remember(cleanQuery) {
+        Regex("(?i)\\b(series|shows?|tv|webseries)\\b")
+            .containsMatchIn(cleanQuery.trim().lowercase())
+    }
+
     val filteredAndSortedResults = remember(
         mergedResults,
         availabilityFilter,
         mediaTypeFilter,
         watchlistFilter,
         sortOption,
+        isDefaultUnfiltered,
+        prefersSeriesByQuery,
         watchlistRevision,
         historyRevision,
         userEmail
@@ -318,318 +505,242 @@ fun DesktopGlobalSearchOverlay(
             true
         }
 
-        when (sortOption) {
-            SearchSortOption.RELEVANCE -> filtered
-            SearchSortOption.TITLE_AZ -> filtered.sortedWith(
-                compareBy<GlobalSearchResult> { it.title.lowercase() }
-                    .thenByDescending { it.isInDrive }
-                    .thenByDescending { it.relevanceScore }
-            )
-            SearchSortOption.YEAR_NEWEST -> filtered.sortedWith(
-                compareByDescending<GlobalSearchResult> { it.year.toIntOrNull() ?: 0 }
-                    .thenByDescending { it.isInDrive }
-                    .thenByDescending { it.relevanceScore }
-                    .thenBy { it.title.lowercase() }
-            )
+        if (isDefaultUnfiltered) {
+            val inDrive = filtered
+                .filter { it.isInDrive }
+                .sortedWith(
+                    compareByDescending<GlobalSearchResult> { it.relevanceScore }
+                        .thenBy { it.title.lowercase() }
+                )
+            val boostedMediaType = if (prefersSeriesByQuery) {
+                SearchMediaType.TV_SERIES
+            } else {
+                SearchMediaType.MOVIE
+            }
+            val notInDrive = filtered
+                .filterNot { it.isInDrive }
+                .sortedWith(
+                    compareByDescending<GlobalSearchResult> { result ->
+                        result.relevanceScore + if (result.mediaType == boostedMediaType) 110 else 0
+                    }
+                        .thenByDescending { it.voteCount }
+                        .thenByDescending { it.popularity }
+                        .thenByDescending { it.rating }
+                        .thenBy { it.title.lowercase() }
+                )
+            inDrive + notInDrive
+        } else {
+            when (sortOption) {
+                SearchSortOption.RELEVANCE -> filtered.sortedWith(
+                    compareByDescending<GlobalSearchResult> { it.isInDrive }
+                        .thenByDescending { it.relevanceScore }
+                        .thenByDescending { it.voteCount }
+                        .thenByDescending { it.popularity }
+                        .thenByDescending { it.rating }
+                        .thenBy { it.title.lowercase() }
+                )
+                SearchSortOption.TITLE_AZ -> filtered.sortedWith(
+                    compareBy<GlobalSearchResult> { it.title.lowercase() }
+                        .thenByDescending { it.isInDrive }
+                        .thenByDescending { it.relevanceScore }
+                )
+                SearchSortOption.YEAR_NEWEST -> filtered.sortedWith(
+                    compareByDescending<GlobalSearchResult> { it.year.toIntOrNull() ?: 0 }
+                        .thenByDescending { it.isInDrive }
+                        .thenByDescending { it.relevanceScore }
+                        .thenBy { it.title.lowercase() }
+                )
+            }
         }
-    }
-
-    val recentSearches = remember(userEmail, recentSearchesRevision) {
-        DesktopSearchHistoryManager.getRecentSearches(userEmail)
     }
 
     val hasActiveFilters = availabilityFilter != SearchAvailabilityFilter.ALL ||
         mediaTypeFilter != SearchMediaTypeFilter.ALL_TYPES ||
         watchlistFilter != SearchWatchlistFilter.ANY_STATUS
 
-    // Full-Page Workspace Canvas anchored below top bar (64.dp)
-    Box(
-        modifier = modifier
-            .fillMaxSize()
-            .padding(top = 64.dp)
-            .background(ObsidianCanvas)
-    ) {
-        Surface(
-            color = ObsidianCanvas,
-            modifier = Modifier.fillMaxSize()
-        ) {
-            if (cleanQuery.isBlank()) {
-                RecentSearchesPanel(
-                    entries = recentSearches,
-                    onClickEntry = { entry ->
-                        onSelectRecentQuery(entry.query)
-                    },
-                    onRemoveEntry = { entry ->
-                        DesktopSearchHistoryManager.removeSearchQuery(userEmail, entry.query)
-                    },
-                    onClearAll = {
-                        DesktopSearchHistoryManager.clearRecentSearches(userEmail)
-                    },
-                    onDismiss = onDismiss
+    Column(modifier = modifier.background(ObsidianCanvas)) {
+        // Full-width Filter & Sort Chip Strips
+        SearchFilterAndSortHeader(
+            availabilityFilter = availabilityFilter,
+            onSelectAvailability = { availabilityFilter = it },
+            mediaTypeFilter = mediaTypeFilter,
+            onSelectMediaType = { mediaTypeFilter = it },
+            watchlistFilter = watchlistFilter,
+            onSelectWatchlist = { watchlistFilter = it },
+            sortOption = sortOption,
+            onSelectSort = { sortOption = it },
+            resultCount = filteredAndSortedResults.size,
+            isFetchingOnline = isFetchingOnline,
+            onDismiss = onDismiss
+        )
+
+        HorizontalDivider(color = Color(0xFF161B26), thickness = 1.dp)
+
+        // Non-blocking inline remote search status bar (never hides 0 ms local Drive results)
+        if (isFetchingOnline) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(ObsidianOverlaySurface)
+                    .padding(horizontal = 28.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(13.dp),
+                    strokeWidth = 1.8.dp,
+                    color = IceBlueIcon
                 )
-            } else if (!isQuerySearchable) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .padding(horizontal = 28.dp, vertical = 64.dp),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Column(
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                Text(
+                    text = "Searching IMDb & external catalogs...",
+                    color = SlateSecondary,
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.Medium
+                )
+            }
+            HorizontalDivider(color = Color(0xFF171C28), thickness = 1.dp)
+        }
+
+        // Responsive Adaptive Portrait Poster Card Grid
+        val inDriveResults = remember(filteredAndSortedResults) {
+            filteredAndSortedResults.filter { it.isInDrive }
+        }
+        val cloudResults = remember(filteredAndSortedResults) {
+            filteredAndSortedResults.filter { !it.isInDrive }
+        }
+
+        if (filteredAndSortedResults.isEmpty()) {
+            SearchEmptyState(
+                cleanQuery = cleanQuery,
+                isFetchingOnline = isFetchingOnline,
+                hasActiveFilters = hasActiveFilters,
+                mergedResultsNotEmpty = mergedResults.isNotEmpty(),
+                onResetFilters = {
+                    availabilityFilter = SearchAvailabilityFilter.ALL
+                    mediaTypeFilter = SearchMediaTypeFilter.ALL_TYPES
+                    watchlistFilter = SearchWatchlistFilter.ANY_STATUS
+                    sortOption = SearchSortOption.RELEVANCE
+                }
+            )
+        } else {
+            LazyVerticalGrid(
+                columns = GridCells.Adaptive(minSize = 192.dp),
+                horizontalArrangement = Arrangement.spacedBy(20.dp),
+                verticalArrangement = Arrangement.spacedBy(26.dp),
+                contentPadding = PaddingValues(top = 8.dp, bottom = 36.dp),
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(horizontal = 28.dp)
+            ) {
+                // -------------------------------------------------------------
+                // SECTION 1: IN DRIVE MEDIA (Available for instant Drive streaming)
+                // -------------------------------------------------------------
+                val showDriveSection = availabilityFilter == SearchAvailabilityFilter.ALL ||
+                    availabilityFilter == SearchAvailabilityFilter.IN_DRIVE
+
+                if (showDriveSection) {
+                    val driveCountLabel = if (inDriveResults.size == 1) "1 title" else "${inDriveResults.size} titles"
+                    item(
+                        key = "header_in_drive",
+                        span = { GridItemSpan(maxLineSpan) }
                     ) {
-                        Icon(
-                            imageVector = Icons.AutoMirrored.Rounded.ManageSearch,
-                            contentDescription = null,
-                            tint = SlateMuted,
-                            modifier = Modifier.size(36.dp)
-                        )
-                        Text(
-                            text = "Type at least 2 characters to search your Drive and online catalogs...",
-                            color = SlateSecondary,
-                            fontSize = 14.sp,
-                            fontWeight = FontWeight.Medium
+                        SearchSectionHeader(
+                            icon = Icons.Rounded.Folder,
+                            iconTint = Color(0xFF34D399),
+                            title = "In Drive Media",
+                            countText = driveCountLabel
                         )
                     }
-                }
-            } else {
-                Column(modifier = Modifier.fillMaxSize()) {
-                    // Full-width Filter & Sort Chip Strips
-                    SearchFilterAndSortHeader(
-                        availabilityFilter = availabilityFilter,
-                        onSelectAvailability = { availabilityFilter = it },
-                        mediaTypeFilter = mediaTypeFilter,
-                        onSelectMediaType = { mediaTypeFilter = it },
-                        watchlistFilter = watchlistFilter,
-                        onSelectWatchlist = { watchlistFilter = it },
-                        sortOption = sortOption,
-                        onSelectSort = { sortOption = it },
-                        resultCount = filteredAndSortedResults.size,
-                        isFetchingOnline = isFetchingOnline,
-                        onDismiss = onDismiss
-                    )
 
-                    HorizontalDivider(color = Color(0xFF161B26), thickness = 1.dp)
-
-                    // Non-blocking inline remote search status bar (never hides 0 ms local Drive results)
-                    if (isFetchingOnline) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .background(ObsidianOverlaySurface)
-                                .padding(horizontal = 28.dp, vertical = 8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp)
-                        ) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(13.dp),
-                                strokeWidth = 1.8.dp,
-                                color = IceBlueIcon
-                            )
-                            Text(
-                                text = "Searching IMDb & external catalogs...",
-                                color = SlateSecondary,
-                                fontSize = 11.5.sp,
-                                fontWeight = FontWeight.Medium
+                    if (inDriveResults.isNotEmpty()) {
+                        items(
+                            items = inDriveResults,
+                            key = { item -> "drive_${item.id}_${item.mediaType.name}" }
+                        ) { item ->
+                            SearchPortraitMediaCard(
+                                result = item,
+                                userEmail = userEmail,
+                                accessToken = accessToken,
+                                searchQuery = searchQuery,
+                                onCardClick = {
+                                    if (searchQuery.trim().isNotBlank()) {
+                                        DesktopSearchHistoryManager.recordSearchQuery(userEmail, searchQuery)
+                                    }
+                                    if (item.mediaType == SearchMediaType.EPISODE) {
+                                        val parent = item.parentSeriesItem ?: item.driveMediaItem
+                                        if (parent != null) onOpenDriveSeries(parent, item.episodeId)
+                                    } else {
+                                        onSelectResultForDetail(item)
+                                    }
+                                }
                             )
                         }
-                        HorizontalDivider(color = Color(0xFF171C28), thickness = 1.dp)
-                    }
-
-                    // Responsive Adaptive Portrait Poster Card Grid
-                    val inDriveResults = remember(filteredAndSortedResults) {
-                        filteredAndSortedResults.filter { it.isInDrive }
-                    }
-                    val cloudResults = remember(filteredAndSortedResults) {
-                        filteredAndSortedResults.filter { !it.isInDrive }
-                    }
-
-                    if (filteredAndSortedResults.isEmpty()) {
-                        SearchEmptyState(
-                            cleanQuery = cleanQuery,
-                            isFetchingOnline = isFetchingOnline,
-                            hasActiveFilters = hasActiveFilters,
-                            mergedResultsNotEmpty = mergedResults.isNotEmpty(),
-                            onResetFilters = {
-                                availabilityFilter = SearchAvailabilityFilter.ALL
-                                mediaTypeFilter = SearchMediaTypeFilter.ALL_TYPES
-                                watchlistFilter = SearchWatchlistFilter.ANY_STATUS
-                            }
-                        )
-                    } else {
-                        LazyVerticalGrid(
-                            columns = GridCells.Adaptive(minSize = 192.dp),
-                            horizontalArrangement = Arrangement.spacedBy(20.dp),
-                            verticalArrangement = Arrangement.spacedBy(26.dp),
-                            contentPadding = PaddingValues(top = 8.dp, bottom = 36.dp),
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .padding(horizontal = 28.dp)
+                    } else if (availabilityFilter == SearchAvailabilityFilter.ALL && cloudResults.isNotEmpty()) {
+                        item(
+                            key = "empty_drive_note",
+                            span = { GridItemSpan(maxLineSpan) }
                         ) {
-                            // -------------------------------------------------------------
-                            // SECTION 1: IN DRIVE MEDIA (Available for instant Drive streaming)
-                            // -------------------------------------------------------------
-                            val showDriveSection = availabilityFilter == SearchAvailabilityFilter.ALL ||
-                                availabilityFilter == SearchAvailabilityFilter.IN_DRIVE
+                            DriveEmptyInlineNote(cleanQuery = cleanQuery)
+                        }
+                    }
+                }
 
-                            if (showDriveSection) {
-                                val driveCountLabel = if (inDriveResults.size == 1) "1 title" else "${inDriveResults.size} titles"
-                                item(
-                                    key = "header_in_drive",
-                                    span = { GridItemSpan(maxLineSpan) }
-                                ) {
-                                    SearchSectionHeader(
-                                        icon = Icons.Rounded.Folder,
-                                        iconTint = Color(0xFF34D399),
-                                        title = "In Drive Media",
-                                        countText = driveCountLabel
-                                    )
-                                }
+                // -------------------------------------------------------------
+                // SECTION 2: SEARCHED FROM THE CLOUD (External TMDB / IMDb catalog)
+                // -------------------------------------------------------------
+                val showCloudSection = availabilityFilter == SearchAvailabilityFilter.ALL ||
+                    availabilityFilter == SearchAvailabilityFilter.NOT_IN_DRIVE
 
-                                if (inDriveResults.isNotEmpty()) {
-                                    items(
-                                        items = inDriveResults,
-                                        key = { item -> "drive_${item.id}_${item.mediaType.name}" }
-                                    ) { item ->
-                                        SearchPortraitMediaCard(
-                                            result = item,
-                                            userEmail = userEmail,
-                                            accessToken = accessToken,
-                                            searchQuery = searchQuery,
-                                            onCardClick = {
-                                                if (searchQuery.trim().isNotBlank()) {
-                                                    DesktopSearchHistoryManager.recordSearchQuery(userEmail, searchQuery)
-                                                }
-                                                if (item.mediaType == SearchMediaType.EPISODE) {
-                                                    val parent = item.parentSeriesItem ?: item.driveMediaItem
-                                                    if (parent != null) onOpenDriveSeries(parent, item.episodeId)
-                                                } else {
-                                                    selectedDetailResult = item
-                                                }
-                                            }
-                                        )
-                                    }
-                                } else if (availabilityFilter == SearchAvailabilityFilter.ALL && cloudResults.isNotEmpty()) {
-                                    item(
-                                        key = "empty_drive_note",
-                                        span = { GridItemSpan(maxLineSpan) }
-                                    ) {
-                                        DriveEmptyInlineNote(cleanQuery = cleanQuery)
-                                    }
-                                }
+                if (showCloudSection && (cloudResults.isNotEmpty() || availabilityFilter == SearchAvailabilityFilter.NOT_IN_DRIVE)) {
+                    if (showDriveSection) {
+                        item(
+                            key = "divider_between_sections",
+                            span = { GridItemSpan(maxLineSpan) }
+                        ) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(top = 12.dp, bottom = 2.dp)
+                            ) {
+                                HorizontalDivider(color = Color(0xFF1E2638), thickness = 1.dp)
                             }
+                        }
+                    }
 
-                            // -------------------------------------------------------------
-                            // SECTION 2: SEARCHED FROM THE CLOUD (External TMDB / IMDb catalog)
-                            // -------------------------------------------------------------
-                            val showCloudSection = availabilityFilter == SearchAvailabilityFilter.ALL ||
-                                availabilityFilter == SearchAvailabilityFilter.NOT_IN_DRIVE
+                    val cloudCountLabel = if (cloudResults.size == 1) "1 title" else "${cloudResults.size} titles"
+                    item(
+                        key = "header_cloud",
+                        span = { GridItemSpan(maxLineSpan) }
+                    ) {
+                        SearchSectionHeader(
+                            icon = Icons.Rounded.TravelExplore,
+                            iconTint = IceBlueText,
+                            title = "Searched from the Cloud",
+                            countText = cloudCountLabel
+                        )
+                    }
 
-                            if (showCloudSection && (cloudResults.isNotEmpty() || availabilityFilter == SearchAvailabilityFilter.NOT_IN_DRIVE)) {
-                                if (showDriveSection) {
-                                    item(
-                                        key = "divider_between_sections",
-                                        span = { GridItemSpan(maxLineSpan) }
-                                    ) {
-                                        Column(
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .padding(top = 12.dp, bottom = 2.dp)
-                                        ) {
-                                            HorizontalDivider(color = Color(0xFF1E2638), thickness = 1.dp)
-                                        }
+                    if (cloudResults.isNotEmpty()) {
+                        items(
+                            items = cloudResults,
+                            key = { item -> "cloud_${item.id}_${item.externalSource}_${item.mediaType.name}" }
+                        ) { item ->
+                            SearchPortraitMediaCard(
+                                result = item,
+                                userEmail = userEmail,
+                                accessToken = accessToken,
+                                searchQuery = searchQuery,
+                                onCardClick = {
+                                    if (searchQuery.trim().isNotBlank()) {
+                                        DesktopSearchHistoryManager.recordSearchQuery(userEmail, searchQuery)
                                     }
+                                    onSelectResultForDetail(item)
                                 }
-
-                                val cloudCountLabel = if (cloudResults.size == 1) "1 title" else "${cloudResults.size} titles"
-                                item(
-                                    key = "header_cloud",
-                                    span = { GridItemSpan(maxLineSpan) }
-                                ) {
-                                    SearchSectionHeader(
-                                        icon = Icons.Rounded.TravelExplore,
-                                        iconTint = IceBlueText,
-                                        title = "Searched from the Cloud",
-                                        countText = cloudCountLabel
-                                    )
-                                }
-
-                                if (cloudResults.isNotEmpty()) {
-                                    items(
-                                        items = cloudResults,
-                                        key = { item -> "cloud_${item.id}_${item.externalSource}_${item.mediaType.name}" }
-                                    ) { item ->
-                                        SearchPortraitMediaCard(
-                                            result = item,
-                                            userEmail = userEmail,
-                                            accessToken = accessToken,
-                                            searchQuery = searchQuery,
-                                            onCardClick = {
-                                                if (searchQuery.trim().isNotBlank()) {
-                                                    DesktopSearchHistoryManager.recordSearchQuery(userEmail, searchQuery)
-                                                }
-                                                selectedDetailResult = item
-                                            }
-                                        )
-                                    }
-                                }
-                            }
+                            )
                         }
                     }
                 }
             }
-        }
-
-        // Full-Bleed IMDb-Layout Detail View inside the Search Workspace
-        selectedDetailResult?.let { detailItem ->
-            ImdbStyleTitleDetailScreen(
-                result = detailItem,
-                searchQuery = searchQuery,
-                userEmail = userEmail,
-                accessToken = accessToken,
-                onCloseDetail = { selectedDetailResult = null },
-                onPlayMovie = { mediaItem ->
-                    selectedDetailResult = null
-                    onOpenDriveMovie(mediaItem)
-                },
-                onOpenSeries = { seriesItem ->
-                    selectedDetailResult = null
-                    onOpenDriveSeries(seriesItem, null)
-                },
-                onSelectRelatedTitle = { related ->
-                    val onlineCandidate = GlobalSearchResult(
-                        id = "tmdb_${if (related.isSeries) "tv" else "movie"}_${related.tmdbId}",
-                        title = related.title,
-                        mediaType = if (related.isSeries) SearchMediaType.TV_SERIES else SearchMediaType.MOVIE,
-                        isInDrive = false,
-                        year = related.year,
-                        rating = related.rating,
-                        posterUrl = related.posterUrl,
-                        fallbackPosterUrl = related.fallbackPosterUrl.ifBlank { null },
-                        imdbId = related.imdbId,
-                        externalSource = "TMDb",
-                        externalId = "tmdb_${if (related.isSeries) "tv" else "movie"}_${related.tmdbId}"
-                    )
-                    val localHits = DesktopGlobalSearchEngine.searchLocalDriveCatalog(
-                        query = related.title,
-                        userEmail = userEmail,
-                        movies = movies,
-                        series = series
-                    )
-                    val confirmedLocalHits = localHits.filter { localCandidate ->
-                        DesktopDriveCatalogMatcher.matchesDriveItem(localCandidate, onlineCandidate)
-                    }
-                    val resolved = if (confirmedLocalHits.isNotEmpty()) {
-                        DesktopDriveCatalogMatcher.mergeAndDeduplicate(
-                            localResults = confirmedLocalHits,
-                            onlineResults = listOf(onlineCandidate)
-                        ).firstOrNull { it.isInDrive } ?: onlineCandidate
-                    } else {
-                        onlineCandidate
-                    }
-                    selectedDetailResult = resolved
-                }
-            )
         }
     }
 }
@@ -754,227 +865,10 @@ private fun SearchEmptyState(
 }
 
 // -----------------------------------------------------------------------------
-// RECENT SEARCHES PANEL (BLANK INPUT STATE)
+// COMPACT FILTERS TRIGGER & POPOVER MENU
 // -----------------------------------------------------------------------------
 
-@Composable
-private fun RecentSearchesPanel(
-    entries: List<RecentSearchEntry>,
-    onClickEntry: (RecentSearchEntry) -> Unit,
-    onRemoveEntry: (RecentSearchEntry) -> Unit,
-    onClearAll: () -> Unit,
-    onDismiss: () -> Unit = {}
-) {
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .padding(horizontal = 28.dp, vertical = 20.dp)
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .widthIn(max = 840.dp)
-        ) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 4.dp, vertical = 4.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.History,
-                        contentDescription = null,
-                        tint = IceBlueText,
-                        modifier = Modifier.size(16.dp)
-                    )
-                    Text(
-                        text = "RECENT SEARCHES",
-                        color = SlateSecondary,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Bold,
-                        letterSpacing = 1.1.sp
-                    )
-                }
-
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    if (entries.isNotEmpty()) {
-                        val clearInteraction = remember { MutableInteractionSource() }
-                        val clearHovered by clearInteraction.collectIsHoveredAsState()
-                        Text(
-                            text = "Clear All",
-                            color = if (clearHovered) TextPrimary else SlateSecondary,
-                            fontSize = 11.5.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(6.dp))
-                                .background(if (clearHovered) ObsidianElevated else Color.Transparent)
-                                .clickable(
-                                    interactionSource = clearInteraction,
-                                    indication = null,
-                                    onClick = onClearAll
-                                )
-                                .pointerHoverIcon(PointerIcon.Hand)
-                                .padding(horizontal = 8.dp, vertical = 4.dp)
-                        )
-                    }
-
-                    Box(
-                        modifier = Modifier
-                            .size(28.dp)
-                            .clip(CircleShape)
-                            .background(ObsidianElevated)
-                            .border(1.dp, ObsidianBorder, CircleShape)
-                            .clickable { onDismiss() }
-                            .pointerHoverIcon(PointerIcon.Hand),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Close,
-                            contentDescription = "Close search",
-                            tint = SlateMuted,
-                            modifier = Modifier.size(14.dp)
-                        )
-                    }
-                }
-            }
-
-            HorizontalDivider(
-                color = Color(0xFF1B2130),
-                thickness = 1.dp,
-                modifier = Modifier.padding(top = 8.dp, bottom = 6.dp)
-            )
-
-            if (entries.isEmpty()) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 24.dp, vertical = 44.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.AutoMirrored.Rounded.ManageSearch,
-                        contentDescription = null,
-                        tint = SlateMuted,
-                        modifier = Modifier.size(32.dp)
-                    )
-                    Text(
-                        text = "No recent searches yet",
-                        color = SlateSecondary,
-                        fontSize = 13.5.sp,
-                        fontWeight = FontWeight.Medium
-                    )
-                    Text(
-                        text = "Search your Google Drive library or external TMDB/IMDb catalogs",
-                        color = SlateMuted,
-                        fontSize = 12.sp
-                    )
-                }
-            } else {
-                LazyColumn(
-                    modifier = Modifier.fillMaxWidth(),
-                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 4.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp)
-                ) {
-                    items(
-                        items = entries,
-                        key = { "recent_${it.query.lowercase()}_${it.timestamp}" }
-                    ) { entry ->
-                        RecentSearchRow(
-                            entry = entry,
-                            onClick = { onClickEntry(entry) },
-                            onRemove = { onRemoveEntry(entry) }
-                        )
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun RecentSearchRow(
-    entry: RecentSearchEntry,
-    onClick: () -> Unit,
-    onRemove: () -> Unit
-) {
-    val rowInteraction = remember { MutableInteractionSource() }
-    val rowHovered by rowInteraction.collectIsHoveredAsState()
-
-    val removeInteraction = remember { MutableInteractionSource() }
-    val removeHovered by removeInteraction.collectIsHoveredAsState()
-
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(8.dp))
-            .background(if (rowHovered) ObsidianElevated else Color.Transparent)
-            .clickable(
-                interactionSource = rowInteraction,
-                indication = null,
-                onClick = onClick
-            )
-            .pointerHoverIcon(PointerIcon.Hand)
-            .padding(horizontal = 10.dp, vertical = 9.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.SpaceBetween
-    ) {
-        Row(
-            modifier = Modifier.weight(1f),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp)
-        ) {
-            Icon(
-                imageVector = Icons.Rounded.History,
-                contentDescription = null,
-                tint = if (rowHovered) IceBlueText else SlateMuted,
-                modifier = Modifier.size(16.dp)
-            )
-            Text(
-                text = entry.query,
-                color = if (rowHovered) TextPrimary else TextBody,
-                fontSize = 13.sp,
-                fontWeight = if (rowHovered) FontWeight.SemiBold else FontWeight.Normal,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
-        }
-
-        Box(
-            modifier = Modifier
-                .size(26.dp)
-                .clip(CircleShape)
-                .background(if (removeHovered) Color(0xFF283144) else Color.Transparent)
-                .clickable(
-                    interactionSource = removeInteraction,
-                    indication = null,
-                    onClick = onRemove
-                )
-                .pointerHoverIcon(PointerIcon.Hand),
-            contentAlignment = Alignment.Center
-        ) {
-            Icon(
-                imageVector = Icons.Rounded.Close,
-                contentDescription = "Remove recent search",
-                tint = if (removeHovered) TextPrimary else SlateMuted,
-                modifier = Modifier.size(14.dp)
-            )
-        }
-    }
-}
-
-// -----------------------------------------------------------------------------
-// FILTER & SORT CHIP STRIPS
-// -----------------------------------------------------------------------------
-
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun SearchFilterAndSortHeader(
     availabilityFilter: SearchAvailabilityFilter,
@@ -989,109 +883,261 @@ private fun SearchFilterAndSortHeader(
     isFetchingOnline: Boolean,
     onDismiss: () -> Unit = {}
 ) {
-    Column(
+    var isFilterMenuOpen by remember { mutableStateOf(false) }
+
+    val activeFilterCount = listOf(
+        availabilityFilter != SearchAvailabilityFilter.ALL,
+        mediaTypeFilter != SearchMediaTypeFilter.ALL_TYPES,
+        watchlistFilter != SearchWatchlistFilter.ANY_STATUS,
+        sortOption != SearchSortOption.RELEVANCE
+    ).count { it }
+
+    val arrowRotation by animateFloatAsState(
+        targetValue = if (isFilterMenuOpen) 180f else 0f,
+        animationSpec = tween(160),
+        label = "FiltersArrowRotation"
+    )
+
+    Row(
         modifier = Modifier
             .fillMaxWidth()
             .background(ClotubeStudioTokens.VoidCanvas)
             .padding(horizontal = 28.dp, vertical = 10.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp)
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.End
     ) {
-        // Row 1: Availability + Media Type + Result Count + Close
         Row(
-            modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            Row(
-                modifier = Modifier
-                    .weight(1f)
-                    .horizontalScroll(rememberScrollState()),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(7.dp)
-            ) {
-                SearchAvailabilityFilter.entries.forEach { option ->
-                    CompactFilterChip(
-                        label = option.label,
-                        selected = availabilityFilter == option,
-                        onClick = { onSelectAvailability(option) }
-                    )
-                }
+            // Filters Menu Trigger + Anchored Popover
+            Box {
+                val triggerInteraction = remember { MutableInteractionSource() }
+                val triggerHovered by triggerInteraction.collectIsHoveredAsState()
+                val isTriggerHighlighted = isFilterMenuOpen || activeFilterCount > 0
 
-                FilterStripDivider()
-
-                SearchMediaTypeFilter.entries.forEach { option ->
-                    CompactFilterChip(
-                        label = option.label,
-                        selected = mediaTypeFilter == option,
-                        onClick = { onSelectMediaType(option) }
-                    )
-                }
-            }
-
-            Spacer(modifier = Modifier.width(12.dp))
-
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                Text(
-                    text = if (isFetchingOnline && resultCount == 0) "..." else "$resultCount found",
-                    color = ClotubeStudioTokens.TextMuted,
-                    fontSize = 11.5.sp,
-                    fontWeight = FontWeight.Medium,
-                    style = ClotubeStudioTokens.TabularNumericStyle
-                )
-
-                Box(
+                Surface(
+                    shape = RoundedCornerShape(20.dp),
+                    color = when {
+                        isTriggerHighlighted -> ClotubeStudioTokens.ElevatedHover
+                        triggerHovered -> ClotubeStudioTokens.ElevatedHover
+                        else -> ClotubeStudioTokens.ElevatedSurface
+                    },
+                    border = BorderStroke(
+                        width = 1.dp,
+                        color = if (isTriggerHighlighted) {
+                            ClotubeStudioTokens.CinemaCobalt.copy(alpha = 0.55f)
+                        } else {
+                            ClotubeStudioTokens.HairlineDivider
+                        }
+                    ),
                     modifier = Modifier
-                        .size(24.dp)
-                        .clip(CircleShape)
-                        .background(Color(0xFF12151E))
-                        .border(1.dp, Color(0xFF1E2433), CircleShape)
-                        .clickable { onDismiss() }
-                        .pointerHoverIcon(PointerIcon.Hand),
-                    contentAlignment = Alignment.Center
+                        .height(32.dp)
+                        .clip(RoundedCornerShape(20.dp))
+                        .clickable(
+                            interactionSource = triggerInteraction,
+                            indication = null
+                        ) { isFilterMenuOpen = !isFilterMenuOpen }
+                        .pointerHoverIcon(PointerIcon.Hand)
                 ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Close,
-                        contentDescription = "Close search",
-                        tint = Color(0xFF94A3B8),
-                        modifier = Modifier.size(13.dp)
-                    )
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Tune,
+                            contentDescription = "Filters",
+                            tint = if (activeFilterCount > 0) {
+                                ClotubeStudioTokens.CinemaCobalt
+                            } else {
+                                ClotubeStudioTokens.TextSecondary
+                            },
+                            modifier = Modifier.size(14.dp)
+                        )
+                        Text(
+                            text = "Filters",
+                            color = Color.White,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        if (activeFilterCount > 0) {
+                            Box(
+                                modifier = Modifier
+                                    .clip(CircleShape)
+                                    .background(ClotubeStudioTokens.CinemaCobalt)
+                                    .padding(horizontal = 5.dp, vertical = 1.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = "$activeFilterCount",
+                                    color = Color(0xFF07090E),
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    style = ClotubeStudioTokens.TabularNumericStyle
+                                )
+                            }
+                        }
+                        Icon(
+                            imageVector = Icons.Rounded.KeyboardArrowDown,
+                            contentDescription = null,
+                            tint = ClotubeStudioTokens.TextSecondary,
+                            modifier = Modifier
+                                .size(15.dp)
+                                .graphicsLayer { rotationZ = arrowRotation }
+                        )
+                    }
+                }
+
+                if (isFilterMenuOpen) {
+                    val offsetY = with(LocalDensity.current) { 38.dp.roundToPx() }
+                    Popup(
+                        alignment = Alignment.TopEnd,
+                        offset = IntOffset(x = 0, y = offsetY),
+                        onDismissRequest = { isFilterMenuOpen = false },
+                        properties = PopupProperties(focusable = true)
+                    ) {
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = ClotubeStudioTokens.ElevatedSurface,
+                            border = BorderStroke(1.dp, ClotubeStudioTokens.HairlineDivider),
+                            shadowElevation = 20.dp,
+                            modifier = Modifier.width(330.dp)
+                        ) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(16.dp),
+                                verticalArrangement = Arrangement.spacedBy(14.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = "Filters & Sort",
+                                        color = Color.White,
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                    if (activeFilterCount > 0) {
+                                        Text(
+                                            text = "Reset",
+                                            color = ClotubeStudioTokens.CinemaCobalt,
+                                            fontSize = 11.5.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(5.dp))
+                                                .clickable {
+                                                    onSelectAvailability(SearchAvailabilityFilter.ALL)
+                                                    onSelectMediaType(SearchMediaTypeFilter.ALL_TYPES)
+                                                    onSelectWatchlist(SearchWatchlistFilter.ANY_STATUS)
+                                                    onSelectSort(SearchSortOption.RELEVANCE)
+                                                }
+                                                .pointerHoverIcon(PointerIcon.Hand)
+                                                .padding(horizontal = 6.dp, vertical = 2.dp)
+                                        )
+                                    }
+                                }
+
+                                HorizontalDivider(
+                                    color = ClotubeStudioTokens.HairlineDivider,
+                                    thickness = 1.dp
+                                )
+
+                                FilterMenuSection(
+                                    title = "AVAILABILITY",
+                                    options = SearchAvailabilityFilter.entries,
+                                    selected = availabilityFilter,
+                                    labelOf = { it.label },
+                                    onSelect = onSelectAvailability
+                                )
+
+                                FilterMenuSection(
+                                    title = "MEDIA TYPE",
+                                    options = SearchMediaTypeFilter.entries,
+                                    selected = mediaTypeFilter,
+                                    labelOf = { it.label },
+                                    onSelect = onSelectMediaType
+                                )
+
+                                FilterMenuSection(
+                                    title = "WATCHLIST STATUS",
+                                    options = SearchWatchlistFilter.entries,
+                                    selected = watchlistFilter,
+                                    labelOf = { it.label },
+                                    onSelect = onSelectWatchlist
+                                )
+
+                                FilterMenuSection(
+                                    title = "SORT BY",
+                                    options = SearchSortOption.entries,
+                                    selected = sortOption,
+                                    labelOf = { it.label },
+                                    onSelect = onSelectSort
+                                )
+                            }
+                        }
+                    }
                 }
             }
-        }
 
-        // Row 2: Watchlist Status + Sort
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .horizontalScroll(rememberScrollState()),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(7.dp)
-        ) {
-            SearchWatchlistFilter.entries.forEach { option ->
-                CompactFilterChip(
-                    label = option.label,
-                    selected = watchlistFilter == option,
-                    onClick = { onSelectWatchlist(option) }
-                )
-            }
-
-            FilterStripDivider()
-
-            Icon(
-                imageVector = Icons.AutoMirrored.Rounded.Sort,
-                contentDescription = "Sort",
-                tint = Color(0xFF64748B),
-                modifier = Modifier.size(15.dp)
+            Text(
+                text = if (isFetchingOnline && resultCount == 0) "..." else "$resultCount found",
+                color = ClotubeStudioTokens.TextMuted,
+                fontSize = 11.5.sp,
+                fontWeight = FontWeight.Medium,
+                style = ClotubeStudioTokens.TabularNumericStyle
             )
 
-            SearchSortOption.entries.forEach { option ->
-                CompactFilterChip(
-                    label = option.label,
-                    selected = sortOption == option,
-                    onClick = { onSelectSort(option) }
+            Box(
+                modifier = Modifier
+                    .size(24.dp)
+                    .clip(CircleShape)
+                    .background(Color(0xFF12151E))
+                    .border(1.dp, Color(0xFF1E2433), CircleShape)
+                    .clickable { onDismiss() }
+                    .pointerHoverIcon(PointerIcon.Hand),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Close,
+                    contentDescription = "Close search",
+                    tint = Color(0xFF94A3B8),
+                    modifier = Modifier.size(13.dp)
+                )
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun <T> FilterMenuSection(
+    title: String,
+    options: List<T>,
+    selected: T,
+    labelOf: (T) -> String,
+    onSelect: (T) -> Unit
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text(
+            text = title,
+            color = ClotubeStudioTokens.TextMuted,
+            fontSize = 10.5.sp,
+            fontWeight = FontWeight.Bold,
+            letterSpacing = 0.8.sp
+        )
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            options.forEach { option ->
+                FilterMenuOptionPill(
+                    label = labelOf(option),
+                    selected = option == selected,
+                    onClick = { onSelect(option) }
                 )
             }
         }
@@ -1099,18 +1145,7 @@ private fun SearchFilterAndSortHeader(
 }
 
 @Composable
-private fun FilterStripDivider() {
-    Box(
-        modifier = Modifier
-            .padding(horizontal = 4.dp)
-            .width(1.dp)
-            .height(18.dp)
-            .background(Color(0xFF1E2433))
-    )
-}
-
-@Composable
-private fun CompactFilterChip(
+private fun FilterMenuOptionPill(
     label: String,
     selected: Boolean,
     onClick: () -> Unit
@@ -1120,40 +1155,29 @@ private fun CompactFilterChip(
 
     val bgColor by animateColorAsState(
         targetValue = when {
-            selected -> Color(0xFFE2E8F0)
-            hovered -> Color(0xFF171C28)
-            else -> Color(0xFF12151E)
+            selected -> ClotubeStudioTokens.StudioWhite
+            hovered -> ClotubeStudioTokens.ElevatedHover
+            else -> Color(0xFF0A0D14)
         },
         animationSpec = tween(140),
-        label = "FilterChipBg"
-    )
-
-    val borderColor by animateColorAsState(
-        targetValue = when {
-            selected -> Color(0xFFE2E8F0)
-            hovered -> Color(0xFF2C354A)
-            else -> Color(0xFF1E2433)
-        },
-        animationSpec = tween(140),
-        label = "FilterChipBorder"
+        label = "FilterMenuPillBg"
     )
 
     val textColor by animateColorAsState(
         targetValue = when {
-            selected -> Color(0xFF090A0F)
-            hovered -> Color(0xFFE2E8F0)
-            else -> Color(0xFF94A3B8)
+            selected -> ClotubeStudioTokens.StudioWhiteInk
+            hovered -> ClotubeStudioTokens.TextPrimary
+            else -> ClotubeStudioTokens.TextSecondary
         },
         animationSpec = tween(140),
-        label = "FilterChipText"
+        label = "FilterMenuPillText"
     )
 
     Surface(
-        shape = RoundedCornerShape(20.dp),
+        shape = RoundedCornerShape(18.dp),
         color = bgColor,
-        border = BorderStroke(1.dp, borderColor),
         modifier = Modifier
-            .clip(RoundedCornerShape(20.dp))
+            .clip(RoundedCornerShape(18.dp))
             .clickable(
                 interactionSource = interaction,
                 indication = null,
@@ -1166,7 +1190,7 @@ private fun CompactFilterChip(
             color = textColor,
             fontSize = 11.5.sp,
             fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-            modifier = Modifier.padding(horizontal = 13.dp, vertical = 6.dp)
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
         )
     }
 }
@@ -1188,13 +1212,29 @@ private fun resolveEffectiveWatchlistStatus(
         item.episodeId ?: item.driveMediaItem?.id
     } else {
         item.driveMediaItem?.id ?: item.id
-    }
+    }?.trim()?.takeIf { it.isNotBlank() && !DesktopWatchlistManager.isExternalCanonicalId(it) }
+        ?: return null
+    val resolvedYear = item.year.ifBlank { item.driveMediaItem?.releaseYear.orEmpty() }
+    val resolvedExternalId = item.imdbId.ifBlank { item.externalId }.ifBlank { null }
     val parentTitle = item.parentSeriesItem?.title.orEmpty()
     val parentDriveId = item.parentSeriesItem?.id
+    val parentYear = item.year.ifBlank { item.parentSeriesItem?.releaseYear.orEmpty() }
     val isExplicitlyRemoved =
-        DesktopWatchlistManager.isExplicitlyRemovedFromWatchlist(userEmail, item.title, mediaId) ||
-        (parentTitle.isNotBlank() && DesktopWatchlistManager.isExplicitlyRemovedFromWatchlist(userEmail, parentTitle, parentDriveId))
-    return if (!isExplicitlyRemoved && !mediaId.isNullOrBlank() && DesktopWatchHistoryManager.isMediaWatched(userEmail, mediaId)) {
+        DesktopWatchlistManager.isExplicitlyRemovedFromWatchlist(
+            email = userEmail,
+            title = item.title,
+            driveId = mediaId,
+            year = resolvedYear,
+            externalId = resolvedExternalId
+        ) ||
+        (parentTitle.isNotBlank() && DesktopWatchlistManager.isExplicitlyRemovedFromWatchlist(
+            email = userEmail,
+            title = parentTitle,
+            driveId = parentDriveId,
+            year = parentYear,
+            externalId = resolvedExternalId
+        ))
+    return if (!isExplicitlyRemoved && DesktopWatchHistoryManager.isEpisodeWatched(userEmail, mediaId)) {
         WatchlistStatus.WATCHED
     } else {
         null
@@ -1202,13 +1242,16 @@ private fun resolveEffectiveWatchlistStatus(
 }
 
 @Composable
-private fun SearchPortraitMediaCard(
+fun SearchPortraitMediaCard(
     result: GlobalSearchResult,
     userEmail: String,
     accessToken: String,
     searchQuery: String,
     onCardClick: () -> Unit
 ) {
+    val posterTransitionState = LocalPosterTransitionState.current
+    var posterBounds by remember { mutableStateOf<Rect?>(null) }
+
     val cardInteraction = remember { MutableInteractionSource() }
     val isHovered by cardInteraction.collectIsHoveredAsState()
     val isPressed by cardInteraction.collectIsPressedAsState()
@@ -1245,12 +1288,16 @@ private fun SearchPortraitMediaCard(
         result.mediaType == SearchMediaType.EPISODE &&
         result.posterUrl.isNotBlank() &&
         (knownDrivePosterUrl == null || result.posterUrl != knownDrivePosterUrl)
+    val candidatePosters = result.candidatePosterUrls.filter {
+        it.isNotBlank() && (it != result.backdropUrl || it == knownDrivePosterUrl || isDriveEpisodePoster)
+    }
     val distinctResultPoster = result.posterUrl.takeIf {
         it.isNotBlank() && (it != result.backdropUrl || it == knownDrivePosterUrl || isDriveEpisodePoster)
-    }
+    } ?: candidatePosters.firstOrNull()
     val distinctResultFallback = result.fallbackPosterUrl?.takeIf {
-        it.isNotBlank() && (it != result.backdropUrl || it == knownDrivePosterUrl || isDriveEpisodePoster)
-    }
+        it.isNotBlank() && (it != result.backdropUrl || it == knownDrivePosterUrl || isDriveEpisodePoster) &&
+            it != distinctResultPoster
+    } ?: candidatePosters.firstOrNull { it != distinctResultPoster }
 
     // Bulletproof On-Card Poster Backfill when neither posterUrl nor fallbackPosterUrl is usable
     var backfilledPair by remember(result.id, result.title) { mutableStateOf<PosterPair?>(null) }
@@ -1324,6 +1371,9 @@ private fun SearchPortraitMediaCard(
     val savedStatus = remember(
         result.id,
         result.externalId,
+        result.imdbId,
+        result.year,
+        result.isInDrive,
         result.matchedProviderIds,
         result.title,
         watchlistRevision,
@@ -1334,6 +1384,9 @@ private fun SearchPortraitMediaCard(
     val currentStatus = remember(
         result.id,
         result.externalId,
+        result.imdbId,
+        result.year,
+        result.isInDrive,
         result.matchedProviderIds,
         result.title,
         savedStatus,
@@ -1357,7 +1410,15 @@ private fun SearchPortraitMediaCard(
                 .clickable(
                     interactionSource = cardInteraction,
                     indication = null,
-                    onClick = onCardClick
+                    onClick = {
+                        posterTransitionState?.launchFrom(
+                            mediaId = result.id,
+                            bounds = posterBounds,
+                            posterUrl = effectivePrimaryUrl,
+                            fallbackPosterUrl = effectiveFallbackUrl
+                        )
+                        onCardClick()
+                    }
                 )
                 .pointerHoverIcon(PointerIcon.Hand)
         ) {
@@ -1366,6 +1427,7 @@ private fun SearchPortraitMediaCard(
                 modifier = Modifier
                     .fillMaxWidth()
                     .aspectRatio(2f / 3f)
+                    .trackPosterBounds { posterBounds = it }
                     .graphicsLayer {
                         scaleX = scale
                         scaleY = scale
@@ -1947,6 +2009,7 @@ fun ImdbStyleTitleDetailScreen(
     onPlayMovie: (DesktopMediaItem) -> Unit,
     onOpenSeries: (DesktopMediaItem) -> Unit,
     onSelectRelatedTitle: (ImdbRelatedTitle) -> Unit = {},
+    onTrailerFullscreenChanged: (Boolean) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val scrollState = rememberScrollState()
@@ -1967,7 +2030,10 @@ fun ImdbStyleTitleDetailScreen(
         when {
             result.externalId.startsWith("tmdb_movie_") || result.externalId.startsWith("tmdb_tv_") ->
                 result.externalId.substringAfterLast('_').toLongOrNull()
-            else -> null
+            else -> result.matchedProviderIds
+                .firstOrNull { it.startsWith("tmdb_movie_") || it.startsWith("tmdb_tv_") }
+                ?.substringAfterLast('_')
+                ?.toLongOrNull()
         }
     }
 
@@ -2021,6 +2087,9 @@ fun ImdbStyleTitleDetailScreen(
     val savedStatus = remember(
         result.id,
         result.externalId,
+        result.imdbId,
+        result.year,
+        result.isInDrive,
         result.matchedProviderIds,
         result.title,
         watchlistRevision,
@@ -2031,6 +2100,9 @@ fun ImdbStyleTitleDetailScreen(
     val currentStatus = remember(
         result.id,
         result.externalId,
+        result.imdbId,
+        result.year,
+        result.isInDrive,
         result.matchedProviderIds,
         result.title,
         savedStatus,
@@ -2074,14 +2146,200 @@ fun ImdbStyleTitleDetailScreen(
     var resolvedTrailerUrl by remember(result.id) { mutableStateOf<String?>(null) }
     var trailerPlaybackError by remember(result.id) { mutableStateOf(false) }
     var trailerRetryCount by remember(result.id) { mutableIntStateOf(0) }
-    var activeTrailerPlayer by remember(result.id) { mutableStateOf<DirectMemoryVideoPlayer?>(null) }
+    var isTrailerFullscreen by remember(result.id, detail.trailer) { mutableStateOf(false) }
+    var isTrailerCaptionsOn by remember(result.id) { mutableStateOf(false) }
+    var trailerCaptionCues by remember(result.id) { mutableStateOf<List<SubtitleCue>>(emptyList()) }
+    var noCaptionsOsdTrigger by remember(result.id) { mutableIntStateOf(0) }
+    var showNoCaptionsOsd by remember(result.id) { mutableStateOf(false) }
+    var trailerQualityOptions by remember(result.id) { mutableStateOf<List<TrailerQualityOption>>(emptyList()) }
+    var selectedQualityIndex by remember(result.id) { mutableIntStateOf(0) }
+    var pendingQualitySeekMs by remember(result.id) { mutableLongStateOf(0L) }
+    var qualityOsdLabel by remember(result.id) { mutableStateOf<String?>(null) }
+    var qualityOsdTrigger by remember(result.id) { mutableIntStateOf(0) }
+    var showTrailerQualityMenu by remember(result.id) { mutableStateOf(false) }
+
+    // Hoisted on Main/Compose thread above inline vs fullscreen branch so fullscreen reparenting never reloads LibVLC
+    val rawSelectedStreamUrl = trailerQualityOptions.getOrNull(selectedQualityIndex)?.streamUrl
+    val activeStreamUrl = if (!rawSelectedStreamUrl.isNullOrBlank()) {
+        remember(rawSelectedStreamUrl) {
+            LocalStreamServer.buildProxyUrl(
+                targetUrl = rawSelectedStreamUrl,
+                referer = "https://www.youtube.com/"
+            )
+        }
+    } else {
+        resolvedTrailerUrl
+    }
+    val trailerPlayer: DirectMemoryVideoPlayer? = if (
+        isTrailerActive &&
+        !isResolvingTrailer &&
+        !trailerPlaybackError &&
+        !activeStreamUrl.isNullOrBlank()
+    ) {
+        remember(activeStreamUrl) {
+            DirectMemoryVideoPlayer(
+                mediaUrl = activeStreamUrl,
+                initialSeekMs = pendingQualitySeekMs
+            )
+        }
+    } else {
+        null
+    }
+
+    if (trailerPlayer != null) {
+        LaunchedEffect(trailerPlayer, trailerPlayer.hasPlaybackError) {
+            if (trailerPlayer.hasPlaybackError) {
+                trailerPlaybackError = true
+            }
+        }
+        LaunchedEffect(trailerPlayer, trailerPlayer.isFirstFrameRendered, isTrailerCaptionsOn) {
+            if (trailerPlayer.isFirstFrameRendered && isTrailerCaptionsOn && trailerCaptionCues.isEmpty()) {
+                val firstEmbedded = trailerPlayer.getSubtitleTracks().firstOrNull { it.first != -1 }
+                if (firstEmbedded != null) {
+                    trailerPlayer.setSubtitleTrack(
+                        trackId = firstEmbedded.first,
+                        description = firstEmbedded.second,
+                        isOff = false
+                    )
+                }
+            }
+        }
+        DisposableEffect(trailerPlayer) {
+            onDispose {
+                trailerPlayer.release()
+            }
+        }
+    }
+
+    LaunchedEffect(isTrailerActive) {
+        if (!isTrailerActive) {
+            isTrailerFullscreen = false
+            isTrailerCaptionsOn = false
+            showTrailerQualityMenu = false
+            trailerQualityOptions = emptyList()
+            selectedQualityIndex = 0
+            pendingQualitySeekMs = 0L
+            qualityOsdLabel = null
+        } else {
+            runCatching { focusRequester.requestFocus() }
+        }
+    }
+
+    LaunchedEffect(trailerPlaybackError) {
+        if (trailerPlaybackError) {
+            isTrailerFullscreen = false
+            isTrailerCaptionsOn = false
+            showTrailerQualityMenu = false
+            qualityOsdLabel = null
+        }
+    }
+
+    LaunchedEffect(isTrailerFullscreen) {
+        showTrailerQualityMenu = false
+        onTrailerFullscreenChanged(isTrailerFullscreen)
+        if (isTrailerActive) {
+            runCatching { focusRequester.requestFocus() }
+        }
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            onTrailerFullscreenChanged(false)
+        }
+    }
+
+    LaunchedEffect(noCaptionsOsdTrigger) {
+        if (noCaptionsOsdTrigger > 0) {
+            showNoCaptionsOsd = true
+            delay(2000L)
+            showNoCaptionsOsd = false
+        }
+    }
+
+    LaunchedEffect(qualityOsdTrigger) {
+        if (qualityOsdTrigger > 0 && qualityOsdLabel != null) {
+            delay(1500L)
+            qualityOsdLabel = null
+        }
+    }
+
+    fun toggleTrailerCaptions() {
+        val player = trailerPlayer ?: return
+        if (isTrailerCaptionsOn) {
+            player.setSubtitleTrack(-1, isOff = true)
+            isTrailerCaptionsOn = false
+        } else {
+            val firstEmbedded = player.getSubtitleTracks().firstOrNull { it.first != -1 }
+            if (firstEmbedded != null) {
+                player.setSubtitleTrack(
+                    trackId = firstEmbedded.first,
+                    description = firstEmbedded.second,
+                    isOff = false
+                )
+            }
+            if (firstEmbedded != null || trailerCaptionCues.isNotEmpty()) {
+                isTrailerCaptionsOn = true
+            } else {
+                isTrailerCaptionsOn = false
+                noCaptionsOsdTrigger++
+            }
+        }
+    }
+
+    fun selectTrailerQuality(index: Int) {
+        val player = trailerPlayer ?: return
+        showTrailerQualityMenu = false
+        val option = trailerQualityOptions.getOrNull(index) ?: return
+        if (index != selectedQualityIndex) {
+            pendingQualitySeekMs = player.currentTimeMs.coerceAtLeast(0L)
+            selectedQualityIndex = index
+            qualityOsdLabel = "Quality: ${option.label}"
+            qualityOsdTrigger++
+        }
+    }
 
     fun openTrailer() {
         resolvedTrailerUrl = null
         trailerPlaybackError = false
         trailerRetryCount = 0
+        isTrailerFullscreen = false
+        isTrailerCaptionsOn = false
+        showTrailerQualityMenu = false
+        trailerCaptionCues = emptyList()
+        trailerQualityOptions = emptyList()
+        selectedQualityIndex = 0
+        pendingQualitySeekMs = 0L
+        qualityOsdLabel = null
         isResolvingTrailer = true
         isTrailerActive = true
+    }
+
+    fun closeTrailer() {
+        isTrailerFullscreen = false
+        isTrailerCaptionsOn = false
+        showTrailerQualityMenu = false
+        trailerQualityOptions = emptyList()
+        selectedQualityIndex = 0
+        pendingQualitySeekMs = 0L
+        qualityOsdLabel = null
+        isTrailerActive = false
+        resolvedTrailerUrl = null
+        trailerPlaybackError = false
+    }
+
+    fun retryTrailer() {
+        detail.trailer?.let { DesktopOnlineMetadataResolver.invalidateTrailerStreamCache(it) }
+        isTrailerFullscreen = false
+        isTrailerCaptionsOn = false
+        showTrailerQualityMenu = false
+        trailerQualityOptions = emptyList()
+        selectedQualityIndex = 0
+        pendingQualitySeekMs = 0L
+        qualityOsdLabel = null
+        resolvedTrailerUrl = null
+        trailerPlaybackError = false
+        isResolvingTrailer = true
+        trailerRetryCount++
     }
 
     LaunchedEffect(result.id, isTrailerActive, detail.trailer, trailerRetryCount) {
@@ -2090,17 +2348,30 @@ fun ImdbStyleTitleDetailScreen(
         isResolvingTrailer = true
         trailerPlaybackError = false
         try {
-            val streamUrl = withContext(Dispatchers.IO) {
-                DesktopOnlineMetadataResolver.resolvePlayableTrailerStream(
-                    trailer = trailer,
-                    title = detail.title.ifBlank { result.title },
-                    year = detail.year.ifBlank { result.year },
-                    isSeries = detail.isSeries,
-                    forceRefresh = trailerRetryCount > 0
-                )
+            val (options, captions) = coroutineScope {
+                val streamsDeferred = async(Dispatchers.IO) {
+                    DesktopOnlineMetadataResolver.resolveTrailerQualityStreams(
+                        trailer = trailer,
+                        title = detail.title.ifBlank { result.title },
+                        year = detail.year.ifBlank { result.year },
+                        isSeries = detail.isSeries,
+                        forceRefresh = trailerRetryCount > 0
+                    )
+                }
+                val captionsDeferred = async(Dispatchers.IO) {
+                    DesktopOnlineMetadataResolver.resolveTrailerOriginalCaptions(trailer)
+                }
+                streamsDeferred.await() to captionsDeferred.await()
             }
+            trailerCaptionCues = captions
+            trailerQualityOptions = options
+            selectedQualityIndex = 0
+            val streamUrl = options.firstOrNull()?.streamUrl
             if (!streamUrl.isNullOrBlank()) {
-                resolvedTrailerUrl = streamUrl
+                resolvedTrailerUrl = LocalStreamServer.buildProxyUrl(
+                    targetUrl = streamUrl,
+                    referer = "https://www.youtube.com/"
+                )
             } else {
                 trailerPlaybackError = true
             }
@@ -2114,9 +2385,17 @@ fun ImdbStyleTitleDetailScreen(
     }
 
     fun teardownTrailerAndNavigate(action: () -> Unit) {
+        isTrailerFullscreen = false
+        isTrailerCaptionsOn = false
+        showTrailerQualityMenu = false
+        trailerCaptionCues = emptyList()
+        trailerQualityOptions = emptyList()
+        selectedQualityIndex = 0
+        pendingQualitySeekMs = 0L
+        qualityOsdLabel = null
         isTrailerActive = false
-        activeTrailerPlayer?.release()
-        activeTrailerPlayer = null
+        resolvedTrailerUrl = null
+        trailerPlayer?.release()
         action()
     }
 
@@ -2194,6 +2473,8 @@ fun ImdbStyleTitleDetailScreen(
         cacheKeyPrefix = "detail_backdrop_${result.id}"
     )
 
+    val activeTrailerInfo = detail.trailer
+
     Box(
         modifier = modifier
             .fillMaxSize()
@@ -2204,18 +2485,61 @@ fun ImdbStyleTitleDetailScreen(
                 if (event.type == KeyEventType.KeyDown) {
                     when (event.key) {
                         Key.Escape -> {
-                            if (isTrailerActive) {
-                                isTrailerActive = false
-                                activeTrailerPlayer?.release()
-                                activeTrailerPlayer = null
-                            } else {
-                                onCloseDetail()
+                            when {
+                                showTrailerQualityMenu -> showTrailerQualityMenu = false
+                                isTrailerFullscreen -> isTrailerFullscreen = false
+                                isTrailerActive -> closeTrailer()
+                                else -> teardownTrailerAndNavigate(onCloseDetail)
                             }
                             true
                         }
+                        Key.F -> {
+                            if (isTrailerActive && trailerPlayer != null) {
+                                isTrailerFullscreen = !isTrailerFullscreen
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                        Key.C -> {
+                            if (isTrailerActive && trailerPlayer != null) {
+                                toggleTrailerCaptions()
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                        Key.Q -> {
+                            if (isTrailerActive && trailerPlayer != null) {
+                                showTrailerQualityMenu = !showTrailerQualityMenu
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                        Key.DirectionLeft -> {
+                            val player = trailerPlayer
+                            if (isTrailerActive && player != null) {
+                                player.seekToTime((player.currentTimeMs - 5000L).coerceAtLeast(0L))
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                        Key.DirectionRight -> {
+                            val player = trailerPlayer
+                            if (isTrailerActive && player != null) {
+                                val maxDur = player.totalDurationMs.takeIf { it > 0L } ?: Long.MAX_VALUE
+                                player.seekToTime((player.currentTimeMs + 5000L).coerceAtMost(maxDur))
+                                true
+                            } else {
+                                false
+                            }
+                        }
                         Key.Spacebar -> {
-                            if (isTrailerActive) {
-                                activeTrailerPlayer?.togglePlayPause()
+                            val player = trailerPlayer
+                            if (isTrailerActive && player != null) {
+                                player.togglePlayPause()
                                 true
                             } else {
                                 false
@@ -2233,36 +2557,6 @@ fun ImdbStyleTitleDetailScreen(
                 .fillMaxSize()
                 .verticalScroll(scrollState)
         ) {
-            // Subtle atmospheric top backdrop gradient bleed
-            if (backdropBitmap != null) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(380.dp)
-                ) {
-                    Image(
-                        bitmap = backdropBitmap,
-                        contentDescription = null,
-                        contentScale = ContentScale.Crop,
-                        alpha = 0.10f,
-                        modifier = Modifier.fillMaxSize()
-                    )
-                    Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .background(
-                                Brush.verticalGradient(
-                                    colors = listOf(
-                                        Color(0x4007090E),
-                                        Color(0xCC07090E),
-                                        Color(0xFF07090E)
-                                    )
-                                )
-                            )
-                    )
-                }
-            }
-
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -2353,22 +2647,38 @@ fun ImdbStyleTitleDetailScreen(
                     }
 
                     if (detail.imdbRating.isNotBlank()) {
-                        val ratingHeading = when {
-                            detail.ratingFromImdb -> "IMDb RATING"
-                            result.externalSource.equals("TMDB", ignoreCase = true) ||
-                                result.matchedProviderIds.any { it.startsWith("tmdb_") } -> "TMDB RATING"
-                            else -> "RATING"
+                        val ratingHeading = "IMDb RATING"
+                        val imdbUrl = if (detail.imdbId.startsWith("tt")) {
+                            "https://www.imdb.com/title/${detail.imdbId}/"
+                        } else {
+                            "https://www.imdb.com/find/?q=${java.net.URLEncoder.encode(detail.title.ifBlank { result.title }, "UTF-8")}"
                         }
+                        val ratingInteraction = remember { MutableInteractionSource() }
+                        val ratingHovered by ratingInteraction.collectIsHoveredAsState()
                         Column(
                             horizontalAlignment = Alignment.End,
-                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                            modifier = Modifier
+                                .clickable(
+                                    interactionSource = ratingInteraction,
+                                    indication = null,
+                                    onClick = {
+                                        runCatching {
+                                            if (Desktop.isDesktopSupported()) {
+                                                Desktop.getDesktop().browse(URI(imdbUrl))
+                                            }
+                                        }
+                                    }
+                                )
+                                .pointerHoverIcon(PointerIcon.Hand)
                         ) {
                             Text(
-                                text = ratingHeading,
-                                color = Color(0xFF94A3B8),
+                                text = "$ratingHeading ↗",
+                                color = if (ratingHovered) Color(0xFFF5C518) else Color(0xFF94A3B8),
                                 fontSize = 10.sp,
                                 fontWeight = FontWeight.Bold,
-                                letterSpacing = 1.2.sp
+                                letterSpacing = 1.2.sp,
+                                textDecoration = if (ratingHovered) TextDecoration.Underline else TextDecoration.None
                             )
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
@@ -2518,32 +2828,51 @@ fun ImdbStyleTitleDetailScreen(
                             )
                     ) {
                         if (isTrailerActive && trailerInfo != null) {
-                            InlineBackdropTrailerPlayer(
-                                trailer = trailerInfo,
-                                backdropBitmap = backdropBitmap,
-                                title = detail.title,
-                                isResolvingTrailer = isResolvingTrailer,
-                                resolvedTrailerUrl = resolvedTrailerUrl,
-                                trailerPlaybackError = trailerPlaybackError,
-                                onMarkPlaybackError = {
-                                    if (trailerRetryCount == 0 && resolvedTrailerUrl != null) {
-                                        DesktopOnlineMetadataResolver.invalidateTrailerStreamCache(trailerInfo)
-                                        activeTrailerPlayer?.release()
-                                        activeTrailerPlayer = null
-                                        resolvedTrailerUrl = null
-                                        trailerRetryCount += 1
-                                    } else {
-                                        trailerPlaybackError = true
+                            if (!isTrailerFullscreen) {
+                                InlineBackdropTrailerPlayer(
+                                    trailer = trailerInfo,
+                                    backdropBitmap = backdropBitmap,
+                                    title = detail.title,
+                                    isResolvingTrailer = isResolvingTrailer,
+                                    resolvedTrailerUrl = resolvedTrailerUrl,
+                                    trailerPlaybackError = trailerPlaybackError,
+                                    hasPlayer = trailerPlayer != null,
+                                    onRetryTrailer = { retryTrailer() },
+                                    onCloseTrailer = { closeTrailer() },
+                                    playerContent = {
+                                        if (trailerPlayer != null) {
+                                            TrailerPlayerViewport(
+                                                trailerPlayer = trailerPlayer,
+                                                trailer = trailerInfo,
+                                                title = detail.title.ifBlank { result.title },
+                                                isTrailerFullscreen = false,
+                                                isTrailerCaptionsOn = isTrailerCaptionsOn,
+                                                trailerCaptionCues = trailerCaptionCues,
+                                                showNoCaptionsOsd = showNoCaptionsOsd,
+                                                qualityLabel = trailerQualityOptions.getOrNull(selectedQualityIndex)?.label ?: "HD",
+                                                hasMultipleQualities = trailerQualityOptions.size > 1,
+                                                qualityOsdLabel = qualityOsdLabel,
+                                                trailerQualityOptions = trailerQualityOptions,
+                                                selectedQualityIndex = selectedQualityIndex,
+                                                showTrailerQualityMenu = showTrailerQualityMenu,
+                                                onToggleFullscreen = {
+                                                    showTrailerQualityMenu = false
+                                                    isTrailerFullscreen = true
+                                                },
+                                                onExitFullscreen = {
+                                                    showTrailerQualityMenu = false
+                                                    isTrailerFullscreen = false
+                                                },
+                                                onToggleCaptions = { toggleTrailerCaptions() },
+                                                onToggleQualityMenu = { showTrailerQualityMenu = !showTrailerQualityMenu },
+                                                onDismissQualityMenu = { showTrailerQualityMenu = false },
+                                                onSelectQualityIndex = { selectTrailerQuality(it) },
+                                                onCloseTrailer = { closeTrailer() }
+                                            )
+                                        }
                                     }
-                                },
-                                onPlayerReady = { activeTrailerPlayer = it },
-                                onPlayerDisposed = { activeTrailerPlayer = null },
-                                onCloseTrailer = {
-                                    isTrailerActive = false
-                                    activeTrailerPlayer?.release()
-                                    activeTrailerPlayer = null
-                                }
-                            )
+                                )
+                            }
                         } else {
                             if (backdropBitmap != null) {
                                 Image(
@@ -2635,6 +2964,42 @@ fun ImdbStyleTitleDetailScreen(
                                             fontWeight = FontWeight.Medium
                                         )
                                     }
+                                }
+                            } else if (isLoadingDetail) {
+                                Box(
+                                    modifier = Modifier
+                                        .align(Alignment.BottomStart)
+                                        .fillMaxWidth()
+                                        .height(96.dp)
+                                        .background(
+                                            Brush.verticalGradient(
+                                                colors = listOf(Color.Transparent, Color(0x9907090E))
+                                            )
+                                        )
+                                )
+
+                                Row(
+                                    modifier = Modifier
+                                        .align(Alignment.BottomStart)
+                                        .padding(18.dp)
+                                        .clip(RoundedCornerShape(24.dp))
+                                        .background(Color(0x99090D14))
+                                        .border(1.dp, Color.White.copy(alpha = 0.16f), RoundedCornerShape(24.dp))
+                                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    PacedLoadingSpinner(
+                                        color = Color(0xFF60A5FA),
+                                        strokeWidth = 2.dp,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Text(
+                                        text = "Loading trailer...",
+                                        color = Color(0xFFCBD5E1),
+                                        fontSize = 12.5.sp,
+                                        fontWeight = FontWeight.Medium
+                                    )
                                 }
                             }
                         }
@@ -3029,6 +3394,43 @@ fun ImdbStyleTitleDetailScreen(
                 Spacer(modifier = Modifier.height(24.dp))
             }
         }
+
+        if (isTrailerFullscreen && isTrailerActive && trailerPlayer != null && activeTrailerInfo != null) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color.Black)
+            ) {
+                TrailerPlayerViewport(
+                    trailerPlayer = trailerPlayer,
+                    trailer = activeTrailerInfo,
+                    title = detail.title.ifBlank { result.title },
+                    isTrailerFullscreen = true,
+                    isTrailerCaptionsOn = isTrailerCaptionsOn,
+                    trailerCaptionCues = trailerCaptionCues,
+                    showNoCaptionsOsd = showNoCaptionsOsd,
+                    qualityLabel = trailerQualityOptions.getOrNull(selectedQualityIndex)?.label ?: "HD",
+                    hasMultipleQualities = trailerQualityOptions.size > 1,
+                    qualityOsdLabel = qualityOsdLabel,
+                    trailerQualityOptions = trailerQualityOptions,
+                    selectedQualityIndex = selectedQualityIndex,
+                    showTrailerQualityMenu = showTrailerQualityMenu,
+                    onToggleFullscreen = {
+                        showTrailerQualityMenu = false
+                        isTrailerFullscreen = false
+                    },
+                    onExitFullscreen = {
+                        showTrailerQualityMenu = false
+                        isTrailerFullscreen = false
+                    },
+                    onToggleCaptions = { toggleTrailerCaptions() },
+                    onToggleQualityMenu = { showTrailerQualityMenu = !showTrailerQualityMenu },
+                    onDismissQualityMenu = { showTrailerQualityMenu = false },
+                    onSelectQualityIndex = { selectTrailerQuality(it) },
+                    onCloseTrailer = { closeTrailer() }
+                )
+            }
+        }
     }
 }
 
@@ -3288,10 +3690,10 @@ private fun InlineBackdropTrailerPlayer(
     isResolvingTrailer: Boolean,
     resolvedTrailerUrl: String?,
     trailerPlaybackError: Boolean,
-    onMarkPlaybackError: () -> Unit,
-    onPlayerReady: (DirectMemoryVideoPlayer) -> Unit,
-    onPlayerDisposed: () -> Unit,
-    onCloseTrailer: () -> Unit
+    hasPlayer: Boolean,
+    onRetryTrailer: () -> Unit,
+    onCloseTrailer: () -> Unit,
+    playerContent: @Composable () -> Unit
 ) {
     Box(
         modifier = Modifier
@@ -3335,7 +3737,7 @@ private fun InlineBackdropTrailerPlayer(
                 )
             }
 
-            trailerPlaybackError || resolvedTrailerUrl.isNullOrBlank() -> {
+            trailerPlaybackError || resolvedTrailerUrl.isNullOrBlank() || !hasPlayer -> {
                 if (backdropBitmap != null) {
                     Image(
                         bitmap = backdropBitmap,
@@ -3360,6 +3762,10 @@ private fun InlineBackdropTrailerPlayer(
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
+                        TrailerOverlayPillButton(
+                            label = "Retry",
+                            onClick = onRetryTrailer
+                        )
                         if (trailer.youtubeWatchUrl.isNotBlank()) {
                             TrailerOverlayPillButton(
                                 label = "Watch on YouTube ↗",
@@ -3381,216 +3787,481 @@ private fun InlineBackdropTrailerPlayer(
             }
 
             else -> {
-                val streamUrl = resolvedTrailerUrl
-                val trailerPlayer = remember(streamUrl) {
-                    DirectMemoryVideoPlayer(mediaUrl = streamUrl)
-                }
+                playerContent()
+            }
+        }
+    }
+}
 
-                DisposableEffect(trailerPlayer) {
-                    onPlayerReady(trailerPlayer)
-                    val listener = object : MediaPlayerEventAdapter() {
-                        override fun error(mp: MediaPlayer) {
-                            onMarkPlaybackError()
+@Composable
+private fun TrailerPlayerViewport(
+    trailerPlayer: DirectMemoryVideoPlayer,
+    trailer: TrailerInfo,
+    title: String,
+    isTrailerFullscreen: Boolean,
+    isTrailerCaptionsOn: Boolean,
+    trailerCaptionCues: List<SubtitleCue>,
+    showNoCaptionsOsd: Boolean,
+    qualityLabel: String,
+    hasMultipleQualities: Boolean,
+    qualityOsdLabel: String?,
+    trailerQualityOptions: List<TrailerQualityOption>,
+    selectedQualityIndex: Int,
+    showTrailerQualityMenu: Boolean,
+    onToggleFullscreen: () -> Unit,
+    onExitFullscreen: () -> Unit,
+    onToggleCaptions: () -> Unit,
+    onToggleQualityMenu: () -> Unit,
+    onDismissQualityMenu: () -> Unit,
+    onSelectQualityIndex: (Int) -> Unit,
+    onCloseTrailer: () -> Unit
+) {
+    var isHudVisible by remember { mutableStateOf(true) }
+    var lastPointerMoveMs by remember { mutableStateOf(System.currentTimeMillis()) }
+    var isScrubbing by remember { mutableStateOf(false) }
+
+    val latestShowQualityMenu by rememberUpdatedState(showTrailerQualityMenu)
+
+    LaunchedEffect(lastPointerMoveMs, trailerPlayer.isPlaying, isScrubbing, showTrailerQualityMenu) {
+        isHudVisible = true
+        if (trailerPlayer.isPlaying && !isScrubbing && !showTrailerQualityMenu) {
+            delay(2500L)
+            isHudVisible = false
+        }
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color.Black)
+            .pointerInput(Unit) {
+                awaitPointerEventScope {
+                    while (true) {
+                        val event = awaitPointerEvent()
+                        if (event.type == PointerEventType.Move ||
+                            event.type == PointerEventType.Enter ||
+                            event.type == PointerEventType.Press
+                        ) {
+                            lastPointerMoveMs = System.currentTimeMillis()
                         }
                     }
-                    trailerPlayer.addSafeEventListener(listener)
-                    onDispose {
-                        trailerPlayer.removeSafeEventListener(listener)
-                        onPlayerDisposed()
-                        trailerPlayer.release()
+                }
+            }
+    ) {
+        val tick = trailerPlayer.frameTick
+        val frame = tick.let { trailerPlayer.currentFrame }
+
+        Canvas(
+            modifier = Modifier
+                .fillMaxSize()
+                .pointerInput(trailerPlayer) {
+                    detectTapGestures(
+                        onTap = {
+                            lastPointerMoveMs = System.currentTimeMillis()
+                            if (latestShowQualityMenu) {
+                                onDismissQualityMenu()
+                            } else {
+                                trailerPlayer.togglePlayPause()
+                            }
+                        },
+                        onDoubleTap = {
+                            lastPointerMoveMs = System.currentTimeMillis()
+                            onToggleFullscreen()
+                        }
+                    )
+                }
+        ) {
+            if (frame != null) {
+                val scale = min(
+                    size.width / frame.width.toFloat(),
+                    size.height / frame.height.toFloat()
+                )
+                val targetW = (frame.width * scale).toInt()
+                val targetH = (frame.height * scale).toInt()
+                val offsetX = ((size.width - targetW) / 2f).toInt()
+                val offsetY = ((size.height - targetH) / 2f).toInt()
+
+                drawImage(
+                    image = frame,
+                    dstOffset = IntOffset(offsetX, offsetY),
+                    dstSize = IntSize(targetW, targetH)
+                )
+            }
+        }
+
+        if (isTrailerCaptionsOn && trailerCaptionCues.isNotEmpty()) {
+            SubtitleCanvasOverlay(
+                cues = trailerCaptionCues,
+                currentTimeMs = trailerPlayer.currentTimeMs,
+                scalePercent = if (isTrailerFullscreen) 100 else 75,
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(
+                        bottom = if (isHudVisible) 58.dp else 20.dp,
+                        start = 24.dp,
+                        end = 24.dp
+                    )
+            )
+        }
+
+        if (showNoCaptionsOsd) {
+            Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = Color(0xCC0B0E16),
+                border = BorderStroke(1.dp, Color(0xFF263248)),
+                shadowElevation = 8.dp,
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .padding(top = 18.dp)
+            ) {
+                Text(
+                    text = "No captions available",
+                    color = Color.White,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp)
+                )
+            }
+        }
+
+        if (!qualityOsdLabel.isNullOrBlank()) {
+            Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = Color(0xD90B0E16),
+                border = BorderStroke(1.dp, Color(0xFF263248)),
+                shadowElevation = 10.dp,
+                modifier = Modifier
+                    .align(Alignment.Center)
+                    .padding(bottom = 84.dp)
+            ) {
+                Text(
+                    text = qualityOsdLabel,
+                    color = Color.White,
+                    fontSize = 12.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
+                )
+            }
+        }
+
+        if (!trailerPlayer.isFirstFrameRendered || trailerPlayer.isBuffering) {
+            PacedLoadingSpinner(
+                color = Color(0xFF60A5FA),
+                strokeWidth = 2.5.dp,
+                modifier = Modifier
+                    .size(28.dp)
+                    .align(Alignment.Center)
+            )
+        }
+
+        if (isHudVisible) {
+            // Top Overlay Header (Fullscreen Back + Title on left; YouTube + Close on right)
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .fillMaxWidth()
+                    .then(
+                        if (isTrailerFullscreen) {
+                            Modifier.background(
+                                Brush.verticalGradient(
+                                    colors = listOf(Color(0xB307090E), Color.Transparent)
+                                )
+                            )
+                        } else {
+                            Modifier
+                        }
+                    )
+                    .padding(
+                        horizontal = if (isTrailerFullscreen) 20.dp else 12.dp,
+                        vertical = if (isTrailerFullscreen) 16.dp else 12.dp
+                    )
+            ) {
+                if (isTrailerFullscreen) {
+                    val backInteraction = remember { MutableInteractionSource() }
+                    val backHovered by backInteraction.collectIsHoveredAsState()
+                    Row(
+                        modifier = Modifier
+                            .align(Alignment.CenterStart)
+                            .padding(end = 150.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(if (backHovered) Color(0x33FFFFFF) else Color.Transparent)
+                            .clickable(
+                                interactionSource = backInteraction,
+                                indication = null,
+                                onClick = {
+                                    lastPointerMoveMs = System.currentTimeMillis()
+                                    onExitFullscreen()
+                                }
+                            )
+                            .pointerHoverIcon(PointerIcon.Hand)
+                            .padding(horizontal = 8.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                            contentDescription = "Exit fullscreen",
+                            tint = Color.White,
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Text(
+                            text = title,
+                            color = Color.White,
+                            fontSize = 16.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
                     }
                 }
 
-                var isHudVisible by remember { mutableStateOf(true) }
-                var lastPointerMoveMs by remember { mutableStateOf(System.currentTimeMillis()) }
-                var isScrubbing by remember { mutableStateOf(false) }
-
-                LaunchedEffect(lastPointerMoveMs, trailerPlayer.isPlaying, isScrubbing) {
-                    isHudVisible = true
-                    if (trailerPlayer.isPlaying && !isScrubbing) {
-                        delay(2500L)
-                        isHudVisible = false
-                    }
-                }
-
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .pointerInput(Unit) {
-                            awaitPointerEventScope {
-                                while (true) {
-                                    val event = awaitPointerEvent()
-                                    if (event.type == PointerEventType.Move ||
-                                        event.type == PointerEventType.Enter ||
-                                        event.type == PointerEventType.Press
-                                    ) {
-                                        lastPointerMoveMs = System.currentTimeMillis()
+                Row(
+                    modifier = Modifier.align(Alignment.CenterEnd),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    if (trailer.youtubeWatchUrl.isNotBlank()) {
+                        TrailerOverlayPillButton(
+                            label = "YouTube ↗",
+                            onClick = {
+                                runCatching {
+                                    if (Desktop.isDesktopSupported()) {
+                                        Desktop.getDesktop().browse(URI(trailer.youtubeWatchUrl))
                                     }
                                 }
                             }
+                        )
+                    }
+                    TrailerClosePill(onClick = onCloseTrailer)
+                }
+            }
+
+            // Upward Studio Obsidian Quality List Menu
+            if (showTrailerQualityMenu) {
+                val menuOptions = if (trailerQualityOptions.isNotEmpty()) {
+                    trailerQualityOptions
+                } else {
+                    listOf(TrailerQualityOption(label = "Auto", streamUrl = "", heightPx = 0))
+                }
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = Color(0xF20F1420),
+                    border = BorderStroke(1.dp, Color(0xFF263248)),
+                    shadowElevation = 14.dp,
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(bottom = 52.dp, end = 14.dp)
+                        .widthIn(min = 148.dp, max = 190.dp)
+                        .pointerInput(Unit) {
+                            detectTapGestures { /* Consume taps inside menu */ }
                         }
                 ) {
-                    val tick = trailerPlayer.frameTick
-                    val frame = tick.let { trailerPlayer.currentFrame }
-
-                    Canvas(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .pointerInput(trailerPlayer) {
-                                detectTapGestures(
-                                    onTap = {
-                                        lastPointerMoveMs = System.currentTimeMillis()
-                                        trailerPlayer.togglePlayPause()
-                                    }
-                                )
-                            }
+                    Column(
+                        modifier = Modifier.padding(vertical = 6.dp)
                     ) {
-                        if (frame != null) {
-                            val scale = min(
-                                size.width / frame.width.toFloat(),
-                                size.height / frame.height.toFloat()
-                            )
-                            val targetW = (frame.width * scale).toInt()
-                            val targetH = (frame.height * scale).toInt()
-                            val offsetX = ((size.width - targetW) / 2f).toInt()
-                            val offsetY = ((size.height - targetH) / 2f).toInt()
-
-                            drawImage(
-                                image = frame,
-                                dstOffset = IntOffset(offsetX, offsetY),
-                                dstSize = IntSize(targetW, targetH)
-                            )
+                        Text(
+                            text = "QUALITY",
+                            color = Color(0xFF64748B),
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold,
+                            letterSpacing = 1.sp,
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 5.dp)
+                        )
+                        menuOptions.forEachIndexed { index, option ->
+                            val isSelected = index == selectedQualityIndex
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .background(if (isSelected) Color(0xFF132238) else Color.Transparent)
+                                    .clickable(
+                                        interactionSource = remember { MutableInteractionSource() },
+                                        indication = null,
+                                        onClick = {
+                                            lastPointerMoveMs = System.currentTimeMillis()
+                                            onSelectQualityIndex(index)
+                                        }
+                                    )
+                                    .pointerHoverIcon(PointerIcon.Hand)
+                                    .padding(horizontal = 14.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text(
+                                    text = option.label,
+                                    color = if (isSelected) Color(0xFF38BDF8) else Color.White,
+                                    fontSize = 12.5.sp,
+                                    fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal
+                                )
+                                if (isSelected) {
+                                    Text(
+                                        text = "✓",
+                                        color = Color(0xFF38BDF8),
+                                        fontSize = 12.5.sp,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                }
+                            }
                         }
                     }
+                }
+            }
 
-                    if (!trailerPlayer.isFirstFrameRendered || trailerPlayer.isBuffering) {
-                        PacedLoadingSpinner(
-                            color = Color(0xFF60A5FA),
-                            strokeWidth = 2.5.dp,
-                            modifier = Modifier
-                                .size(28.dp)
-                                .align(Alignment.Center)
+            // Bottom Transport Bar
+            Column(
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .fillMaxWidth()
+                    .background(
+                        Brush.verticalGradient(
+                            colors = listOf(Color.Transparent, Color(0xD907090E))
+                        )
+                    )
+                    .padding(horizontal = 14.dp, vertical = 10.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    // 1. Play / Pause
+                    Icon(
+                        imageVector = if (trailerPlayer.isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                        contentDescription = if (trailerPlayer.isPlaying) "Pause" else "Play",
+                        tint = Color.White,
+                        modifier = Modifier
+                            .size(22.dp)
+                            .clickable(
+                                interactionSource = remember { MutableInteractionSource() },
+                                indication = null,
+                                onClick = {
+                                    lastPointerMoveMs = System.currentTimeMillis()
+                                    trailerPlayer.togglePlayPause()
+                                }
+                            )
+                            .pointerHoverIcon(PointerIcon.Hand)
+                    )
+
+                    // 2. Interactive Seek Bar
+                    val progressFraction = if (trailerPlayer.totalDurationMs > 0L) {
+                        (trailerPlayer.currentTimeMs.toFloat() / trailerPlayer.totalDurationMs.toFloat())
+                            .coerceIn(0f, 1f)
+                    } else {
+                        trailerPlayer.positionFraction.coerceIn(0f, 1f)
+                    }
+                    TrailerTrackBar(
+                        fraction = progressFraction,
+                        onSeekFraction = { frac ->
+                            lastPointerMoveMs = System.currentTimeMillis()
+                            trailerPlayer.seekToFraction(frac)
+                        },
+                        onScrubStateChanged = { scrubbing -> isScrubbing = scrubbing },
+                        modifier = Modifier.weight(1f)
+                    )
+
+                    // 3. Monospace Timecode
+                    val timeText = "${formatTrailerTime(trailerPlayer.currentTimeMs)} / ${formatTrailerTime(trailerPlayer.totalDurationMs)}"
+                    Text(
+                        text = timeText,
+                        color = Color(0xFFCBD5E1),
+                        fontSize = 11.sp,
+                        fontFamily = FontFamily.Monospace
+                    )
+
+                    // 4. Mute / Unmute
+                    val isMutedOrZero = trailerPlayer.isMuted || trailerPlayer.volume == 0
+                    Icon(
+                        imageVector = if (isMutedOrZero) Icons.AutoMirrored.Rounded.VolumeOff else Icons.AutoMirrored.Rounded.VolumeUp,
+                        contentDescription = if (isMutedOrZero) "Unmute" else "Mute",
+                        tint = Color.White,
+                        modifier = Modifier
+                            .size(18.dp)
+                            .clickable(
+                                interactionSource = remember { MutableInteractionSource() },
+                                indication = null,
+                                onClick = {
+                                    lastPointerMoveMs = System.currentTimeMillis()
+                                    trailerPlayer.toggleMute()
+                                }
+                            )
+                            .pointerHoverIcon(PointerIcon.Hand)
+                    )
+
+                    // 5. Compact Volume Slider
+                    val volFraction = if (trailerPlayer.isMuted) 0f else (trailerPlayer.volume / 100f).coerceIn(0f, 1f)
+                    TrailerTrackBar(
+                        fraction = volFraction,
+                        onSeekFraction = { frac ->
+                            lastPointerMoveMs = System.currentTimeMillis()
+                            trailerPlayer.setVolumeLevel((frac * 100f).toInt())
+                        },
+                        onScrubStateChanged = { scrubbing -> isScrubbing = scrubbing },
+                        modifier = Modifier.width(64.dp)
+                    )
+
+                    // 6. Quality Toggle Pill
+                    val qualityInteraction = remember { MutableInteractionSource() }
+                    val qualityHovered by qualityInteraction.collectIsHoveredAsState()
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(if (qualityHovered) Color(0x40FFFFFF) else Color(0x26FFFFFF))
+                            .border(1.dp, Color.White.copy(alpha = 0.22f), RoundedCornerShape(6.dp))
+                            .clickable(
+                                interactionSource = qualityInteraction,
+                                indication = null,
+                                onClick = {
+                                    lastPointerMoveMs = System.currentTimeMillis()
+                                    onToggleQualityMenu()
+                                }
+                            )
+                            .pointerHoverIcon(PointerIcon.Hand)
+                            .padding(horizontal = 7.dp, vertical = 3.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = qualityLabel,
+                            color = if (hasMultipleQualities) Color(0xFF38BDF8) else Color(0xFFCBD5E1),
+                            fontSize = 10.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            fontFamily = FontFamily.Monospace
                         )
                     }
 
-                    if (isHudVisible) {
-                        // Top-Right Actions (optional YouTube + Close)
-                        Row(
-                            modifier = Modifier
-                                .align(Alignment.TopEnd)
-                                .padding(12.dp),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            if (trailer.youtubeWatchUrl.isNotBlank()) {
-                                TrailerOverlayPillButton(
-                                    label = "YouTube ↗",
-                                    onClick = {
-                                        runCatching {
-                                            if (Desktop.isDesktopSupported()) {
-                                                Desktop.getDesktop().browse(URI(trailer.youtubeWatchUrl))
-                                            }
-                                        }
-                                    }
-                                )
-                            }
-                            TrailerClosePill(onClick = onCloseTrailer)
-                        }
-
-                        // Bottom Transport Bar
-                        Column(
-                            modifier = Modifier
-                                .align(Alignment.BottomCenter)
-                                .fillMaxWidth()
-                                .background(
-                                    Brush.verticalGradient(
-                                        colors = listOf(Color.Transparent, Color(0xD907090E))
-                                    )
-                                )
-                                .padding(horizontal = 14.dp, vertical = 10.dp)
-                        ) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(10.dp)
-                            ) {
-                                // Play / Pause
-                                Icon(
-                                    imageVector = if (trailerPlayer.isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
-                                    contentDescription = if (trailerPlayer.isPlaying) "Pause" else "Play",
-                                    tint = Color.White,
-                                    modifier = Modifier
-                                        .size(22.dp)
-                                        .clickable(
-                                            interactionSource = remember { MutableInteractionSource() },
-                                            indication = null,
-                                            onClick = {
-                                                lastPointerMoveMs = System.currentTimeMillis()
-                                                trailerPlayer.togglePlayPause()
-                                            }
-                                        )
-                                        .pointerHoverIcon(PointerIcon.Hand)
-                                )
-
-                                // Interactive Seek Bar
-                                val progressFraction = if (trailerPlayer.totalDurationMs > 0L) {
-                                    (trailerPlayer.currentTimeMs.toFloat() / trailerPlayer.totalDurationMs.toFloat())
-                                        .coerceIn(0f, 1f)
-                                } else {
-                                    trailerPlayer.positionFraction.coerceIn(0f, 1f)
+                    // 7. Captions (CC) Toggle Button
+                    Icon(
+                        imageVector = Icons.Rounded.ClosedCaption,
+                        contentDescription = "Captions",
+                        tint = if (isTrailerCaptionsOn) Color(0xFF38BDF8) else Color.White,
+                        modifier = Modifier
+                            .size(20.dp)
+                            .clickable(
+                                interactionSource = remember { MutableInteractionSource() },
+                                indication = null,
+                                onClick = {
+                                    lastPointerMoveMs = System.currentTimeMillis()
+                                    onToggleCaptions()
                                 }
-                                TrailerTrackBar(
-                                    fraction = progressFraction,
-                                    onSeekFraction = { frac ->
-                                        lastPointerMoveMs = System.currentTimeMillis()
-                                        trailerPlayer.seekToFraction(frac)
-                                    },
-                                    onScrubStateChanged = { scrubbing -> isScrubbing = scrubbing },
-                                    modifier = Modifier.weight(1f)
-                                )
+                            )
+                            .pointerHoverIcon(PointerIcon.Hand)
+                    )
 
-                                // Monospace Timecode
-                                val timeText = "${formatTrailerTime(trailerPlayer.currentTimeMs)} / ${formatTrailerTime(trailerPlayer.totalDurationMs)}"
-                                Text(
-                                    text = timeText,
-                                    color = Color(0xFFCBD5E1),
-                                    fontSize = 11.sp,
-                                    fontFamily = FontFamily.Monospace
-                                )
-
-                                // Mute / Unmute
-                                val isMutedOrZero = trailerPlayer.isMuted || trailerPlayer.volume == 0
-                                Icon(
-                                    imageVector = if (isMutedOrZero) Icons.AutoMirrored.Rounded.VolumeOff else Icons.AutoMirrored.Rounded.VolumeUp,
-                                    contentDescription = if (isMutedOrZero) "Unmute" else "Mute",
-                                    tint = Color.White,
-                                    modifier = Modifier
-                                        .size(18.dp)
-                                        .clickable(
-                                            interactionSource = remember { MutableInteractionSource() },
-                                            indication = null,
-                                            onClick = {
-                                                lastPointerMoveMs = System.currentTimeMillis()
-                                                trailerPlayer.toggleMute()
-                                            }
-                                        )
-                                        .pointerHoverIcon(PointerIcon.Hand)
-                                )
-
-                                // Compact Volume Slider
-                                val volFraction = if (trailerPlayer.isMuted) 0f else (trailerPlayer.volume / 100f).coerceIn(0f, 1f)
-                                TrailerTrackBar(
-                                    fraction = volFraction,
-                                    onSeekFraction = { frac ->
-                                        lastPointerMoveMs = System.currentTimeMillis()
-                                        trailerPlayer.setVolumeLevel((frac * 100f).toInt())
-                                    },
-                                    onScrubStateChanged = { scrubbing -> isScrubbing = scrubbing },
-                                    modifier = Modifier.width(64.dp)
-                                )
-                            }
-                        }
-                    }
+                    // 7. Fullscreen Toggle Button
+                    Icon(
+                        imageVector = if (isTrailerFullscreen) Icons.Rounded.FullscreenExit else Icons.Rounded.Fullscreen,
+                        contentDescription = if (isTrailerFullscreen) "Exit Fullscreen" else "Fullscreen",
+                        tint = Color.White,
+                        modifier = Modifier
+                            .size(20.dp)
+                            .clickable(
+                                interactionSource = remember { MutableInteractionSource() },
+                                indication = null,
+                                onClick = {
+                                    lastPointerMoveMs = System.currentTimeMillis()
+                                    onToggleFullscreen()
+                                }
+                            )
+                            .pointerHoverIcon(PointerIcon.Hand)
+                    )
                 }
             }
         }
@@ -3816,8 +4487,10 @@ fun ExternalTitlePreviewModal(
 
     val posterBitmap = rememberThumbnailBitmap(
         primaryUrl = enrichedResult.posterUrl.takeIf { it.isNotBlank() && it != enrichedResult.backdropUrl }
+            ?: enrichedResult.fallbackPosterUrls.firstOrNull { it != enrichedResult.backdropUrl }
             ?: modalPosterPair?.primaryUrl?.takeIf { it.isNotBlank() && it != enrichedResult.backdropUrl },
         fallbackUrl = enrichedResult.fallbackPosterUrl?.takeIf { it.isNotBlank() && it != enrichedResult.backdropUrl }
+            ?: enrichedResult.fallbackPosterUrls.firstOrNull { it != enrichedResult.backdropUrl && it != enrichedResult.posterUrl }
             ?: modalPosterPair?.fallbackUrl?.takeIf { it.isNotBlank() && it != enrichedResult.backdropUrl },
         accessToken = accessToken,
         userEmail = userEmail,

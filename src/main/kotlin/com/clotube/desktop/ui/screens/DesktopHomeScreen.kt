@@ -73,6 +73,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.font.FontWeight
@@ -105,7 +106,6 @@ import com.clotube.desktop.image.rememberCanonicalArtwork
 import com.clotube.desktop.model.DesktopEpisode
 import com.clotube.desktop.model.DesktopMediaItem
 import com.clotube.desktop.model.GlobalSearchResult
-import com.clotube.desktop.ui.components.DesktopGlobalSearchOverlay
 import com.clotube.desktop.ui.components.ExternalTitlePreviewModal
 import com.clotube.desktop.ui.components.YouTubeAmbientWorkspaceOverlay
 import com.clotube.desktop.ui.state.HeroSlotState
@@ -113,6 +113,8 @@ import com.clotube.desktop.ui.state.HeroSlotStateMachine
 import com.clotube.desktop.ui.components.DesktopFramePacer
 import com.clotube.desktop.ui.motion.FluidEntranceContainer
 import com.clotube.desktop.ui.motion.FluidMotionKit
+import com.clotube.desktop.ui.motion.LocalPosterTransitionState
+import com.clotube.desktop.ui.motion.PosterTransitionState
 import com.clotube.desktop.ui.theme.ClotubeStudioTokens
 import com.clotube.desktop.ui.theme.TypographicFallbackPoster
 import com.clotube.desktop.lifecycle.AppLifecycleManager
@@ -128,6 +130,7 @@ import kotlinx.coroutines.withContext
 
 enum class DesktopNavSection(val label: String, val icon: ImageVector) {
     HOME("Home", Icons.Rounded.Home),
+    DISCOVER("Discover", Icons.Rounded.Explore),
     MOVIES("Movies", Icons.Rounded.Movie),
     SERIES("Series", Icons.Rounded.Tv),
     WATCHLIST("Watchlist", Icons.Rounded.Bookmarks),
@@ -216,7 +219,9 @@ fun DesktopHomeScreen(
     val effectiveFullscreen = isFullscreen || isAppFullscreen
     var currentSection by remember(activeSection) { mutableStateOf(activeSection) }
     var searchQuery by remember { mutableStateOf("") }
-    var isSearchOverlayOpen by remember { mutableStateOf(false) }
+    var isSearchFieldFocused by remember { mutableStateOf(false) }
+    var isTrailerFullscreen by remember { mutableStateOf(false) }
+    var isSearchDetailOpen by remember { mutableStateOf(false) }
     var previewExternalResult by remember { mutableStateOf<GlobalSearchResult?>(null) }
     var targetedEpisodeId by remember { mutableStateOf<String?>(null) }
     val searchFocusRequester = remember { FocusRequester() }
@@ -228,24 +233,33 @@ fun DesktopHomeScreen(
     var isSidebarOpen by remember { mutableStateOf(false) }
     val coroutineScope = rememberCoroutineScope()
 
+    val recentSearchesRevision = DesktopSearchHistoryManager.recentSearchesRevision.intValue
+    val recentSearches = remember(userEmail, recentSearchesRevision) {
+        DesktopSearchHistoryManager.getRecentSearches(userEmail)
+    }
+
     // Reset search UI and clear cached online responses on profile switch
     LaunchedEffect(userEmail) {
         searchQuery = ""
-        isSearchOverlayOpen = false
+        isSearchFieldFocused = false
+        isTrailerFullscreen = false
+        isSearchDetailOpen = false
         previewExternalResult = null
         isSidebarOpen = false
         DesktopGlobalSearchEngine.clearCache()
     }
 
-    LaunchedEffect(selectedMovieForPlayer, selectedSeriesForDetail, effectiveFullscreen, isSearchOverlayOpen) {
-        if (selectedMovieForPlayer != null || selectedSeriesForDetail != null || effectiveFullscreen || isSearchOverlayOpen) {
+    LaunchedEffect(selectedMovieForPlayer, selectedSeriesForDetail, effectiveFullscreen) {
+        if (selectedMovieForPlayer != null || selectedSeriesForDetail != null || effectiveFullscreen) {
             isSidebarOpen = false
         }
     }
 
     val handleSignOut: () -> Unit = {
         searchQuery = ""
-        isSearchOverlayOpen = false
+        isSearchFieldFocused = false
+        isTrailerFullscreen = false
+        isSearchDetailOpen = false
         previewExternalResult = null
         isSidebarOpen = false
         DesktopGlobalSearchEngine.clearCache()
@@ -253,12 +267,43 @@ fun DesktopHomeScreen(
         onSignOut()
     }
 
-    val navigateTo: (DesktopNavSection) -> Unit = { section ->
+    val posterTransitionState = remember { PosterTransitionState() }
+
+    val openDiscoverAndFocusSearch: (Boolean) -> Unit = { requestFocus ->
+        posterTransitionState.clear()
         isSidebarOpen = false
         selectedSeriesForDetail = null
         selectedMovieForPlayer = null
         targetedEpisodeId = null
-        isSearchOverlayOpen = false
+        previewExternalResult = null
+        if (effectiveFullscreen) {
+            onToggleFullscreen()
+        }
+        if (currentSection != DesktopNavSection.DISCOVER) {
+            currentSection = DesktopNavSection.DISCOVER
+            onNavigateSection(DesktopNavSection.DISCOVER)
+        }
+        if (requestFocus) {
+            isSearchFieldFocused = true
+            try {
+                searchFocusRequester.requestFocus()
+            } catch (_: Throwable) {}
+        }
+    }
+
+    val navigateTo: (DesktopNavSection) -> Unit = { section ->
+        posterTransitionState.clear()
+        isSidebarOpen = false
+        selectedSeriesForDetail = null
+        selectedMovieForPlayer = null
+        targetedEpisodeId = null
+        if (section != DesktopNavSection.DISCOVER) {
+            isSearchFieldFocused = false
+            searchQuery = ""
+            focusManager.clearFocus()
+        }
+        isTrailerFullscreen = false
+        isSearchDetailOpen = false
         previewExternalResult = null
         if (effectiveFullscreen) {
             onToggleFullscreen()
@@ -276,18 +321,17 @@ fun DesktopHomeScreen(
         else series.filter { it.title.contains(searchQuery, ignoreCase = true) }
     }
 
-    // Keyboard Shortcuts (Ctrl+K to focus search & open overlay; ESC closes Drawer first, then External Modal, then search)
+    // Keyboard Shortcuts (Ctrl+K to switch to Discover & focus search; ESC closes Drawer, Modal, Dropdown, then search)
     val dispatcher = remember(focusManager) {
         KeyEventDispatcher { e ->
             if (e.id == KeyEvent.KEY_PRESSED) {
                 if ((e.isControlDown || e.isMetaDown) && e.keyCode == KeyEvent.VK_K) {
-                    isSidebarOpen = false
-                    isSearchOverlayOpen = true
-                    try {
-                        searchFocusRequester.requestFocus()
-                        true
-                    } catch (_: Throwable) { false }
+                    openDiscoverAndFocusSearch(true)
+                    true
                 } else if (e.keyCode == KeyEvent.VK_ESCAPE) {
+                    val isRecentDropdownOpen = isSearchFieldFocused &&
+                        searchQuery.trim().length < 2 &&
+                        recentSearches.isNotEmpty()
                     when {
                         isSidebarOpen -> {
                             isSidebarOpen = false
@@ -297,9 +341,22 @@ fun DesktopHomeScreen(
                             previewExternalResult = null
                             true
                         }
-                        isSearchOverlayOpen || searchQuery.isNotBlank() -> {
+                        isTrailerFullscreen || isSearchDetailOpen -> {
+                            false
+                        }
+                        isRecentDropdownOpen -> {
+                            isSearchFieldFocused = false
+                            focusManager.clearFocus()
+                            true
+                        }
+                        searchQuery.isNotBlank() -> {
                             searchQuery = ""
-                            isSearchOverlayOpen = false
+                            isSearchFieldFocused = false
+                            focusManager.clearFocus()
+                            true
+                        }
+                        isSearchFieldFocused -> {
+                            isSearchFieldFocused = false
                             focusManager.clearFocus()
                             true
                         }
@@ -320,14 +377,15 @@ fun DesktopHomeScreen(
 
     val isAnyPlayerActive = selectedMovieForPlayer != null || selectedSeriesForDetail != null
     val hideNavigation = effectiveFullscreen
-    val isSearchActive = !hideNavigation && (isSearchOverlayOpen || searchQuery.isNotBlank())
 
+    CompositionLocalProvider(LocalPosterTransitionState provides posterTransitionState) {
     Box(
         modifier = modifier
             .fillMaxSize()
             .background(ClotubeStudioTokens.VoidCanvas)
+            .onSizeChanged { posterTransitionState.viewportSize = it }
     ) {
-        // FULL-WIDTH WORKSPACE (Anchored Top Bar + Ambient Overlay + Screen Content + Search Overlay)
+        // FULL-WIDTH WORKSPACE (Anchored Top Bar + Ambient Overlay + Screen Content)
         var workspaceBounds by remember { mutableStateOf<Rect?>(null) }
         Box(
             modifier = Modifier
@@ -350,21 +408,22 @@ fun DesktopHomeScreen(
                         searchQuery = searchQuery,
                         onSearchChange = { next ->
                             searchQuery = next
-                            isSidebarOpen = false
-                            isSearchOverlayOpen = true
+                            openDiscoverAndFocusSearch(false)
                         },
+                        isSearchFieldFocused = isSearchFieldFocused,
                         onSearchFocusChanged = { focused ->
+                            isSearchFieldFocused = focused
                             if (focused) {
-                                isSidebarOpen = false
-                                isSearchOverlayOpen = true
+                                openDiscoverAndFocusSearch(false)
                             }
                         },
                         onSearchSubmit = {
+                            openDiscoverAndFocusSearch(false)
                             if (searchQuery.trim().length >= 2) {
                                 DesktopSearchHistoryManager.recordSearchQuery(userEmail, searchQuery)
                             }
                         },
-                        isSearchActive = isSearchOverlayOpen || searchQuery.isNotBlank(),
+                        isSearchActive = currentSection == DesktopNavSection.DISCOVER || isSearchFieldFocused || searchQuery.isNotBlank(),
                         searchFocusRequester = searchFocusRequester,
                         userName = userName.ifBlank { userEmail.substringBefore('@').ifBlank { "Clotube User" } },
                         userEmail = userEmail,
@@ -382,43 +441,44 @@ fun DesktopHomeScreen(
                     .fillMaxWidth()
                     .weight(1f)
             ) {
-                if (!isSearchActive) {
-                    val activeView: DesktopActiveView = when {
-                        selectedSeriesForDetail != null -> DesktopActiveView.Series(selectedSeriesForDetail!!, targetedEpisodeId)
-                        selectedMovieForPlayer != null -> DesktopActiveView.Movie(selectedMovieForPlayer!!)
-                        else -> DesktopActiveView.Library(currentSection)
-                    }
+                val activeView: DesktopActiveView = when {
+                    selectedSeriesForDetail != null -> DesktopActiveView.Series(selectedSeriesForDetail!!, targetedEpisodeId)
+                    selectedMovieForPlayer != null -> DesktopActiveView.Movie(selectedMovieForPlayer!!)
+                    else -> DesktopActiveView.Library(currentSection)
+                }
 
-                    AnimatedContent(
+                AnimatedContent(
                 targetState = activeView,
                 transitionSpec = {
                     val enteringDetailOrPlayer = (targetState is DesktopActiveView.Movie || targetState is DesktopActiveView.Series) && initialState is DesktopActiveView.Library
                     val exitingToLibrary = targetState is DesktopActiveView.Library && (initialState is DesktopActiveView.Movie || initialState is DesktopActiveView.Series)
 
                     if (enteringDetailOrPlayer) {
+                        val (originScale, originPivot) = posterTransitionState.computeOriginTransform(
+                            posterTransitionState.activeSpec
+                        )
                         (scaleIn(
-                            initialScale = 0.90f,
-                            animationSpec = tween(380, easing = CubicBezierEasing(0.16f, 1f, 0.3f, 1f))
+                            initialScale = originScale,
+                            transformOrigin = originPivot,
+                            animationSpec = tween(360, easing = FluidMotionKit.CinemaDecel)
                         ) + fadeIn(
-                            animationSpec = tween(280)
+                            animationSpec = tween(160, easing = FluidMotionKit.CinemaDecel)
                         )).togetherWith(
-                            scaleOut(
-                                targetScale = 1.05f,
-                                animationSpec = tween(260)
-                            ) + fadeOut(
-                                animationSpec = tween(200)
+                            fadeOut(
+                                animationSpec = tween(180)
                             )
                         )
                     } else if (exitingToLibrary) {
-                        (scaleIn(
-                            initialScale = 1.04f,
-                            animationSpec = tween(320, easing = CubicBezierEasing(0.16f, 1f, 0.3f, 1f))
-                        ) + fadeIn(
-                            animationSpec = tween(240)
-                        )).togetherWith(
+                        val (targetZoomScale, originPivot) = posterTransitionState.computeOriginTransform(
+                            posterTransitionState.activeSpec
+                        )
+                        fadeIn(
+                            animationSpec = tween(200)
+                        ).togetherWith(
                             scaleOut(
-                                targetScale = 0.92f,
-                                animationSpec = tween(260)
+                                targetScale = targetZoomScale.coerceAtLeast(0.14f),
+                                transformOrigin = originPivot,
+                                animationSpec = tween(280, easing = FluidMotionKit.CinemaDecel)
                             ) + fadeOut(
                                 animationSpec = tween(180)
                             )
@@ -587,6 +647,55 @@ fun DesktopHomeScreen(
                                     isSyncing = isSyncing
                                 )
                             }
+                            DesktopNavSection.DISCOVER -> {
+                                DesktopDiscoverScreen(
+                                    searchQuery = searchQuery,
+                                    userEmail = userEmail,
+                                    accessToken = accessToken,
+                                    movies = movies,
+                                    series = series,
+                                    onClearSearch = {
+                                        searchQuery = ""
+                                        isSearchFieldFocused = false
+                                        isTrailerFullscreen = false
+                                        isSearchDetailOpen = false
+                                        focusManager.clearFocus()
+                                    },
+                                    onOpenDriveMovie = { movieItem ->
+                                        searchQuery = ""
+                                        isSearchFieldFocused = false
+                                        isTrailerFullscreen = false
+                                        isSearchDetailOpen = false
+                                        previewExternalResult = null
+                                        focusManager.clearFocus()
+                                        selectedSeriesForDetail = null
+                                        targetedEpisodeId = null
+                                        selectedMovieForPlayer = movieItem
+                                        onMediaClick(movieItem)
+                                    },
+                                    onOpenDriveSeries = { seriesItem, episodeId ->
+                                        searchQuery = ""
+                                        isSearchFieldFocused = false
+                                        isTrailerFullscreen = false
+                                        isSearchDetailOpen = false
+                                        previewExternalResult = null
+                                        focusManager.clearFocus()
+                                        selectedMovieForPlayer = null
+                                        targetedEpisodeId = episodeId
+                                        selectedSeriesForDetail = seriesItem
+                                    },
+                                    onTrailerFullscreenChanged = { fs ->
+                                        isTrailerFullscreen = fs
+                                        if (fs != effectiveFullscreen) {
+                                            onFullscreenToggle(fs)
+                                        }
+                                    },
+                                    onDetailOrTrailerActiveChanged = { active ->
+                                        isSearchDetailOpen = active
+                                    },
+                                    modifier = Modifier.fillMaxSize()
+                                )
+                            }
                             DesktopNavSection.MOVIES -> {
                                 FigmaMoviesContent(
                                     movies = filteredMovies,
@@ -664,53 +773,7 @@ fun DesktopHomeScreen(
                     }
                 }
             }
-                }
             }
-        }
-
-        // Full-Page Workspace Global Search Overlay
-        if (isSearchActive) {
-            DesktopGlobalSearchOverlay(
-                searchQuery = searchQuery,
-                userEmail = userEmail,
-                accessToken = accessToken,
-                movies = movies,
-                series = series,
-                onSelectRecentQuery = { selectedQuery ->
-                    searchQuery = selectedQuery
-                    isSearchOverlayOpen = true
-                    try {
-                        searchFocusRequester.requestFocus()
-                    } catch (_: Throwable) {}
-                },
-                onDismiss = {
-                    searchQuery = ""
-                    isSearchOverlayOpen = false
-                    focusManager.clearFocus()
-                },
-                onOpenDriveMovie = { movieItem ->
-                    searchQuery = ""
-                    isSearchOverlayOpen = false
-                    previewExternalResult = null
-                    focusManager.clearFocus()
-                    selectedSeriesForDetail = null
-                    targetedEpisodeId = null
-                    selectedMovieForPlayer = movieItem
-                },
-                onOpenDriveSeries = { seriesItem, episodeId ->
-                    searchQuery = ""
-                    isSearchOverlayOpen = false
-                    previewExternalResult = null
-                    focusManager.clearFocus()
-                    selectedMovieForPlayer = null
-                    targetedEpisodeId = episodeId
-                    selectedSeriesForDetail = seriesItem
-                },
-                onOpenExternalPreview = { externalResult ->
-                    previewExternalResult = externalResult
-                },
-                modifier = Modifier.zIndex(20f)
-            )
         }
         }
 
@@ -735,6 +798,7 @@ fun DesktopHomeScreen(
             onDismiss = { previewExternalResult = null },
             modifier = Modifier.zIndex(50f)
         )
+    }
     }
     }
 }
@@ -878,6 +942,7 @@ private fun DesktopSlideInSidebarDrawer(
                     ) {
                         val navItems = listOf(
                             DesktopNavSection.HOME,
+                            DesktopNavSection.DISCOVER,
                             DesktopNavSection.MOVIES,
                             DesktopNavSection.SERIES,
                             DesktopNavSection.WATCHLIST,
@@ -996,6 +1061,7 @@ private fun DrawerNavItemRow(
 private fun DesktopFigmaTopBar(
     searchQuery: String,
     onSearchChange: (String) -> Unit,
+    isSearchFieldFocused: Boolean = false,
     onSearchFocusChanged: (Boolean) -> Unit = {},
     onSearchSubmit: () -> Unit = {},
     isSearchActive: Boolean = false,
@@ -1009,6 +1075,15 @@ private fun DesktopFigmaTopBar(
     onBrandClick: () -> Unit = {}
 ) {
     var showAccountMenu by remember { mutableStateOf(false) }
+    var searchPillWidthPx by remember { mutableIntStateOf(0) }
+    val recentSearchesRevision = DesktopSearchHistoryManager.recentSearchesRevision.intValue
+    val recentSearches = remember(userEmail, recentSearchesRevision) {
+        DesktopSearchHistoryManager.getRecentSearches(userEmail)
+    }
+    val showRecentDropdown = isSearchFieldFocused &&
+        searchQuery.trim().length < 2 &&
+        recentSearches.isNotEmpty() &&
+        searchPillWidthPx > 0
     val avatarKey = remember(userEmail) {
         val safeEmail = userEmail.trim().lowercase().replace(Regex("[^a-z0-9._@-]"), "_").ifBlank { "guest" }
         "user_avatar_$safeEmail"
@@ -1054,120 +1129,205 @@ private fun DesktopFigmaTopBar(
             Spacer(modifier = Modifier.width(24.dp))
 
             // Search Input Pill (borderless tonal at rest, subtle CinemaCobalt focus hairline when active)
-            Surface(
-                modifier = Modifier
-                    .weight(1f, fill = false)
-                    .widthIn(min = 320.dp, max = 440.dp)
-                    .height(36.dp)
-                .clip(RoundedCornerShape(10.dp))
-                .clickable(
-                    interactionSource = remember { MutableInteractionSource() },
-                    indication = null
-                ) {
-                    onSearchFocusChanged(true)
-                    try {
-                        searchFocusRequester.requestFocus()
-                    } catch (_: Throwable) {}
-                },
-            shape = RoundedCornerShape(10.dp),
-            color = ClotubeStudioTokens.ElevatedSurface,
-            border = if (searchBorderAlpha > 0.01f) {
-                BorderStroke(1.dp, ClotubeStudioTokens.CinemaCobalt.copy(alpha = 0.45f * searchBorderAlpha))
-            } else {
-                null
-            }
-        ) {
-            Row(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(horizontal = 14.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
+            Box(
+                modifier = Modifier.weight(1f, fill = false)
             ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    modifier = Modifier.weight(1f)
+                Surface(
+                    modifier = Modifier
+                        .widthIn(min = 320.dp, max = 440.dp)
+                        .height(36.dp)
+                        .onSizeChanged { searchPillWidthPx = it.width }
+                        .clip(RoundedCornerShape(10.dp))
+                        .clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null
+                        ) {
+                            onSearchFocusChanged(true)
+                            try {
+                                searchFocusRequester.requestFocus()
+                            } catch (_: Throwable) {}
+                        },
+                    shape = RoundedCornerShape(10.dp),
+                    color = ClotubeStudioTokens.ElevatedSurface,
+                    border = if (searchBorderAlpha > 0.01f) {
+                        BorderStroke(1.dp, ClotubeStudioTokens.CinemaCobalt.copy(alpha = 0.45f * searchBorderAlpha))
+                    } else {
+                        null
+                    }
                 ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Search,
-                        contentDescription = "Search",
-                        tint = if (isSearchActive) ClotubeStudioTokens.CinemaCobalt else ClotubeStudioTokens.TextMuted,
-                        modifier = Modifier.size(16.dp)
-                    )
-                    androidx.compose.foundation.text.BasicTextField(
-                        value = searchQuery,
-                        onValueChange = onSearchChange,
-                        singleLine = true,
-                        cursorBrush = SolidColor(ClotubeStudioTokens.CinemaCobalt),
-                        textStyle = androidx.compose.ui.text.TextStyle(
-                            color = Color.White,
-                            fontSize = 13.sp
-                        ),
-                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-                        keyboardActions = KeyboardActions(onSearch = { onSearchSubmit() }),
+                    Row(
                         modifier = Modifier
-                            .fillMaxWidth()
-                            .focusRequester(searchFocusRequester)
-                            .onFocusChanged { focusState ->
-                                onSearchFocusChanged(focusState.isFocused)
-                            }
-                            .onPreviewKeyEvent { keyEvent ->
-                                if (keyEvent.type == KeyEventType.KeyDown &&
-                                    (keyEvent.key == Key.Enter || keyEvent.key == Key.NumPadEnter)
-                                ) {
-                                    onSearchSubmit()
-                                    true
-                                } else {
-                                    false
-                                }
-                            },
-                        decorationBox = { innerTextField ->
-                            if (searchQuery.isEmpty()) {
-                                Text(
-                                    text = "Search Drive, TMDB, movies, series...",
-                                    color = ClotubeStudioTokens.TextMuted,
+                            .fillMaxSize()
+                            .padding(horizontal = 14.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Search,
+                                contentDescription = "Search",
+                                tint = if (isSearchActive) ClotubeStudioTokens.CinemaCobalt else ClotubeStudioTokens.TextMuted,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            androidx.compose.foundation.text.BasicTextField(
+                                value = searchQuery,
+                                onValueChange = onSearchChange,
+                                singleLine = true,
+                                cursorBrush = SolidColor(ClotubeStudioTokens.CinemaCobalt),
+                                textStyle = androidx.compose.ui.text.TextStyle(
+                                    color = Color.White,
                                     fontSize = 13.sp
+                                ),
+                                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                                keyboardActions = KeyboardActions(onSearch = { onSearchSubmit() }),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .focusRequester(searchFocusRequester)
+                                    .onFocusChanged { focusState ->
+                                        onSearchFocusChanged(focusState.isFocused)
+                                    }
+                                    .onPreviewKeyEvent { keyEvent ->
+                                        if (keyEvent.type == KeyEventType.KeyDown &&
+                                            (keyEvent.key == Key.Enter || keyEvent.key == Key.NumPadEnter)
+                                        ) {
+                                            onSearchSubmit()
+                                            true
+                                        } else {
+                                            false
+                                        }
+                                    },
+                                decorationBox = { innerTextField ->
+                                    if (searchQuery.isEmpty()) {
+                                        Text(
+                                            text = "Search Drive, TMDB, movies, series...",
+                                            color = ClotubeStudioTokens.TextMuted,
+                                            fontSize = 13.sp
+                                        )
+                                    }
+                                    innerTextField()
+                                }
+                            )
+                        }
+
+                        if (searchQuery.isNotEmpty()) {
+                            Icon(
+                                imageVector = Icons.Rounded.Close,
+                                contentDescription = "Clear",
+                                tint = ClotubeStudioTokens.TextSecondary,
+                                modifier = Modifier
+                                    .size(16.dp)
+                                    .clip(CircleShape)
+                                    .clickable {
+                                        onSearchChange("")
+                                        try {
+                                            searchFocusRequester.requestFocus()
+                                        } catch (_: Throwable) {}
+                                    }
+                                    .pointerHoverIcon(PointerIcon.Hand)
+                            )
+                        } else {
+                            Surface(
+                                shape = RoundedCornerShape(5.dp),
+                                color = ClotubeStudioTokens.ElevatedHover
+                            ) {
+                                Text(
+                                    text = "Ctrl K",
+                                    color = ClotubeStudioTokens.TextMuted,
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    style = ClotubeStudioTokens.TabularNumericStyle,
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
                                 )
                             }
-                            innerTextField()
                         }
-                    )
+                    }
                 }
 
-                if (searchQuery.isNotEmpty()) {
-                    Icon(
-                        imageVector = Icons.Rounded.Close,
-                        contentDescription = "Clear",
-                        tint = ClotubeStudioTokens.TextSecondary,
-                        modifier = Modifier
-                            .size(16.dp)
-                            .clip(CircleShape)
-                            .clickable {
-                                onSearchChange("")
-                                try {
-                                    searchFocusRequester.requestFocus()
-                                } catch (_: Throwable) {}
-                            }
-                            .pointerHoverIcon(PointerIcon.Hand)
-                    )
-                } else {
-                    Surface(
-                        shape = RoundedCornerShape(5.dp),
-                        color = ClotubeStudioTokens.ElevatedHover
+                if (showRecentDropdown) {
+                    val density = LocalDensity.current
+                    val dropdownWidthDp = with(density) { searchPillWidthPx.toDp() }
+                    val dropdownOffsetY = with(density) { 42.dp.roundToPx() }
+
+                    Popup(
+                        alignment = Alignment.TopStart,
+                        offset = IntOffset(x = 0, y = dropdownOffsetY),
+                        onDismissRequest = { onSearchFocusChanged(false) },
+                        properties = PopupProperties(focusable = false)
                     ) {
-                        Text(
-                            text = "Ctrl K",
-                            color = ClotubeStudioTokens.TextMuted,
-                            fontSize = 10.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            style = ClotubeStudioTokens.TabularNumericStyle,
-                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
-                        )
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = ClotubeStudioTokens.ElevatedSurface,
+                            border = BorderStroke(1.dp, ClotubeStudioTokens.HairlineDivider),
+                            shadowElevation = 16.dp,
+                            modifier = Modifier.width(dropdownWidthDp)
+                        ) {
+                            Column(modifier = Modifier.fillMaxWidth()) {
+                                // Compact header ("Recent" on left, "Clear" action on right)
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = "Recent",
+                                        color = ClotubeStudioTokens.TextMuted,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                    Text(
+                                        text = "Clear",
+                                        color = ClotubeStudioTokens.CinemaCobalt,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(4.dp))
+                                            .clickable {
+                                                DesktopSearchHistoryManager.clearRecentSearches(userEmail)
+                                            }
+                                            .pointerHoverIcon(PointerIcon.Hand)
+                                            .padding(horizontal = 4.dp, vertical = 2.dp)
+                                    )
+                                }
+
+                                HorizontalDivider(
+                                    color = ClotubeStudioTokens.HairlineDivider,
+                                    thickness = 1.dp
+                                )
+
+                                LazyColumn(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .heightIn(max = 280.dp)
+                                        .padding(vertical = 4.dp, horizontal = 6.dp),
+                                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                                ) {
+                                    items(
+                                        items = recentSearches,
+                                        key = { "dropdown_recent_${it.query.lowercase()}_${it.timestamp}" }
+                                    ) { entry ->
+                                        CompactRecentDropdownRow(
+                                            query = entry.query,
+                                            onClick = {
+                                                DesktopSearchHistoryManager.recordSearchQuery(userEmail, entry.query)
+                                                onSearchChange(entry.query)
+                                            },
+                                            onRemove = {
+                                                DesktopSearchHistoryManager.removeSearchQuery(userEmail, entry.query)
+                                            }
+                                        )
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
-        }
         }
 
         // Right Actions (Borderless Tonal Online Status Pill + Account)
@@ -1451,6 +1611,77 @@ private fun DesktopFigmaTopBar(
                     }
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun CompactRecentDropdownRow(
+    query: String,
+    onClick: () -> Unit,
+    onRemove: () -> Unit
+) {
+    val rowInteraction = remember { MutableInteractionSource() }
+    val rowHovered by rowInteraction.collectIsHoveredAsState()
+    val removeInteraction = remember { MutableInteractionSource() }
+    val removeHovered by removeInteraction.collectIsHoveredAsState()
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(34.dp)
+            .clip(RoundedCornerShape(6.dp))
+            .background(if (rowHovered) ClotubeStudioTokens.ElevatedHover else Color.Transparent)
+            .clickable(
+                interactionSource = rowInteraction,
+                indication = null,
+                onClick = onClick
+            )
+            .pointerHoverIcon(PointerIcon.Hand)
+            .padding(horizontal = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+        Row(
+            modifier = Modifier.weight(1f),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.History,
+                contentDescription = null,
+                tint = if (rowHovered) ClotubeStudioTokens.SoftIce else ClotubeStudioTokens.TextMuted,
+                modifier = Modifier.size(14.dp)
+            )
+            Text(
+                text = query,
+                color = if (rowHovered) Color.White else ClotubeStudioTokens.TextPrimary,
+                fontSize = 12.5.sp,
+                fontWeight = FontWeight.Normal,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+
+        Box(
+            modifier = Modifier
+                .size(22.dp)
+                .clip(CircleShape)
+                .background(if (removeHovered) Color(0x33FFFFFF) else Color.Transparent)
+                .clickable(
+                    interactionSource = removeInteraction,
+                    indication = null,
+                    onClick = onRemove
+                )
+                .pointerHoverIcon(PointerIcon.Hand),
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.Close,
+                contentDescription = "Remove $query",
+                tint = if (removeHovered) Color.White else ClotubeStudioTokens.TextMuted,
+                modifier = Modifier.size(13.dp)
+            )
         }
     }
 }
@@ -2166,8 +2397,10 @@ private fun FigmaMoviesContent(
             calculateLandscapeColumns(contentWidth, minCardWidth = 260.dp, spacing = spacing)
         }
         val movieRows = remember(displayMovies, columns) { displayMovies.chunked(columns) }
+        val listState = rememberLazyListState()
 
         LazyColumn(
+            state = listState,
             modifier = Modifier.fillMaxSize(),
             contentPadding = PaddingValues(start = 28.dp, end = 28.dp, top = 12.dp, bottom = 64.dp),
             verticalArrangement = Arrangement.spacedBy(24.dp)
@@ -2292,7 +2525,8 @@ private fun FigmaMoviesContent(
                             userEmail = userEmail,
                             accessToken = accessToken,
                             onViewAllClick = { selectedLanguage = lang },
-                            onMovieClick = onMovieClick
+                            onMovieClick = onMovieClick,
+                            isScrollInProgress = listState.isScrollInProgress
                         )
                     }
                 }
@@ -2323,7 +2557,8 @@ private fun FigmaMoviesContent(
                                         accessToken = accessToken,
                                         onClick = { onMovieClick(item) },
                                         modifier = Modifier.fillMaxWidth(),
-                                        isSeries = false
+                                        isSeries = false,
+                                        isScrollInProgress = listState.isScrollInProgress
                                     )
                                 }
                             }
@@ -2346,7 +2581,8 @@ private fun OttLanguageMovieShelf(
     userEmail: String,
     accessToken: String,
     onViewAllClick: () -> Unit,
-    onMovieClick: (DesktopMediaItem) -> Unit
+    onMovieClick: (DesktopMediaItem) -> Unit,
+    isScrollInProgress: Boolean = false
 ) {
     Column(modifier = Modifier.fillMaxWidth()) {
         // Header: title + count pill only (no scroll arrows or "View all")
@@ -2415,7 +2651,8 @@ private fun OttLanguageMovieShelf(
                                             accessToken = accessToken,
                                             onClick = { onMovieClick(item) },
                                             modifier = Modifier.fillMaxWidth(),
-                                            isSeries = false
+                                            isSeries = false,
+                                            isScrollInProgress = isScrollInProgress
                                         )
                                     }
                                 }
@@ -3010,8 +3247,8 @@ fun MediaCardContextMenuBox(
     val coroutineScope = rememberCoroutineScope()
     val watchlistRevision = DesktopWatchlistManager.watchlistRevision.intValue
 
-    val currentStatus = remember(item.id, item.title, userEmail, watchlistRevision) {
-        DesktopWatchlistManager.getStatusForMedia(userEmail, item.title, item.id)
+    val currentStatus = remember(item.id, item.title, item.releaseYear, userEmail, watchlistRevision) {
+        DesktopWatchlistManager.getStatusForMedia(userEmail, item.title, item.id, year = item.releaseYear)
     }
     val canRemoveFromWatchlist = currentStatus != null
 
@@ -3199,7 +3436,8 @@ fun MediaCardContextMenuBox(
                                                 mediaType = if (item.isSeries) WatchlistMediaType.SERIES else WatchlistMediaType.MOVIE,
                                                 status = statusOption,
                                                 driveId = item.id,
-                                                posterUrl = item.thumbnailUrl
+                                                posterUrl = item.thumbnailUrl,
+                                                year = item.releaseYear
                                             )
                                             DesktopWatchlistSync.pushLocalWatchlist(userEmail, accessToken)
                                         }
@@ -3382,7 +3620,8 @@ fun DesktopSeriesGridCard(
     accessToken: String,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
-    isSeries: Boolean = seriesItem.isSeries
+    isSeries: Boolean = seriesItem.isSeries,
+    isScrollInProgress: Boolean = false
 ) {
     val interactionSource = remember { MutableInteractionSource() }
     val isHovered by interactionSource.collectIsHoveredAsState()
@@ -3417,12 +3656,17 @@ fun DesktopSeriesGridCard(
     val watchlistRevision = DesktopWatchlistManager.watchlistRevision.intValue
     val historyRevision = DesktopWatchHistoryManager.historyRevision.intValue
 
-    val isExplicitlyRemoved = remember(seriesItem.id, seriesItem.title, userEmail, watchlistRevision) {
-        DesktopWatchlistManager.isExplicitlyRemovedFromWatchlist(userEmail, seriesItem.title, seriesItem.id)
+    val isExplicitlyRemoved = remember(seriesItem.id, seriesItem.title, seriesItem.releaseYear, userEmail, watchlistRevision) {
+        DesktopWatchlistManager.isExplicitlyRemovedFromWatchlist(
+            email = userEmail,
+            title = seriesItem.title,
+            driveId = seriesItem.id,
+            year = seriesItem.releaseYear
+        )
     }
-    val cardWatchlistStatus = remember(seriesItem.id, seriesItem.title, userEmail, watchlistRevision) {
+    val cardWatchlistStatus = remember(seriesItem.id, seriesItem.title, seriesItem.releaseYear, userEmail, watchlistRevision) {
         if (userEmail.isBlank()) null
-        else DesktopWatchlistManager.getStatusForMedia(userEmail, seriesItem.title, seriesItem.id)
+        else DesktopWatchlistManager.getStatusForMedia(userEmail, seriesItem.title, seriesItem.id, year = seriesItem.releaseYear)
     }
     val isCardHistoryWatched = remember(seriesItem.id, seriesItem.isSeries, userEmail, historyRevision) {
         !seriesItem.isSeries && userEmail.isNotBlank() && DesktopWatchHistoryManager.isEpisodeWatched(userEmail, seriesItem.id)
@@ -3468,15 +3712,9 @@ fun DesktopSeriesGridCard(
                 .graphicsLayer {
                     scaleX = cardScale
                     scaleY = cardScale
-                    clip = false
+                    clip = true
+                    shape = SeriesCardPosterShape
                 }
-                .shadow(
-                    elevation = if (isHovered) 14.dp else 0.dp,
-                    shape = SeriesCardPosterShape,
-                    ambientColor = Color(0x99000000),
-                    spotColor = Color(0x99000000)
-                )
-                .clip(SeriesCardPosterShape)
                 .background(ClotubeStudioTokens.ElevatedSurface)
         ) {
             if (posterBitmap != null) {
@@ -3484,6 +3722,7 @@ fun DesktopSeriesGridCard(
                     bitmap = posterBitmap,
                     contentDescription = seriesItem.title,
                     contentScale = ContentScale.Crop,
+                    filterQuality = if (isScrollInProgress) FilterQuality.Low else FilterQuality.Medium,
                     modifier = Modifier.fillMaxSize()
                 )
             } else {

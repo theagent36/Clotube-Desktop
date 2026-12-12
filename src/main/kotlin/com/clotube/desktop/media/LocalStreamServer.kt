@@ -7,7 +7,10 @@ import java.io.InputStream
 import java.io.OutputStream
 import java.net.HttpURLConnection
 import java.net.InetSocketAddress
+import java.net.URI
 import java.net.URL
+import java.net.URLDecoder
+import java.net.URLEncoder
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -32,6 +35,9 @@ object LocalStreamServer {
             s.executor = executor
             s.createContext("/stream") { exchange ->
                 handleStream(exchange)
+            }
+            s.createContext("/proxy") { exchange ->
+                handleProxy(exchange)
             }
             s.start()
             server = s
@@ -74,6 +80,21 @@ object LocalStreamServer {
     fun getStreamUrl(fileId: String, token: String): String {
         val port = start()
         return "http://127.0.0.1:$port/stream?id=$fileId&token=$token"
+    }
+
+    fun buildProxyUrl(targetUrl: String, referer: String = ""): String {
+        val trimmedUrl = targetUrl.trim()
+        if (trimmedUrl.isBlank()) return trimmedUrl
+        if (trimmedUrl.startsWith("http://127.0.0.1:", ignoreCase = true) ||
+            trimmedUrl.startsWith("http://localhost:", ignoreCase = true)
+        ) {
+            return trimmedUrl
+        }
+        val port = start()
+        if (port <= 0) return trimmedUrl
+        val encodedUrl = URLEncoder.encode(trimmedUrl, "UTF-8")
+        val encodedRef = URLEncoder.encode(referer.trim(), "UTF-8")
+        return "http://127.0.0.1:$port/proxy?url=$encodedUrl&ref=$encodedRef"
     }
 
     private fun openDriveConnection(
@@ -252,6 +273,255 @@ object LocalStreamServer {
             // Client closed connection (e.g. player switched episodes / closed old stream)
         } catch (e: Exception) {
             // Client closed connection during scrub or network dropped
+        } finally {
+            try { currentInput?.close() } catch (_: Exception) {}
+            try { output?.close() } catch (_: Exception) {}
+            try { conn?.disconnect() } catch (_: Exception) {}
+            try { exchange.close() } catch (_: Exception) {}
+        }
+    }
+
+    private fun parseRawQueryParams(rawQuery: String?): Map<String, String> {
+        if (rawQuery.isNullOrBlank()) return emptyMap()
+        val result = linkedMapOf<String, String>()
+        for (pair in rawQuery.split("&")) {
+            if (pair.isBlank()) continue
+            val idx = pair.indexOf('=')
+            val rawKey = if (idx >= 0) pair.substring(0, idx) else pair
+            val rawVal = if (idx >= 0) pair.substring(idx + 1) else ""
+            val key = runCatching { URLDecoder.decode(rawKey, "UTF-8") }.getOrDefault(rawKey)
+            val value = runCatching { URLDecoder.decode(rawVal, "UTF-8") }.getOrDefault(rawVal)
+            result[key] = value
+        }
+        return result
+    }
+
+    private fun extractOrigin(referer: String): String? {
+        if (referer.isBlank()) return null
+        return runCatching {
+            val uri = URI(referer)
+            if (!uri.scheme.isNullOrBlank() && !uri.authority.isNullOrBlank()) {
+                "${uri.scheme}://${uri.authority}"
+            } else {
+                null
+            }
+        }.getOrNull()
+    }
+
+    private fun openProxyConnection(
+        targetUrl: String,
+        referer: String,
+        rangeHeader: String?,
+        requestMethod: String
+    ): Pair<HttpURLConnection, String> {
+        var currentUrl = targetUrl
+        var redirectCount = 0
+        val effectiveMethod = if (requestMethod.equals("HEAD", ignoreCase = true)) "HEAD" else "GET"
+        val origin = extractOrigin(referer)
+
+        while (true) {
+            val conn = (URI(currentUrl).toURL().openConnection() as HttpURLConnection).apply {
+                this.requestMethod = effectiveMethod
+                setRequestProperty(
+                    "User-Agent",
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+                )
+                if (referer.isNotBlank()) {
+                    setRequestProperty("Referer", referer)
+                }
+                if (!origin.isNullOrBlank()) {
+                    setRequestProperty("Origin", origin)
+                }
+                if (!rangeHeader.isNullOrBlank()) {
+                    setRequestProperty("Range", rangeHeader)
+                }
+                setRequestProperty("Accept", "*/*")
+                setRequestProperty("Accept-Encoding", "identity")
+                connectTimeout = 10000
+                readTimeout = 20000
+                instanceFollowRedirects = false
+            }
+
+            val status = try {
+                conn.responseCode
+            } catch (e: Exception) {
+                try { conn.disconnect() } catch (_: Exception) {}
+                throw e
+            }
+
+            if (status in listOf(301, 302, 303, 307, 308) && redirectCount < 8) {
+                val newLocation = conn.getHeaderField("Location")
+                conn.disconnect()
+                if (!newLocation.isNullOrBlank()) {
+                    currentUrl = runCatching { URI(currentUrl).resolve(newLocation).toString() }
+                        .getOrDefault(newLocation)
+                    redirectCount++
+                    continue
+                }
+            }
+            return conn to currentUrl
+        }
+    }
+
+    private fun rewriteHlsManifest(manifestText: String, baseUrl: String, referer: String): String {
+        val baseUri = runCatching { URI(baseUrl) }.getOrNull() ?: return manifestText
+        val uriAttrRegex = Regex("""URI="([^"]+)"""")
+        return manifestText.lineSequence().joinToString("\n") { line ->
+            val trimmed = line.trim()
+            when {
+                trimmed.isEmpty() -> line
+                trimmed.startsWith("#") -> {
+                    uriAttrRegex.replace(line) { match ->
+                        val rawUri = match.groupValues[1]
+                        val absUri = runCatching { baseUri.resolve(rawUri).toString() }.getOrDefault(rawUri)
+                        val proxied = buildProxyUrl(absUri, referer)
+                        """URI="$proxied""""
+                    }
+                }
+                else -> {
+                    val absUri = runCatching { baseUri.resolve(trimmed).toString() }.getOrDefault(trimmed)
+                    buildProxyUrl(absUri, referer)
+                }
+            }
+        }
+    }
+
+    private fun handleProxy(exchange: HttpExchange) {
+        val params = parseRawQueryParams(exchange.requestURI.rawQuery)
+        val targetUrl = params["url"]?.trim().orEmpty()
+        val referer = params["ref"]?.trim().orEmpty()
+
+        if (!targetUrl.startsWith("http://", ignoreCase = true) &&
+            !targetUrl.startsWith("https://", ignoreCase = true)
+        ) {
+            exchange.sendResponseHeaders(400, -1)
+            exchange.close()
+            return
+        }
+
+        val clientRange = exchange.requestHeaders.getFirst("Range")
+        var conn: HttpURLConnection? = null
+        var currentInput: InputStream? = null
+        var output: OutputStream? = null
+
+        try {
+            val (openedConn, finalUrl) = openProxyConnection(targetUrl, referer, clientRange, exchange.requestMethod)
+            conn = openedConn
+            val responseCode = conn.responseCode
+
+            val acceptRanges = conn.getHeaderField("Accept-Ranges") ?: "bytes"
+            exchange.responseHeaders.set("Accept-Ranges", acceptRanges)
+            conn.getHeaderField("Content-Range")?.let { cr ->
+                exchange.responseHeaders.set("Content-Range", cr)
+            }
+            val contentType = conn.getHeaderField("Content-Type")
+            if (!contentType.isNullOrBlank()) {
+                exchange.responseHeaders.set("Content-Type", contentType)
+            }
+
+            if (exchange.requestMethod.equals("HEAD", ignoreCase = true)) {
+                val headStatus = if (responseCode in 200..299) 200 else responseCode
+                exchange.sendResponseHeaders(headStatus, -1)
+                exchange.close()
+                conn.disconnect()
+                return
+            }
+
+            val isHlsPlaylist = responseCode in 200..299 && (
+                (contentType?.contains("mpegurl", ignoreCase = true) == true) ||
+                    finalUrl.substringBefore('?').endsWith(".m3u8", ignoreCase = true) ||
+                    finalUrl.substringBefore('?').endsWith(".m3u", ignoreCase = true)
+                )
+
+            if (isHlsPlaylist) {
+                val playlistText = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+                val rewritten = rewriteHlsManifest(playlistText, finalUrl, referer)
+                val bytes = rewritten.toByteArray(Charsets.UTF_8)
+                exchange.responseHeaders.set("Content-Type", "application/vnd.apple.mpegurl; charset=utf-8")
+                exchange.sendResponseHeaders(responseCode, bytes.size.toLong())
+                output = exchange.responseBody
+                output.write(bytes)
+                output.flush()
+                return
+            }
+
+            val contentLength = conn.contentLengthLong
+            val responseStatus = if (responseCode == 200 && !clientRange.isNullOrBlank()) 206 else responseCode
+            val bodyLenHeader = if (responseCode in 200..299) {
+                if (contentLength > 0L) contentLength else 0L
+            } else {
+                -1L
+            }
+            exchange.sendResponseHeaders(responseStatus, bodyLenHeader)
+            if (bodyLenHeader < 0L) return
+
+            output = exchange.responseBody
+            currentInput = conn.inputStream
+
+            val buffer = ByteArray(64 * 1024)
+            var bytesWritten = 0L
+
+            while (true) {
+                if (contentLength > 0L && bytesWritten >= contentLength) break
+
+                val read = try {
+                    currentInput?.read(buffer) ?: -1
+                } catch (_: Exception) {
+                    -2
+                }
+
+                if (read == -1) {
+                    break
+                } else if (read > 0) {
+                    try {
+                        output.write(buffer, 0, read)
+                        bytesWritten += read
+                    } catch (_: java.io.IOException) {
+                        break
+                    } catch (_: Exception) {
+                        break
+                    }
+                } else if (read == -2) {
+                    try { currentInput?.close() } catch (_: Exception) {}
+                    val startOffset = if (!clientRange.isNullOrBlank()) {
+                        val start = clientRange.removePrefix("bytes=").substringBefore('-').toLongOrNull() ?: 0L
+                        start + bytesWritten
+                    } else {
+                        bytesWritten
+                    }
+                    val resumeRange = "bytes=$startOffset-"
+
+                    var reconnected = false
+                    for (attempt in 1..5) {
+                        if (server == null || Thread.currentThread().isInterrupted) break
+                        var retryConn: HttpURLConnection? = null
+                        try {
+                            Thread.sleep(600L)
+                            retryConn = openProxyConnection(finalUrl, referer, resumeRange, "GET").first
+                            if (retryConn.responseCode in 200..299) {
+                                val nextInput = retryConn.inputStream
+                                try { conn?.disconnect() } catch (_: Exception) {}
+                                currentInput = nextInput
+                                conn = retryConn
+                                retryConn = null
+                                reconnected = true
+                                break
+                            }
+                        } catch (_: InterruptedException) {
+                            Thread.currentThread().interrupt()
+                            break
+                        } catch (_: Exception) {
+                        } finally {
+                            try { retryConn?.disconnect() } catch (_: Exception) {}
+                        }
+                    }
+                    if (!reconnected) break
+                }
+            }
+        } catch (_: java.io.IOException) {
+            // Client closed connection or upstream aborted
+        } catch (_: Exception) {
+            // Unexpected proxy error
         } finally {
             try { currentInput?.close() } catch (_: Exception) {}
             try { output?.close() } catch (_: Exception) {}

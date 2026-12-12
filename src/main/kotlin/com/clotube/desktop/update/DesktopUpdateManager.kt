@@ -25,7 +25,7 @@ object DesktopUpdateManager {
         "https://api.github.com/repos/theagent36/Clotube-Desktop/releases/latest"
 
     // Fallback version used only when running via `.\gradlew.bat run` (where jpackage.app-version is null)
-    private const val DEV_FALLBACK_VERSION = "2.1.8"
+    private const val DEV_FALLBACK_VERSION = "2.2.0"
 
     private const val MAX_DOWNLOAD_ATTEMPTS = 5
     private const val CONNECT_TIMEOUT_SEC = 30L
@@ -72,28 +72,29 @@ object DesktopUpdateManager {
     }
 
     private fun getEmbeddedLatestRelease(version: String): CachedReleaseNoteEntry {
-        val targetVersion = if (version.isBlank() || version in listOf("2.0.9", "2.1.1", "2.1.2", "2.1.3", "2.1.4", "2.1.5", "2.1.6", "2.1.7", "2.1.8")) "2.1.8" else version
-        val title = if (targetVersion == "2.1.8") {
-            "Memory & Native Resource Stability Overhaul"
+        val targetVersion = if (version.isBlank() || version in listOf("2.0.9", "2.1.1", "2.1.2", "2.1.3", "2.1.4", "2.1.5", "2.1.6", "2.1.7", "2.1.8", "2.2.0")) "2.2.0" else version
+        val title = if (targetVersion == "2.2.0") {
+            "Discover Page, Semantic Search & Inline Trailer Overhaul"
         } else {
             "What's New in Clotube v$targetVersion"
         }
 
         val body = """
-            ### Memory & Native Resource Stability
-            - **Off-Heap Skia Memory Disposal:** Properly closed native Skia `Image`, `Surface`, and `Data` allocations across `DesktopThumbnailLoader` and `DesktopCanonicalImageCache` immediately after decode and downsampling, eliminating silent off-heap RAM growth during library browsing and prefetching.
-            - **Zero OS Thread Leaks During Playback:** Replaced per-play unclosed `ScheduledExecutorService` creation in `DirectMemoryVideoPlayer` with a shared daemon thread pool and synchronized `WindowsScreenWakeLock` updates under the native lifecycle lock.
-            - **Rapid Episode-Switch Hardening:** Fixed an edge case in `DesktopSeriesDetailScreen` where rapidly clicking episodes or pressing `N` could orphan an active LibVLC player instance before teardown completed.
-            - **Windows GDI Cursor Handle Fix:** Hoisted custom invisible cursor creation in both the Movie and Series players to shared singletons, preventing native Win32 `HCURSOR` handle leaks across player mounts and fullscreen toggles.
+            ### Discover Page & Content Discovery
+            - **Dedicated Discover Experience:** Added a full-featured Discover page for browsing curated rows, trending titles, and genre-filtered catalogs without leaving the desktop client.
+            - **Inline Trailer Playback:** Overhauled trailer playback to stream inline with smooth transitions, mute/unmute controls, and automatic lifecycle cleanup when navigating away.
 
-            ### Networking & Account-Switch Hygiene
-            - **Clean Proxy & Metadata Connection Teardown:** Added proper worker executor shutdown and dead-connection cleanup in `LocalStreamServer`, plus guaranteed `HttpURLConnection.disconnect()` cleanup across all metadata resolvers.
-            - **Complete Sign-Out Cache Clearing:** Wired `DesktopGlobalSearchEngine`, `DesktopOnlineMetadataResolver`, and thumbnail URL hash caches to clear cleanly on sign-out and profile switches.
+            ### Semantic Search & Library Intelligence
+            - **Semantic Search Engine:** Upgraded global search with semantic matching alongside exact title and metadata queries for faster, more forgiving content discovery.
+            - **Unified Result Ranking:** Improved relevance scoring across movies, series, and episodes with instant keyboard navigation.
+
+            ### Stability & Performance
+            - **Player & Resource Hygiene:** Preserved off-heap Skia disposal, shared daemon thread pools, and clean LibVLC teardown across rapid navigation and trailer switches.
         """.trimIndent()
 
         return CachedReleaseNoteEntry(
             version = targetVersion,
-            tagName = if (targetVersion == "2.1.8") "v2.1.8" else "v$targetVersion",
+            tagName = if (targetVersion == "2.2.0") "v2.2.0" else "v$targetVersion",
             title = title,
             body = body
         )

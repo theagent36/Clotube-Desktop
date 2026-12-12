@@ -17,6 +17,7 @@ data class GlobalSearchResult(
     val rating: Double = 0.0,
     val posterUrl: String = "",
     val fallbackPosterUrl: String? = null,
+    val candidatePosterUrls: List<String> = emptyList(),
     val backdropUrl: String = "",
     val genre: String = "",
     val castSubtitle: String = "",
@@ -28,9 +29,17 @@ data class GlobalSearchResult(
     val episodeNumber: Int? = null,
     val externalSource: String = "",
     val externalId: String = "",
+    val popularity: Double = 0.0,
+    val voteCount: Int = 0,
+    val imdbRank: Int = Int.MAX_VALUE,
+    val titleMatchScore: Int = 0,
+    val popularityScore: Int = 0,
     val relevanceScore: Int = 0,
     val matchedProviderIds: Set<String> = emptySet()
 ) {
     val isSeries: Boolean
         get() = mediaType == SearchMediaType.TV_SERIES || mediaType == SearchMediaType.EPISODE
+
+    val fallbackPosterUrls: List<String>
+        get() = candidatePosterUrls.filter { it.isNotBlank() && it != posterUrl }
 }

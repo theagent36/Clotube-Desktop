@@ -159,6 +159,9 @@ fun setupLibVlcEnvironment() {
 }
 
 fun main() {
+    System.setProperty("skiko.renderApi", "DIRECT3D")
+    System.setProperty("skiko.vsync.enabled", "true")
+
     // 0. Install Global Uncaught Exception Handler to prevent native Swing Error popups on network drops
     val defaultHandler = Thread.getDefaultUncaughtExceptionHandler()
     Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
@@ -194,7 +197,6 @@ fun main() {
     System.setProperty("sun.awt.noerasebackground", "true")
     System.setProperty("sun.awt.erasebackgroundonresize", "false")
     System.setProperty("compose.interop.blending", "false")
-    System.setProperty("skiko.renderApi", "DIRECT3D")
 
     try {
         val black = AwtColor.BLACK
@@ -368,7 +370,8 @@ fun main() {
                     } else {
                         App(
                             isFullscreen = isFullscreenActive,
-                            onToggleFullscreen = { isFullscreenActive = !isFullscreenActive }
+                            onToggleFullscreen = { isFullscreenActive = !isFullscreenActive },
+                            onFullscreenToggle = { target -> isFullscreenActive = target }
                         )
                     }
                 }

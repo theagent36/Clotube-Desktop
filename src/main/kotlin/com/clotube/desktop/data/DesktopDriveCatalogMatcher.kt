@@ -163,6 +163,8 @@ object DesktopDriveCatalogMatcher {
         val externalSection = (enrichedLocal.filterNot { it.isInDrive } + unmatchedOnline)
             .sortedWith(
                 compareByDescending<GlobalSearchResult> { it.relevanceScore }
+                    .thenByDescending { it.voteCount }
+                    .thenByDescending { it.popularity }
                     .thenByDescending { it.rating }
                     .thenBy { it.title.lowercase() }
             )
@@ -227,8 +229,10 @@ object DesktopDriveCatalogMatcher {
                 val normOnline = normalizeTitle(rawOnline)
                 if (normOnline.isBlank()) continue
 
-                // Tier 1: Exact Normalized Match
-                if (normDrive == normOnline) {
+                // Tier 1: Exact Normalized Match (including Roman numeral & '&'/'and' canonical parity)
+                if (normDrive == normOnline ||
+                    normalizeMatcherVariant(rawDrive) == normalizeMatcherVariant(rawOnline)
+                ) {
                     return TIER_1_EXACT
                 }
 
@@ -337,9 +341,17 @@ object DesktopDriveCatalogMatcher {
         }
         val mergedProviderIds = (driveItem.matchedProviderIds + verifiedOnlineAliases).toSet()
 
+        val mergedCandidatePosters = buildList {
+            if (resolvedPoster.isNotBlank()) add(resolvedPoster)
+            if (!resolvedFallbackPoster.isNullOrBlank()) add(resolvedFallbackPoster)
+            addAll(driveItem.candidatePosterUrls)
+            addAll(onlineItem.candidatePosterUrls)
+        }.map { it.trim() }.filter { it.isNotBlank() }.distinct()
+
         return driveItem.copy(
             posterUrl = resolvedPoster,
             fallbackPosterUrl = resolvedFallbackPoster,
+            candidatePosterUrls = mergedCandidatePosters,
             backdropUrl = driveItem.backdropUrl.ifBlank { onlineItem.backdropUrl },
             overview = driveItem.overview.ifBlank { onlineItem.overview },
             year = driveItem.year.ifBlank { onlineItem.year },
@@ -348,6 +360,9 @@ object DesktopDriveCatalogMatcher {
             castSubtitle = driveItem.castSubtitle.ifBlank { onlineItem.castSubtitle },
             imdbId = driveItem.imdbId.ifBlank { onlineItem.imdbId },
             externalId = resolvedExternalId,
+            popularity = maxOf(driveItem.popularity, onlineItem.popularity),
+            voteCount = maxOf(driveItem.voteCount, onlineItem.voteCount),
+            imdbRank = minOf(driveItem.imdbRank, onlineItem.imdbRank),
             matchedProviderIds = mergedProviderIds
         )
     }
@@ -360,6 +375,21 @@ object DesktopDriveCatalogMatcher {
             host == "docs.google.com" ||
             host == "googleusercontent.com" || host.endsWith(".googleusercontent.com") ||
             host == "lh3.google.com" || host.endsWith(".google.com") && host.startsWith("lh")
+    }
+
+    private fun normalizeMatcherVariant(raw: String): String {
+        val base = normalizeTitle(raw.replace("&", " and "))
+        if (base.isBlank()) return ""
+        return base.split(' ').joinToString(" ") { token ->
+            when (token) {
+                "ii" -> "2"
+                "iii" -> "3"
+                "iv" -> "4"
+                "v" -> "5"
+                "vi" -> "6"
+                else -> token
+            }
+        }
     }
 
     private fun distinctRawTitles(item: GlobalSearchResult): List<String> {

@@ -95,12 +95,84 @@ object DesktopWatchlistManager {
         profileLocks.computeIfAbsent(DesktopProfileManager.sanitizeEmail(email)) { Any() }
 
     private val UUID_REGEX = Regex("^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+    private val PURE_OR_RANGE_YEAR_REGEX = Regex("^(19\\d{2}|20\\d{2})(?:\\s*[–\\-].*)?$")
+    private val TAGGED_YEAR_REGEX = Regex("(?:\\(|\\[)\\s*(19\\d{2}|20\\d{2})\\s*(?:\\)|\\])")
 
     // Observable Compose revision counter to recompose search results, cards, and Watchlist tab
     val watchlistRevision = mutableIntStateOf(0)
 
     fun notifyMutation() {
         watchlistRevision.intValue++
+    }
+
+    /**
+     * Extracts a valid 4-digit release year (`1900..2099`) from an explicit year string
+     * or parenthesized/bracketed year tag in a title (e.g., `"Taken (2008).mkv"` -> `2008`).
+     */
+    fun extractYear(raw: String?): Int? {
+        val trimmed = raw?.trim().orEmpty()
+        if (trimmed.isBlank()) return null
+        PURE_OR_RANGE_YEAR_REGEX.matchEntire(trimmed)?.groupValues?.getOrNull(1)?.toIntOrNull()?.let { y ->
+            if (y in 1900..2099) return y
+        }
+        TAGGED_YEAR_REGEX.find(trimmed)?.groupValues?.getOrNull(1)?.toIntOrNull()?.let { y ->
+            if (y in 1900..2099) return y
+        }
+        return null
+    }
+
+    private fun normalizeCanonicalExternalToken(raw: String?): String? {
+        val trimmed = raw?.trim().orEmpty()
+        if (trimmed.isBlank()) return null
+        val lower = trimmed.lowercase()
+        return when {
+            lower.startsWith("imdb_tt") -> lower.removePrefix("imdb_")
+            lower.startsWith("cinemeta_tt") -> lower.removePrefix("cinemeta_")
+            else -> lower
+        }
+    }
+
+    fun extractCanonicalExternalIds(entry: WatchlistEntry): Set<String> {
+        val ids = LinkedHashSet<String>()
+        normalizeCanonicalExternalToken(entry.externalId)?.let { ids.add(it) }
+        if (isExternalCanonicalId(entry.driveId)) {
+            normalizeCanonicalExternalToken(entry.driveId)?.let { ids.add(it) }
+        }
+        if (isExternalCanonicalId(entry.id)) {
+            normalizeCanonicalExternalToken(entry.id)?.let { ids.add(it) }
+        }
+        for (alias in entry.providerAliases) {
+            val trimmed = alias.trim()
+            if (trimmed.startsWith("tt", ignoreCase = true) ||
+                trimmed.startsWith("tmdb_", ignoreCase = true) ||
+                isExternalCanonicalId(trimmed)
+            ) {
+                normalizeCanonicalExternalToken(trimmed)?.let { ids.add(it) }
+            }
+        }
+        return ids
+    }
+
+    fun extractCanonicalExternalIds(result: GlobalSearchResult): Set<String> {
+        val ids = LinkedHashSet<String>()
+        normalizeCanonicalExternalToken(result.imdbId)?.let { ids.add(it) }
+        val ext = result.externalId.trim()
+        if (ext.isNotBlank() && (isExternalCanonicalId(ext) || !result.isInDrive || ext != result.id)) {
+            normalizeCanonicalExternalToken(ext)?.let { ids.add(it) }
+        }
+        if (isExternalCanonicalId(result.id)) {
+            normalizeCanonicalExternalToken(result.id)?.let { ids.add(it) }
+        }
+        for (pid in result.matchedProviderIds) {
+            val trimmed = pid.trim()
+            if (trimmed.startsWith("tt", ignoreCase = true) ||
+                trimmed.startsWith("tmdb_", ignoreCase = true) ||
+                isExternalCanonicalId(trimmed)
+            ) {
+                normalizeCanonicalExternalToken(trimmed)?.let { ids.add(it) }
+            }
+        }
+        return ids
     }
 
     fun normalizeTitle(rawTitle: String): String {
@@ -193,9 +265,9 @@ object DesktopWatchlistManager {
             return false
         }
 
-        val aYear = a.year.trim()
-        val bYear = b.year.trim()
-        if (aYear.length == 4 && bYear.length == 4 && aYear != bYear) {
+        val aYear = extractYear(a.year) ?: extractYear(a.title)
+        val bYear = extractYear(b.year) ?: extractYear(b.title)
+        if (aYear != null && bYear != null && kotlin.math.abs(aYear - bYear) > 1) {
             return false
         }
 
@@ -349,87 +421,187 @@ object DesktopWatchlistManager {
 
     /**
      * Resolves status for a Drive item or title query.
-     * Matches by driveId/externalId/id first, falling back to normalizedTitle so deleted-and-readded
-     * Drive files or cross-device external entries retain their status.
+     * Matches by driveId/externalId/id first, falling back to normalizedTitle only when
+     * release year and external canonical IDs are compatible.
      */
-    fun getStatusForMedia(email: String, title: String, driveId: String? = null): WatchlistStatus? {
+    fun getStatusForMedia(
+        email: String,
+        title: String,
+        driveId: String? = null,
+        year: String? = null,
+        externalId: String? = null
+    ): WatchlistStatus? {
         if (email.isBlank()) return null
         val list = loadLocalSync(email)
         val norm = normalizeTitle(title)
         val catalogNorm = DesktopDriveCatalogMatcher.normalizeTitle(title)
         val foldedNorm = foldCrossDeviceKey(title)
+        val cleanDriveId = driveId?.trim()?.takeIf { it.isNotBlank() }
+        val queryYear = extractYear(year) ?: extractYear(title)
+        val queryExtIds = linkedSetOf<String>().apply {
+            normalizeCanonicalExternalToken(externalId)?.let { add(it) }
+            if (isExternalCanonicalId(cleanDriveId)) {
+                normalizeCanonicalExternalToken(cleanDriveId)?.let { add(it) }
+            }
+        }
 
         val match = synchronized(getProfileLock(email)) {
-            list.firstOrNull {
-                !it.isDeleted && !driveId.isNullOrBlank() &&
-                    (it.driveId == driveId || it.externalId == driveId || it.id == driveId)
-            } ?: list.firstOrNull {
-                !it.isDeleted && (
-                    (norm.isNotBlank() && it.normalizedTitle == norm) ||
-                        (catalogNorm.isNotBlank() && DesktopDriveCatalogMatcher.normalizeTitle(it.title) == catalogNorm) ||
-                        (foldedNorm.isNotBlank() && foldCrossDeviceKey(it.title.ifBlank { it.normalizedTitle }) == foldedNorm)
+            list.filter { entry ->
+                !entry.isDeleted && (
+                    (cleanDriveId != null && (entry.driveId == cleanDriveId || entry.externalId == cleanDriveId || entry.id == cleanDriveId)) ||
+                        (queryExtIds.isNotEmpty() && extractCanonicalExternalIds(entry).any { it in queryExtIds })
                     )
-            }
+            }.maxByOrNull { it.updatedAt } ?: list.filter { entry ->
+                if (entry.isDeleted) return@filter false
+                val entryNorm = entry.normalizedTitle.ifBlank { normalizeTitle(entry.title) }
+                val titleMatched = (norm.isNotBlank() && entryNorm == norm) ||
+                    (catalogNorm.isNotBlank() && DesktopDriveCatalogMatcher.normalizeTitle(entry.title) == catalogNorm) ||
+                    (foldedNorm.isNotBlank() && foldCrossDeviceKey(entry.title.ifBlank { entry.normalizedTitle }) == foldedNorm)
+                if (!titleMatched) return@filter false
+
+                val entryExtIds = extractCanonicalExternalIds(entry)
+                if (entryExtIds.isNotEmpty() && queryExtIds.isNotEmpty() && entryExtIds.none { it in queryExtIds }) {
+                    return@filter false
+                }
+                val entryYear = extractYear(entry.year) ?: extractYear(entry.title)
+                if (entryYear != null && queryYear != null && kotlin.math.abs(entryYear - queryYear) > 1) {
+                    return@filter false
+                }
+                true
+            }.maxByOrNull { it.updatedAt }
         }
         return match?.status
     }
 
-    fun isWatched(email: String, title: String, driveId: String? = null): Boolean {
-        return getStatusForMedia(email, title, driveId) == WatchlistStatus.WATCHED
+    fun isWatched(
+        email: String,
+        title: String,
+        driveId: String? = null,
+        year: String? = null,
+        externalId: String? = null
+    ): Boolean {
+        return getStatusForMedia(email, title, driveId, year, externalId) == WatchlistStatus.WATCHED
     }
 
-    fun hasActiveEntryForMedia(email: String, title: String, driveId: String? = null): Boolean {
-        return getStatusForMedia(email, title, driveId) != null
+    fun hasActiveEntryForMedia(
+        email: String,
+        title: String,
+        driveId: String? = null,
+        year: String? = null,
+        externalId: String? = null
+    ): Boolean {
+        return getStatusForMedia(email, title, driveId, year, externalId) != null
     }
 
     /**
      * Returns true if the user has explicitly deleted/removed this title from their Watchlist
      * (an active `isDeleted == true` tombstone exists with no newer active entry).
      */
-    fun isExplicitlyRemovedFromWatchlist(email: String, title: String, driveId: String? = null): Boolean {
+    fun isExplicitlyRemovedFromWatchlist(
+        email: String,
+        title: String,
+        driveId: String? = null,
+        year: String? = null,
+        externalId: String? = null
+    ): Boolean {
         if (email.isBlank()) return false
         val list = loadLocalSync(email)
         val norm = normalizeTitle(title)
         val catalogNorm = DesktopDriveCatalogMatcher.normalizeTitle(title)
         val foldedNorm = foldCrossDeviceKey(title)
+        val cleanDriveId = driveId?.trim()?.takeIf { it.isNotBlank() }
+        val queryYear = extractYear(year) ?: extractYear(title)
+        val queryExtIds = linkedSetOf<String>().apply {
+            normalizeCanonicalExternalToken(externalId)?.let { add(it) }
+            if (isExternalCanonicalId(cleanDriveId)) {
+                normalizeCanonicalExternalToken(cleanDriveId)?.let { add(it) }
+            }
+        }
 
         val latestMatch = synchronized(getProfileLock(email)) {
-            list.filter { entry ->
-                (!driveId.isNullOrBlank() &&
-                    (entry.driveId == driveId || entry.externalId == driveId || entry.id == driveId)) ||
-                (norm.isNotBlank() && entry.normalizedTitle == norm) ||
-                (catalogNorm.isNotBlank() && DesktopDriveCatalogMatcher.normalizeTitle(entry.title) == catalogNorm) ||
-                (foldedNorm.isNotBlank() && foldCrossDeviceKey(entry.title.ifBlank { entry.normalizedTitle }) == foldedNorm)
-            }.maxByOrNull { it.updatedAt }
+            val idMatches = list.filter { entry ->
+                (cleanDriveId != null && (entry.driveId == cleanDriveId || entry.externalId == cleanDriveId || entry.id == cleanDriveId)) ||
+                    (queryExtIds.isNotEmpty() && extractCanonicalExternalIds(entry).any { it in queryExtIds })
+            }
+            if (idMatches.isNotEmpty()) {
+                idMatches.maxByOrNull { it.updatedAt }
+            } else {
+                list.filter { entry ->
+                    val entryNorm = entry.normalizedTitle.ifBlank { normalizeTitle(entry.title) }
+                    val titleMatched = (norm.isNotBlank() && entryNorm == norm) ||
+                        (catalogNorm.isNotBlank() && DesktopDriveCatalogMatcher.normalizeTitle(entry.title) == catalogNorm) ||
+                        (foldedNorm.isNotBlank() && foldCrossDeviceKey(entry.title.ifBlank { entry.normalizedTitle }) == foldedNorm)
+                    if (!titleMatched) return@filter false
+
+                    val entryExtIds = extractCanonicalExternalIds(entry)
+                    if (entryExtIds.isNotEmpty() && queryExtIds.isNotEmpty() && entryExtIds.none { it in queryExtIds }) {
+                        return@filter false
+                    }
+                    val entryYear = extractYear(entry.year) ?: extractYear(entry.title)
+                    if (entryYear != null && queryYear != null && kotlin.math.abs(entryYear - queryYear) > 1) {
+                        return@filter false
+                    }
+                    true
+                }.maxByOrNull { it.updatedAt }
+            }
         }
         return latestMatch?.isDeleted == true
     }
 
     /**
-     * Marks the active Watchlist entry matching [driveId] or normalized [title] as a deleted
-     * tombstone (`isDeleted = true` with fresh `updatedAt`) so it stays removed across Google Drive syncs.
+     * Marks the active Watchlist entry matching [driveId] or year/ID-compatible normalized [title]
+     * as a deleted tombstone (`isDeleted = true` with fresh `updatedAt`) so it stays removed across Google Drive syncs.
      */
     suspend fun removeMediaFromWatchlist(
         email: String,
         title: String,
-        driveId: String? = null
+        driveId: String? = null,
+        year: String? = null,
+        externalId: String? = null
     ): Boolean = withContext(Dispatchers.IO) {
-        if (email.isBlank() || (title.isBlank() && driveId.isNullOrBlank())) return@withContext false
+        if (email.isBlank() || (title.isBlank() && driveId.isNullOrBlank() && externalId.isNullOrBlank())) return@withContext false
         val list = loadLocalSync(email)
         val norm = normalizeTitle(title)
         val catalogNorm = DesktopDriveCatalogMatcher.normalizeTitle(title)
+        val cleanDriveId = driveId?.trim()?.takeIf { it.isNotBlank() }
+        val queryYear = extractYear(year) ?: extractYear(title)
+        val queryExtIds = linkedSetOf<String>().apply {
+            normalizeCanonicalExternalToken(externalId)?.let { add(it) }
+            if (isExternalCanonicalId(cleanDriveId)) {
+                normalizeCanonicalExternalToken(cleanDriveId)?.let { add(it) }
+            }
+        }
         var modified = false
         var removedEntry: WatchlistEntry? = null
 
         synchronized(getProfileLock(email)) {
             val baseNow = System.currentTimeMillis()
-            val idx = list.indexOfFirst { entry ->
+            val idxById = list.indexOfFirst { entry ->
                 !entry.isDeleted && (
-                    (!driveId.isNullOrBlank() &&
-                        (entry.driveId == driveId || entry.externalId == driveId || entry.id == driveId)) ||
-                    (norm.isNotBlank() && entry.normalizedTitle == norm) ||
-                    (catalogNorm.isNotBlank() && DesktopDriveCatalogMatcher.normalizeTitle(entry.title) == catalogNorm)
-                )
+                    (cleanDriveId != null && (entry.driveId == cleanDriveId || entry.externalId == cleanDriveId || entry.id == cleanDriveId)) ||
+                        (queryExtIds.isNotEmpty() && extractCanonicalExternalIds(entry).any { it in queryExtIds })
+                    )
+            }
+            val idx = if (idxById >= 0) {
+                idxById
+            } else {
+                list.indexOfFirst { entry ->
+                    if (entry.isDeleted) return@indexOfFirst false
+                    val entryNorm = entry.normalizedTitle.ifBlank { normalizeTitle(entry.title) }
+                    val titleMatched = (norm.isNotBlank() && entryNorm == norm) ||
+                        (catalogNorm.isNotBlank() && DesktopDriveCatalogMatcher.normalizeTitle(entry.title) == catalogNorm)
+                    if (!titleMatched) return@indexOfFirst false
+
+                    val entryExtIds = extractCanonicalExternalIds(entry)
+                    if (entryExtIds.isNotEmpty() && queryExtIds.isNotEmpty() && entryExtIds.none { it in queryExtIds }) {
+                        return@indexOfFirst false
+                    }
+                    val entryYear = extractYear(entry.year) ?: extractYear(entry.title)
+                    if (entryYear != null && queryYear != null && kotlin.math.abs(entryYear - queryYear) > 1) {
+                        return@indexOfFirst false
+                    }
+                    true
+                }
             }
             if (idx >= 0) {
                 val target = list[idx]
@@ -502,6 +674,11 @@ object DesktopWatchlistManager {
         val normTitle = normalizeTitle(effectiveTitle)
         val resolvedPoster = result.posterUrl.takeIf { it.isNotBlank() }
             ?: result.fallbackPosterUrl?.takeIf { it.isNotBlank() }
+        val resolvedYear = result.year.trim().ifBlank {
+            result.driveMediaItem?.releaseYear?.trim().orEmpty()
+        }.ifBlank {
+            extractYear(effectiveTitle)?.toString().orEmpty()
+        }
         val list = loadLocalSync(email)
 
         val saved = synchronized(getProfileLock(email)) {
@@ -526,7 +703,7 @@ object DesktopWatchlistManager {
                     externalId = externalKey ?: existing.externalId,
                     posterUrl = resolvedPoster ?: existing.posterUrl,
                     backdropUrl = result.backdropUrl.takeIf { it.isNotBlank() } ?: existing.backdropUrl,
-                    year = result.year.ifBlank { existing.year },
+                    year = resolvedYear.ifBlank { existing.year },
                     genre = result.genre.ifBlank { existing.genre },
                     updatedAt = nextUpdatedAt,
                     isDeleted = false,
@@ -545,7 +722,7 @@ object DesktopWatchlistManager {
                         externalId = externalKey,
                         posterUrl = resolvedPoster,
                         backdropUrl = result.backdropUrl.takeIf { it.isNotBlank() },
-                        year = result.year,
+                        year = resolvedYear,
                         genre = result.genre,
                         addedAt = baseNow,
                         updatedAt = baseNow,
@@ -723,19 +900,25 @@ object DesktopWatchlistManager {
         list: List<WatchlistEntry>,
         result: GlobalSearchResult
     ): List<Int> {
-        val candidateKeys = buildCandidateKeys(result)
-        val resultExternalKey = resolveCanonicalExternalKey(result)
-        val resultDriveKey = if (result.isInDrive) resolveCanonicalDriveIdKey(result) else null
+        val resultDriveId = if (result.isInDrive) {
+            resolveCanonicalDriveIdKey(result)?.takeIf { !isExternalCanonicalId(it) }
+        } else {
+            null
+        }
+        val resultExtIds = extractCanonicalExternalIds(result)
 
+        // Phase 1: Exact canonical ID match (Drive ID or intersecting external IDs)
         val exactIdIndices = mutableListOf<Int>()
-        if (candidateKeys.isNotEmpty()) {
-            list.forEachIndexed { idx, entry ->
-                if (!entry.isDeleted && collectEntryCanonicalKeys(entry).any { it in candidateKeys }) {
-                    exactIdIndices.add(idx)
-                }
+        list.forEachIndexed { idx, entry ->
+            if (entry.isDeleted) return@forEachIndexed
+            val driveMatch = resultDriveId != null && (entry.driveId == resultDriveId || entry.id == resultDriveId)
+            val extMatch = resultExtIds.isNotEmpty() && extractCanonicalExternalIds(entry).any { it in resultExtIds }
+            if (driveMatch || extMatch) {
+                exactIdIndices.add(idx)
             }
         }
 
+        // Phase 2: Guarded normalizedTitle + mediaType fallback (never crosses disjoint external IDs, Drive-vs-Cloud, or years)
         val targetTitle = resolveSearchResultTitle(result)
         val targetMediaType = resolveSearchResultMediaType(result)
         val targetNorm = normalizeTitle(targetTitle)
@@ -745,20 +928,23 @@ object DesktopWatchlistManager {
         } else {
             ""
         }
+        val resultYear = extractYear(result.year)
+            ?: extractYear(result.driveMediaItem?.releaseYear)
+            ?: extractYear(targetTitle)
 
-        val resultYear = result.year.trim()
         val legacyAliasIndices = mutableListOf<Int>()
         list.forEachIndexed { idx, entry ->
             if (entry.isDeleted || idx in exactIdIndices) return@forEachIndexed
-            if (!isLegacyTitleCompatible(
+            val entryExtIds = extractCanonicalExternalIds(entry)
+            if (!passesPhase2TitleGuards(
                     entry = entry,
+                    result = result,
                     targetMediaType = targetMediaType,
                     targetNorm = targetNorm,
                     targetCatalogNorm = targetCatalogNorm,
                     origCatalogNorm = origCatalogNorm,
-                    candidateKeys = candidateKeys,
-                    resultExternalKey = resultExternalKey,
-                    resultDriveKey = resultDriveKey,
+                    entryExtIds = entryExtIds,
+                    resultExtIds = resultExtIds,
                     resultYear = resultYear
                 )
             ) {
@@ -766,9 +952,8 @@ object DesktopWatchlistManager {
             }
 
             // If exact ID matches already exist, only remove legacy aliases that lack a conflicting canonical ID
-            val entryExtKeys = entryExternalCanonicalKeys(entry)
             val entryDrive = entry.driveId?.trim().orEmpty()
-            if (exactIdIndices.isNotEmpty() && (entryExtKeys.isNotEmpty() || (entryDrive.isNotBlank() && isExternalCanonicalId(entryDrive)))) {
+            if (exactIdIndices.isNotEmpty() && (entryExtIds.isNotEmpty() || (entryDrive.isNotBlank() && isExternalCanonicalId(entryDrive)))) {
                 return@forEachIndexed
             }
 
@@ -778,70 +963,44 @@ object DesktopWatchlistManager {
         return (exactIdIndices + legacyAliasIndices).distinct()
     }
 
-    private fun isLegacyTitleCompatible(
+    private fun passesPhase2TitleGuards(
         entry: WatchlistEntry,
+        result: GlobalSearchResult,
         targetMediaType: WatchlistMediaType,
         targetNorm: String,
         targetCatalogNorm: String,
         origCatalogNorm: String,
-        candidateKeys: Set<String>,
-        resultExternalKey: String?,
-        resultDriveKey: String?,
-        resultYear: String
+        entryExtIds: Set<String>,
+        resultExtIds: Set<String>,
+        resultYear: Int?
     ): Boolean {
         if (entry.mediaType != targetMediaType) return false
 
+        val entryNorm = entry.normalizedTitle.ifBlank { normalizeTitle(entry.title) }
         val entryCatalogNorm = DesktopDriveCatalogMatcher.normalizeTitle(entry.title)
-        val titleMatches = (targetNorm.isNotBlank() && entry.normalizedTitle == targetNorm) ||
+        val titleMatches = (targetNorm.isNotBlank() && entryNorm == targetNorm) ||
             (targetCatalogNorm.isNotBlank() && entryCatalogNorm == targetCatalogNorm) ||
             (origCatalogNorm.isNotBlank() && entryCatalogNorm == origCatalogNorm)
         if (!titleMatches) return false
 
-        // Reject when canonical IDs (including canonical external IDs in driveId / providerAliases) or 4-digit release years conflict
-        val entryExtKeys = entryExternalCanonicalKeys(entry)
-        val entryDrive = entry.driveId?.trim().orEmpty()
-        val extConflicts = !resultExternalKey.isNullOrBlank() && entryExtKeys.isNotEmpty() && entryExtKeys.none { it in candidateKeys }
-        val resultIsPhysicalDrive = !resultDriveKey.isNullOrBlank() && !isExternalCanonicalId(resultDriveKey)
-        val entryIsPhysicalDrive = entryDrive.isNotBlank() && !isExternalCanonicalId(entryDrive)
-        val driveConflicts = resultIsPhysicalDrive && entryIsPhysicalDrive && entryDrive !in candidateKeys
-        val yearConflicts = resultYear.length == 4 && entry.year.trim().length == 4 && entry.year.trim() != resultYear
-        return !extConflicts && !driveConflicts && !yearConflicts
-    }
+        // Guard A: Disjoint External IDs — block cross-movie leakage (e.g., Taken 2008 tt0936501 vs Taken 1999 tt0164192)
+        if (entryExtIds.isNotEmpty() && resultExtIds.isNotEmpty() && entryExtIds.none { it in resultExtIds }) {
+            return false
+        }
 
-    private fun buildCandidateKeys(result: GlobalSearchResult): LinkedHashSet<String> {
-        val candidateKeys = LinkedHashSet<String>()
-        if (result.mediaType == SearchMediaType.EPISODE) {
-            result.parentSeriesItem?.id?.takeIf { it.isNotBlank() }?.let { candidateKeys.add(it) }
-        } else if (result.id.isNotBlank()) {
-            candidateKeys.add(result.id.trim())
+        // Guard B: Drive-bound entry must not match a separate Not-in-Drive external result via bare title
+        val entryIsDriveBound = !entry.driveId.isNullOrBlank() && !isExternalCanonicalId(entry.driveId)
+        if (entryIsDriveBound && !result.isInDrive && resultExtIds.isNotEmpty()) {
+            return false
         }
-        if (result.externalId.isNotBlank()) {
-            val ext = result.externalId.trim()
-            candidateKeys.add(ext)
-            candidateKeys.add(normalizeFallbackExternalId(ext, result.externalSource))
-            if (ext.startsWith("tt")) {
-                candidateKeys.add("imdb_$ext")
-                candidateKeys.add("cinemeta_$ext")
-            }
+
+        // Guard C: Release year compatibility (tolerance <= 1 year when both years are known)
+        val entryYear = extractYear(entry.year) ?: extractYear(entry.title)
+        if (entryYear != null && resultYear != null && kotlin.math.abs(entryYear - resultYear) > 1) {
+            return false
         }
-        if (result.imdbId.isNotBlank()) {
-            val imdb = result.imdbId.trim()
-            candidateKeys.add(imdb)
-            candidateKeys.add("imdb_$imdb")
-        }
-        for (providerId in result.matchedProviderIds) {
-            val trimmedId = providerId.trim()
-            if (trimmedId.isBlank()) continue
-            candidateKeys.add(trimmedId)
-            candidateKeys.add(normalizeFallbackExternalId(trimmedId, ""))
-            if (trimmedId.startsWith("tt")) {
-                candidateKeys.add("imdb_$trimmedId")
-                candidateKeys.add("cinemeta_$trimmedId")
-            }
-        }
-        resolveCanonicalDriveIdKey(result)?.let { candidateKeys.add(it) }
-        resolveCanonicalExternalKey(result)?.let { candidateKeys.add(it) }
-        return candidateKeys
+
+        return true
     }
 
     private fun findEntryIndexLocked(
@@ -849,22 +1008,28 @@ object DesktopWatchlistManager {
         result: GlobalSearchResult,
         includeDeleted: Boolean
     ): Int? {
-        val candidateKeys = buildCandidateKeys(result)
+        val resultDriveId = if (result.isInDrive) {
+            resolveCanonicalDriveIdKey(result)?.takeIf { !isExternalCanonicalId(it) }
+        } else {
+            null
+        }
+        val resultExtIds = extractCanonicalExternalIds(result)
 
-        // 1. Canonical ID match first (driveId / externalId / id / verified providerAliases), picking newest per LWW
-        if (candidateKeys.isNotEmpty()) {
+        // Phase 1: Exact Canonical ID Match (Drive file ID or intersecting external canonical IDs), newest per LWW
+        if (resultDriveId != null || resultExtIds.isNotEmpty()) {
             val idIdx = list.indices
                 .filter { idx ->
                     val entry = list[idx]
-                    (includeDeleted || !entry.isDeleted) && collectEntryCanonicalKeys(entry).any { it in candidateKeys }
+                    if (!includeDeleted && entry.isDeleted) return@filter false
+                    val driveMatch = resultDriveId != null && (entry.driveId == resultDriveId || entry.id == resultDriveId)
+                    val extMatch = resultExtIds.isNotEmpty() && extractCanonicalExternalIds(entry).any { it in resultExtIds }
+                    driveMatch || extMatch
                 }
                 .maxByOrNull { list[it].updatedAt }
             if (idIdx != null) return idIdx
         }
 
-        // 2. Fallback: normalizedTitle + mediaType match (sharing conflict checks with removal)
-        val resultExternalKey = resolveCanonicalExternalKey(result)
-        val resultDriveKey = if (result.isInDrive) resolveCanonicalDriveIdKey(result) else null
+        // Phase 2: Guarded normalizedTitle + mediaType fallback (ONLY when Phase 1 finds no match)
         val targetTitle = resolveSearchResultTitle(result)
         val targetMediaType = resolveSearchResultMediaType(result)
         val targetNorm = normalizeTitle(targetTitle)
@@ -874,26 +1039,31 @@ object DesktopWatchlistManager {
         } else {
             ""
         }
-        val resultYear = result.year.trim()
+        val resultYear = extractYear(result.year)
+            ?: extractYear(result.driveMediaItem?.releaseYear)
+            ?: extractYear(targetTitle)
 
-        val titleIdx = list.indexOfFirst { entry ->
-            (includeDeleted || !entry.isDeleted) && isLegacyTitleCompatible(
-                entry = entry,
-                targetMediaType = targetMediaType,
-                targetNorm = targetNorm,
-                targetCatalogNorm = targetCatalogNorm,
-                origCatalogNorm = origCatalogNorm,
-                candidateKeys = candidateKeys,
-                resultExternalKey = resultExternalKey,
-                resultDriveKey = resultDriveKey,
-                resultYear = resultYear
-            )
-        }
-        return if (titleIdx >= 0) titleIdx else null
+        return list.indices
+            .filter { idx ->
+                val entry = list[idx]
+                (includeDeleted || !entry.isDeleted) && passesPhase2TitleGuards(
+                    entry = entry,
+                    result = result,
+                    targetMediaType = targetMediaType,
+                    targetNorm = targetNorm,
+                    targetCatalogNorm = targetCatalogNorm,
+                    origCatalogNorm = origCatalogNorm,
+                    entryExtIds = extractCanonicalExternalIds(entry),
+                    resultExtIds = resultExtIds,
+                    resultYear = resultYear
+                )
+            }
+            .maxByOrNull { list[it].updatedAt }
     }
 
     /**
-     * Adds a new custom or Drive-linked entry, or updates an existing match by normalizedTitle/driveId.
+     * Adds a new custom or Drive-linked entry, or updates an existing match by canonical ID or
+     * year/ID-compatible normalizedTitle + mediaType.
      */
     suspend fun upsertEntry(
         email: String,
@@ -901,49 +1071,103 @@ object DesktopWatchlistManager {
         mediaType: WatchlistMediaType,
         status: WatchlistStatus,
         driveId: String? = null,
-        posterUrl: String? = null
+        posterUrl: String? = null,
+        year: String = "",
+        externalId: String? = null
     ) = withContext(Dispatchers.IO) {
         if (email.isBlank() || title.isBlank()) return@withContext
         val list = loadLocalSync(email)
         val cleanTitle = title.trim()
         val norm = normalizeTitle(cleanTitle)
+        val cleanDriveId = driveId?.trim()?.takeIf { it.isNotBlank() }
+        val cleanExternalId = externalId?.trim()?.takeIf { it.isNotBlank() }
+            ?: cleanDriveId?.takeIf { isExternalCanonicalId(it) }
+        val incomingYear = year.trim().ifBlank { extractYear(cleanTitle)?.toString().orEmpty() }
+        val incomingYearInt = extractYear(incomingYear) ?: extractYear(cleanTitle)
+        val queryExtIds = linkedSetOf<String>().apply {
+            normalizeCanonicalExternalToken(cleanExternalId)?.let { add(it) }
+            if (isExternalCanonicalId(cleanDriveId)) {
+                normalizeCanonicalExternalToken(cleanDriveId)?.let { add(it) }
+            }
+        }
 
         synchronized(getProfileLock(email)) {
             val baseNow = System.currentTimeMillis()
             val candidateList = list.toMutableList()
-            val existingIdx = candidateList.indexOfFirst {
-                (!driveId.isNullOrBlank() && (it.driveId == driveId || it.externalId == driveId || it.id == driveId)) ||
-                    (norm.isNotBlank() && it.normalizedTitle == norm && it.mediaType == mediaType) ||
-                    (norm.isNotBlank() && it.normalizedTitle == norm)
+            val idMatchIdx = if (cleanDriveId != null || queryExtIds.isNotEmpty()) {
+                candidateList.indices
+                    .filter { idx ->
+                        val entry = candidateList[idx]
+                        (cleanDriveId != null && (entry.driveId == cleanDriveId || entry.externalId == cleanDriveId || entry.id == cleanDriveId)) ||
+                            (queryExtIds.isNotEmpty() && extractCanonicalExternalIds(entry).any { it in queryExtIds })
+                    }
+                    .maxByOrNull { candidateList[it].updatedAt }
+            } else {
+                null
             }
 
-            if (existingIdx >= 0) {
+            val existingIdx = idMatchIdx ?: candidateList.indices
+                .filter { idx ->
+                    val entry = candidateList[idx]
+                    if (entry.mediaType != mediaType) return@filter false
+                    val entryNorm = entry.normalizedTitle.ifBlank { normalizeTitle(entry.title) }
+                    if (norm.isBlank() || entryNorm != norm) return@filter false
+
+                    val entryExtIds = extractCanonicalExternalIds(entry)
+                    if (entryExtIds.isNotEmpty() && queryExtIds.isNotEmpty() && entryExtIds.none { it in queryExtIds }) {
+                        return@filter false
+                    }
+                    val entryYearInt = extractYear(entry.year) ?: extractYear(entry.title)
+                    if (entryYearInt != null && incomingYearInt != null && kotlin.math.abs(entryYearInt - incomingYearInt) > 1) {
+                        return@filter false
+                    }
+                    true
+                }
+                .maxByOrNull { candidateList[it].updatedAt }
+
+            if (existingIdx != null) {
                 val existing = candidateList[existingIdx]
                 val resolvedPoster = posterUrl?.takeIf { it.isNotBlank() } ?: existing.posterUrl
+                val resolvedDriveId = resolvePreferredDriveId(cleanDriveId, existing.driveId)
+                val resolvedExternalId = cleanExternalId ?: existing.externalId
+                val resolvedYear = incomingYear.ifBlank { existing.year }
+                val mergedAliases = (existing.providerAliases + listOfNotNull(cleanDriveId, cleanExternalId))
+                    .map { it.trim() }
+                    .filter { it.isNotBlank() }
+                    .distinct()
                 candidateList[existingIdx] = existing.copy(
                     title = cleanTitle,
                     normalizedTitle = norm,
                     mediaType = mediaType,
                     status = status,
-                    driveId = driveId ?: existing.driveId,
+                    driveId = resolvedDriveId,
+                    externalId = resolvedExternalId,
                     posterUrl = resolvedPoster,
+                    year = resolvedYear,
                     updatedAt = maxOf(baseNow, existing.updatedAt + 1L),
-                    isDeleted = false
+                    isDeleted = false,
+                    providerAliases = mergedAliases
                 )
             } else {
+                val initialAliases = listOfNotNull(cleanDriveId, cleanExternalId)
+                    .map { it.trim() }
+                    .filter { it.isNotBlank() }
+                    .distinct()
                 candidateList.add(
                     WatchlistEntry(
-                        id = if (!driveId.isNullOrBlank()) driveId else UUID.randomUUID().toString(),
+                        id = cleanDriveId ?: cleanExternalId ?: UUID.randomUUID().toString(),
                         title = cleanTitle,
                         normalizedTitle = norm,
                         mediaType = mediaType,
                         status = status,
-                        driveId = driveId,
-                        externalId = if (isExternalCanonicalId(driveId)) driveId else null,
+                        driveId = cleanDriveId,
+                        externalId = cleanExternalId,
                         posterUrl = posterUrl?.takeIf { it.isNotBlank() },
+                        year = incomingYear,
                         addedAt = baseNow,
                         updatedAt = baseNow,
-                        isDeleted = false
+                        isDeleted = false,
+                        providerAliases = initialAliases
                     )
                 )
             }
@@ -1031,7 +1255,9 @@ object DesktopWatchlistManager {
         mediaType: WatchlistMediaType,
         driveId: String?,
         completionTimestampMs: Long = System.currentTimeMillis(),
-        posterUrl: String? = null
+        posterUrl: String? = null,
+        year: String = "",
+        externalId: String? = null
     ): Boolean = withContext(Dispatchers.IO) {
         if (email.isBlank() || title.isBlank()) return@withContext false
         val list = loadLocalSync(email)
@@ -1040,22 +1266,52 @@ object DesktopWatchlistManager {
         val catalogNorm = DesktopDriveCatalogMatcher.normalizeTitle(cleanTitle)
         val foldedNorm = foldCrossDeviceKey(cleanTitle)
         val cleanDriveId = driveId?.trim()?.takeIf { it.isNotBlank() }
+        val cleanExternalId = externalId?.trim()?.takeIf { it.isNotBlank() }
+            ?: cleanDriveId?.takeIf { isExternalCanonicalId(it) }
+        val incomingYear = year.trim().ifBlank { extractYear(cleanTitle)?.toString().orEmpty() }
+        val incomingYearInt = extractYear(incomingYear) ?: extractYear(cleanTitle)
+        val queryExtIds = linkedSetOf<String>().apply {
+            normalizeCanonicalExternalToken(cleanExternalId)?.let { add(it) }
+            if (isExternalCanonicalId(cleanDriveId)) {
+                normalizeCanonicalExternalToken(cleanDriveId)?.let { add(it) }
+            }
+        }
 
         var mutated = false
         synchronized(getProfileLock(email)) {
-            val matchingIndices = list.indices.filter { idx ->
-                val entry = list[idx]
-                val idMatches = cleanDriveId != null &&
-                    (entry.driveId == cleanDriveId || entry.externalId == cleanDriveId || entry.id == cleanDriveId)
-                val titleMatches = entry.mediaType == mediaType && (
-                    (norm.isNotBlank() && entry.normalizedTitle == norm) ||
-                        (catalogNorm.isNotBlank() && DesktopDriveCatalogMatcher.normalizeTitle(entry.title) == catalogNorm) ||
-                        (foldedNorm.isNotBlank() && foldCrossDeviceKey(entry.title.ifBlank { entry.normalizedTitle }) == foldedNorm)
-                    )
-                idMatches || titleMatches
+            val idMatchIdx = if (cleanDriveId != null || queryExtIds.isNotEmpty()) {
+                list.indices
+                    .filter { idx ->
+                        val entry = list[idx]
+                        (cleanDriveId != null && (entry.driveId == cleanDriveId || entry.externalId == cleanDriveId || entry.id == cleanDriveId)) ||
+                            (queryExtIds.isNotEmpty() && extractCanonicalExternalIds(entry).any { it in queryExtIds })
+                    }
+                    .maxByOrNull { list[it].updatedAt }
+            } else {
+                null
             }
 
-            val existingIdx = matchingIndices.maxByOrNull { list[it].updatedAt }
+            val existingIdx = idMatchIdx ?: list.indices
+                .filter { idx ->
+                    val entry = list[idx]
+                    if (entry.mediaType != mediaType) return@filter false
+                    val titleMatches = (norm.isNotBlank() && entry.normalizedTitle == norm) ||
+                        (catalogNorm.isNotBlank() && DesktopDriveCatalogMatcher.normalizeTitle(entry.title) == catalogNorm) ||
+                        (foldedNorm.isNotBlank() && foldCrossDeviceKey(entry.title.ifBlank { entry.normalizedTitle }) == foldedNorm)
+                    if (!titleMatches) return@filter false
+
+                    val entryExtIds = extractCanonicalExternalIds(entry)
+                    if (entryExtIds.isNotEmpty() && queryExtIds.isNotEmpty() && entryExtIds.none { it in queryExtIds }) {
+                        return@filter false
+                    }
+                    val entryYearInt = extractYear(entry.year) ?: extractYear(entry.title)
+                    if (entryYearInt != null && incomingYearInt != null && kotlin.math.abs(entryYearInt - incomingYearInt) > 1) {
+                        return@filter false
+                    }
+                    true
+                }
+                .maxByOrNull { list[it].updatedAt }
+
             val existing = existingIdx?.let { list[it] }
             val candidateList = list.toMutableList()
             var candidateChanged = false
@@ -1067,21 +1323,33 @@ object DesktopWatchlistManager {
                 if (existing.status == WatchlistStatus.REWATCH && existing.updatedAt >= completionTimestampMs) {
                     return@synchronized
                 }
-                if (!existing.isDeleted &&
-                    existing.status == WatchlistStatus.WATCHED &&
-                    (cleanDriveId == null || existing.driveId == cleanDriveId)
-                ) {
-                    return@synchronized
-                }
 
                 val resolvedDriveId = resolvePreferredDriveId(cleanDriveId, existing.driveId)
-                val preservedExternalId = existing.externalId?.takeIf { it.isNotBlank() }
+                val preservedExternalId = cleanExternalId
+                    ?: existing.externalId?.takeIf { it.isNotBlank() }
                     ?: existing.driveId?.takeIf { isExternalCanonicalId(it) && it != resolvedDriveId }
                 val resolvedTitle = existing.title.takeIf { it.isNotBlank() } ?: cleanTitle
                 val resolvedNorm = normalizeTitle(resolvedTitle).ifBlank { norm }
                 val resolvedPoster = posterUrl?.takeIf { it.isNotBlank() } ?: existing.posterUrl
-                val nextUpdatedAt = maxOf(completionTimestampMs, existing.updatedAt + 1L)
+                val resolvedYear = existing.year.ifBlank { incomingYear }
+                val mergedAliases = (existing.providerAliases + listOfNotNull(cleanDriveId, preservedExternalId))
+                    .map { it.trim() }
+                    .filter { it.isNotBlank() }
+                    .distinct()
 
+                val alreadyWatchedSameDrive = !existing.isDeleted &&
+                    existing.status == WatchlistStatus.WATCHED &&
+                    (cleanDriveId == null || existing.driveId == cleanDriveId)
+                val metadataBackfilled = resolvedYear != existing.year ||
+                    preservedExternalId != existing.externalId ||
+                    mergedAliases != existing.providerAliases ||
+                    resolvedPoster != existing.posterUrl
+
+                if (alreadyWatchedSameDrive && !metadataBackfilled) {
+                    return@synchronized
+                }
+
+                val nextUpdatedAt = maxOf(completionTimestampMs, existing.updatedAt + 1L)
                 candidateList[existingIdx] = existing.copy(
                     title = resolvedTitle,
                     normalizedTitle = resolvedNorm,
@@ -1090,13 +1358,18 @@ object DesktopWatchlistManager {
                     driveId = resolvedDriveId,
                     externalId = preservedExternalId,
                     posterUrl = resolvedPoster,
+                    year = resolvedYear,
                     updatedAt = nextUpdatedAt,
-                    isDeleted = false
+                    isDeleted = false,
+                    providerAliases = mergedAliases
                 )
                 candidateChanged = true
             } else {
-                val entryId = cleanDriveId ?: UUID.randomUUID().toString()
-                val resolvedExternalId = if (isExternalCanonicalId(cleanDriveId)) cleanDriveId else null
+                val entryId = cleanDriveId ?: cleanExternalId ?: UUID.randomUUID().toString()
+                val initialAliases = listOfNotNull(cleanDriveId, cleanExternalId)
+                    .map { it.trim() }
+                    .filter { it.isNotBlank() }
+                    .distinct()
                 candidateList.add(
                     WatchlistEntry(
                         id = entryId,
@@ -1105,11 +1378,13 @@ object DesktopWatchlistManager {
                         mediaType = mediaType,
                         status = WatchlistStatus.WATCHED,
                         driveId = cleanDriveId,
-                        externalId = resolvedExternalId,
+                        externalId = cleanExternalId,
                         posterUrl = posterUrl?.takeIf { it.isNotBlank() },
+                        year = incomingYear,
                         addedAt = completionTimestampMs,
                         updatedAt = completionTimestampMs,
-                        isDeleted = false
+                        isDeleted = false,
+                        providerAliases = initialAliases
                     )
                 )
                 candidateChanged = true
@@ -1210,7 +1485,8 @@ object DesktopWatchlistManager {
                 mediaType = WatchlistMediaType.MOVIE,
                 driveId = candidate.fileId,
                 completionTimestampMs = candidate.timestamp,
-                posterUrl = resolvedPoster
+                posterUrl = resolvedPoster,
+                year = catalogMovie?.releaseYear.orEmpty()
             )
             if (mutated) {
                 anyMutated = true

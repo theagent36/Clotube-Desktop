@@ -79,6 +79,8 @@ class DirectMemoryVideoPlayer(
         private set
     var isPlaying by mutableStateOf(false)
     var isBuffering by mutableStateOf(true)
+    var hasPlaybackError by mutableStateOf(false)
+        private set
     var isFirstFrameRendered by mutableStateOf(false)
     var currentTimeMs by mutableLongStateOf(initialSeekMs.coerceAtLeast(0L))
     var totalDurationMs by mutableLongStateOf(0L)
@@ -397,6 +399,8 @@ class DirectMemoryVideoPlayer(
 
             override fun error(mp: MediaPlayer) {
                 if (isReleased.get()) return
+                hasPlaybackError = true
+                isBuffering = false
                 updatePlayingState(false)
             }
 
@@ -447,13 +451,18 @@ class DirectMemoryVideoPlayer(
             }
         })
 
-        val bufferMs = settings.bufferDepthMs
+        val isHttpStream = mediaUrl.startsWith("http://", ignoreCase = true) ||
+            mediaUrl.startsWith("https://", ignoreCase = true)
+        val bufferMs = if (isHttpStream) 2500 else settings.bufferDepthMs
         val fileCacheMs = (bufferMs * 0.6).toInt()
         val mediaArgs = mutableListOf(
             ":network-caching=$bufferMs",
             ":file-caching=$fileCacheMs",
             ":sub-text-scale=$currentSubtitleScalePercent"
         )
+        if (isHttpStream) {
+            mediaArgs.add(":http-reconnect")
+        }
         if (initialSeekMs > 1500L) {
             mediaArgs.add(":start-time=${initialSeekMs / 1000L}")
         }
@@ -750,6 +759,7 @@ class DirectMemoryVideoPlayer(
             }
         } catch (_: Throwable) {}
 
+        hasPlaybackError = false
         isBuffering = true
         val mediaArgs = mutableListOf(
             ":network-caching=2500",

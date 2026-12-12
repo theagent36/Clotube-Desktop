@@ -113,21 +113,38 @@ fun FigmaWatchlistContent(
         }
     }
 
-    val driveTitleSet = remember(movies, series) {
-        (movies + series).map { DesktopWatchlistManager.normalizeTitle(it.title) }.toSet()
-    }
     val driveIdSet = remember(movies, series) {
         (movies + series).map { it.id }.toSet()
+    }
+
+    fun isDriveMediaMatchingEntry(entry: WatchlistEntry, media: DesktopMediaItem): Boolean {
+        if (!entry.driveId.isNullOrBlank() && !DesktopWatchlistManager.isExternalCanonicalId(entry.driveId)) {
+            return media.id == entry.driveId
+        }
+        val entryNorm = entry.normalizedTitle.ifBlank { DesktopWatchlistManager.normalizeTitle(entry.title) }
+        if (entryNorm.isBlank() || DesktopWatchlistManager.normalizeTitle(media.title) != entryNorm) {
+            return false
+        }
+        val entryYear = DesktopWatchlistManager.extractYear(entry.year)
+            ?: DesktopWatchlistManager.extractYear(entry.title)
+        val mediaYear = DesktopWatchlistManager.extractYear(media.releaseYear)
+            ?: DesktopWatchlistManager.extractYear(media.title)
+        return entryYear == null || mediaYear == null || kotlin.math.abs(entryYear - mediaYear) <= 1
     }
 
     fun isEntryInDrive(entry: WatchlistEntry): Boolean {
         val hasMatchedDriveId = !entry.driveId.isNullOrBlank() &&
             !DesktopWatchlistManager.isExternalCanonicalId(entry.driveId) &&
             driveIdSet.contains(entry.driveId)
-        return hasMatchedDriveId || driveTitleSet.contains(entry.normalizedTitle)
+        if (hasMatchedDriveId) return true
+        if (!entry.driveId.isNullOrBlank() && !DesktopWatchlistManager.isExternalCanonicalId(entry.driveId)) {
+            return false
+        }
+        val pool = if (entry.mediaType == WatchlistMediaType.SERIES) series else movies
+        return pool.any { isDriveMediaMatchingEntry(entry, it) }
     }
 
-    val filterCounts = remember(allEntries, driveTitleSet, driveIdSet) {
+    val filterCounts = remember(allEntries, movies, series, driveIdSet) {
         mapOf(
             WatchlistFilter.ALL to allEntries.size,
             WatchlistFilter.WATCHED to allEntries.count { it.status == WatchlistStatus.WATCHED },
@@ -137,7 +154,7 @@ fun FigmaWatchlistContent(
         )
     }
 
-    val filteredEntries = remember(allEntries, selectedFilter, filterQuery, driveTitleSet, driveIdSet) {
+    val filteredEntries = remember(allEntries, selectedFilter, filterQuery, movies, series, driveIdSet) {
         allEntries.filter { entry ->
             val matchesFilter = when (selectedFilter) {
                 WatchlistFilter.ALL -> true
@@ -705,15 +722,43 @@ private fun LazyListScope.watchlistCategorySection(
         } else {
             items(entries, key = { "${sectionKey}_${it.id}" }) { entry ->
                 val matchedDriveMovie = remember(entry, movies) {
-                    movies.firstOrNull {
-                        (entry.driveId != null && it.id == entry.driveId) ||
-                            DesktopWatchlistManager.normalizeTitle(it.title) == entry.normalizedTitle
+                    if (entry.mediaType == WatchlistMediaType.SERIES) null
+                    else movies.firstOrNull { media ->
+                        if (!entry.driveId.isNullOrBlank() && !DesktopWatchlistManager.isExternalCanonicalId(entry.driveId)) {
+                            media.id == entry.driveId
+                        } else {
+                            val entryNorm = entry.normalizedTitle.ifBlank { DesktopWatchlistManager.normalizeTitle(entry.title) }
+                            val titleMatches = entryNorm.isNotBlank() && DesktopWatchlistManager.normalizeTitle(media.title) == entryNorm
+                            if (!titleMatches) {
+                                false
+                            } else {
+                                val entryYear = DesktopWatchlistManager.extractYear(entry.year)
+                                    ?: DesktopWatchlistManager.extractYear(entry.title)
+                                val mediaYear = DesktopWatchlistManager.extractYear(media.releaseYear)
+                                    ?: DesktopWatchlistManager.extractYear(media.title)
+                                entryYear == null || mediaYear == null || kotlin.math.abs(entryYear - mediaYear) <= 1
+                            }
+                        }
                     }
                 }
                 val matchedDriveSeries = remember(entry, series) {
-                    series.firstOrNull {
-                        (entry.driveId != null && it.id == entry.driveId) ||
-                            DesktopWatchlistManager.normalizeTitle(it.title) == entry.normalizedTitle
+                    if (entry.mediaType == WatchlistMediaType.MOVIE) null
+                    else series.firstOrNull { media ->
+                        if (!entry.driveId.isNullOrBlank() && !DesktopWatchlistManager.isExternalCanonicalId(entry.driveId)) {
+                            media.id == entry.driveId
+                        } else {
+                            val entryNorm = entry.normalizedTitle.ifBlank { DesktopWatchlistManager.normalizeTitle(entry.title) }
+                            val titleMatches = entryNorm.isNotBlank() && DesktopWatchlistManager.normalizeTitle(media.title) == entryNorm
+                            if (!titleMatches) {
+                                false
+                            } else {
+                                val entryYear = DesktopWatchlistManager.extractYear(entry.year)
+                                    ?: DesktopWatchlistManager.extractYear(entry.title)
+                                val mediaYear = DesktopWatchlistManager.extractYear(media.releaseYear)
+                                    ?: DesktopWatchlistManager.extractYear(media.title)
+                                entryYear == null || mediaYear == null || kotlin.math.abs(entryYear - mediaYear) <= 1
+                            }
+                        }
                     }
                 }
                 val matchedMedia = matchedDriveMovie ?: matchedDriveSeries
