@@ -37,7 +37,8 @@ class DirectMemoryVideoPlayer(
     val mediaUrl: String,
     val initialSeekMs: Long = 0L,
     val boundMediaId: String = "",
-    val onFirstFrame: () -> Unit = {}
+    val onFirstFrame: () -> Unit = {},
+    val audioStreamUrl: String? = null
 ) {
     val settings = DesktopAppSettings.state
 
@@ -451,8 +452,23 @@ class DirectMemoryVideoPlayer(
             }
         })
 
-        val isHttpStream = mediaUrl.startsWith("http://", ignoreCase = true) ||
-            mediaUrl.startsWith("https://", ignoreCase = true)
+        val options = buildMediaOptions(
+            targetUrl = mediaUrl,
+            seekMs = initialSeekMs,
+            audioSlaveUrl = audioStreamUrl
+        )
+        mediaPlayer.media().play(mediaUrl, *options)
+    }
+
+    private fun buildMediaOptions(
+        targetUrl: String,
+        seekMs: Long,
+        audioSlaveUrl: String?,
+        forceHttpReconnect: Boolean = false
+    ): Array<String> {
+        val isHttpStream = forceHttpReconnect ||
+            targetUrl.startsWith("http://", ignoreCase = true) ||
+            targetUrl.startsWith("https://", ignoreCase = true)
         val bufferMs = if (isHttpStream) 2500 else settings.bufferDepthMs
         val fileCacheMs = (bufferMs * 0.6).toInt()
         val mediaArgs = mutableListOf(
@@ -463,11 +479,15 @@ class DirectMemoryVideoPlayer(
         if (isHttpStream) {
             mediaArgs.add(":http-reconnect")
         }
-        if (initialSeekMs > 1500L) {
-            mediaArgs.add(":start-time=${initialSeekMs / 1000L}")
+        if (seekMs > 1500L) {
+            mediaArgs.add(":start-time=${seekMs / 1000L}")
         }
-
-        mediaPlayer.media().play(mediaUrl, *mediaArgs.toTypedArray())
+        val cleanAudioSlave = audioSlaveUrl?.trim()?.takeIf { it.isNotBlank() }
+        if (cleanAudioSlave != null && mediaArgs.none { it.startsWith(":input-slave=", ignoreCase = true) }) {
+            mediaArgs.add(":input-slave=$cleanAudioSlave")
+            println("[DirectMemoryVideoPlayer] Attached external audio slave")
+        }
+        return mediaArgs.toTypedArray()
     }
 
     fun setPlaybackRate(rate: Float) {
@@ -751,7 +771,7 @@ class DirectMemoryVideoPlayer(
         }
     }
 
-    fun restartStream(newMediaUrl: String, seekMs: Long = 0L) {
+    fun restartStream(newMediaUrl: String, seekMs: Long = 0L, newAudioStreamUrl: String? = audioStreamUrl) {
         if (isReleased.get()) return
         try {
             if (mediaPlayer.status().isPlaying) {
@@ -761,17 +781,14 @@ class DirectMemoryVideoPlayer(
 
         hasPlaybackError = false
         isBuffering = true
-        val mediaArgs = mutableListOf(
-            ":network-caching=2500",
-            ":file-caching=1500",
-            ":http-reconnect=true",
-            ":sub-text-scale=$currentSubtitleScalePercent"
+        val options = buildMediaOptions(
+            targetUrl = newMediaUrl,
+            seekMs = seekMs,
+            audioSlaveUrl = newAudioStreamUrl,
+            forceHttpReconnect = true
         )
-        if (seekMs > 1500L) {
-            mediaArgs.add(":start-time=${seekMs / 1000L}")
-        }
         try {
-            mediaPlayer.media().play(newMediaUrl, *mediaArgs.toTypedArray())
+            mediaPlayer.media().play(newMediaUrl, *options)
         } catch (t: Throwable) {
             System.err.println("[DirectMemoryVideoPlayer] restartStream failed: ${t.message}")
         }

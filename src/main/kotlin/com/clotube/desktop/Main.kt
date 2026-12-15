@@ -44,8 +44,13 @@ import uk.co.caprica.vlcj.factory.discovery.NativeDiscovery
 import java.awt.Color as AwtColor
 import java.awt.GraphicsEnvironment
 import java.io.File
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
+import java.util.concurrent.atomic.AtomicBoolean
 import javax.swing.SwingUtilities
 import javax.swing.UIManager
+import kotlin.system.exitProcess
 
 private const val GWL_STYLE = -16
 private const val WS_CAPTION = 0x00C00000
@@ -184,8 +189,6 @@ fun main() {
         }
     }
 
-    setupLibVlcEnvironment()
-
     // 1. Network & DNS Stabilization (Fixes UnknownHostException: www.googleapis.com and api.tvmaze.com)
     System.setProperty("java.net.useSystemProxies", "false")
     System.setProperty("java.net.preferIPv4Stack", "false")
@@ -209,19 +212,24 @@ fun main() {
 
     Runtime.getRuntime().addShutdownHook(Thread({
         try {
-            DesktopWatchHistorySync.flushBlockingOnWindowClose()
+            DesktopWatchHistorySync.flushBlockingOnWindowClose(isProcessExit = true)
             LocalStreamServer.stop()
         } catch (_: Throwable) {}
     }, "Clotube-ShutdownHook"))
 
-    LocalStreamServer.start()
-
-    runCatching {
-        val savedAuth = DesktopAuthManager.getSavedAuthState()
-        if (savedAuth.isSignedIn && savedAuth.userEmail.isNotBlank()) {
-            DesktopWatchHistoryManager.bindProfile(savedAuth.userEmail)
-            HeroSlotStateMachine.hydrateFromLocalSnapshot(savedAuth.userEmail)
+    Thread({
+        runCatching { setupLibVlcEnvironment() }
+        runCatching { LocalStreamServer.start() }
+        runCatching {
+            val savedAuth = DesktopAuthManager.getSavedAuthState()
+            if (savedAuth.isSignedIn && savedAuth.userEmail.isNotBlank()) {
+                DesktopWatchHistoryManager.bindProfile(savedAuth.userEmail)
+                HeroSlotStateMachine.hydrateFromLocalSnapshot(savedAuth.userEmail)
+            }
         }
+    }, "Clotube-AsyncBoot").apply {
+        isDaemon = true
+        start()
     }
 
     application {
@@ -243,20 +251,82 @@ fun main() {
         var hasEverEnteredFullscreen by remember { mutableStateOf(false) }
         val savedFloatingRect = remember { RECT() }
 
+        var awtWindowRef by remember { mutableStateOf<java.awt.Window?>(null) }
+        val closeInitiated = remember { AtomicBoolean(false) }
+
         Window(
             onCloseRequest = {
-                try {
-                    DesktopWatchHistorySync.flushBlockingOnWindowClose()
-                    LocalStreamServer.stop()
-                } catch (_: Throwable) {}
-                exitApplication()
-                kotlin.system.exitProcess(0)
+                if (!closeInitiated.compareAndSet(false, true)) {
+                    return@Window
+                }
+
+                val hideWindowOnEdt = {
+                    try {
+                        awtWindowRef?.isVisible = false
+                    } catch (_: Throwable) {}
+                    try {
+                        java.awt.Window.getWindows().forEach { w ->
+                            if (w.isVisible) {
+                                w.isVisible = false
+                            }
+                        }
+                    } catch (_: Throwable) {}
+                }
+                if (SwingUtilities.isEventDispatchThread()) {
+                    hideWindowOnEdt()
+                } else {
+                    SwingUtilities.invokeLater(hideWindowOnEdt)
+                }
+
+                Thread({
+                    val exitExecutor = Executors.newSingleThreadExecutor { runnable ->
+                        Thread(runnable, "Clotube-ExitFlushWorker").apply {
+                            isDaemon = true
+                        }
+                    }
+                    try {
+                        val flushFuture = exitExecutor.submit {
+                            try {
+                                LocalStreamServer.stop()
+                            } catch (_: Throwable) {}
+                            try {
+                                DesktopWatchHistorySync.flushBlockingOnWindowClose(isProcessExit = true)
+                            } catch (_: Throwable) {}
+                        }
+                        try {
+                            flushFuture.get(2500L, TimeUnit.MILLISECONDS)
+                        } catch (_: TimeoutException) {
+                            flushFuture.cancel(true)
+                        } catch (_: Throwable) {}
+                    } catch (_: Throwable) {
+                    } finally {
+                        try {
+                            exitExecutor.shutdownNow()
+                        } catch (_: Throwable) {}
+                    }
+
+                    Thread({
+                        try {
+                            Thread.sleep(300L)
+                        } catch (_: Throwable) {}
+                        Runtime.getRuntime().halt(0)
+                    }, "Clotube-ExitWatchdog").apply {
+                        isDaemon = true
+                        start()
+                    }
+
+                    exitProcess(0)
+                }, "Clotube-ExitCoordinator").apply {
+                    isDaemon = true
+                    start()
+                }
             },
             state = windowState,
             title = "Clotube",
             icon = painterResource("ic_clotube.png")
         ) {
             LaunchedEffect(window) {
+                awtWindowRef = window
                 AppLifecycleManager.attachToWindow(window)
                 applyWin32ImmersiveDarkMode(window)
             }

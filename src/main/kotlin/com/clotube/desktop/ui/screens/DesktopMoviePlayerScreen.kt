@@ -82,6 +82,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.clotube.desktop.data.DesktopAppSettings
 import com.clotube.desktop.data.DesktopOnlineMetadataResolver
+import com.clotube.desktop.data.DesktopSequenceManager
 import com.clotube.desktop.data.DesktopWatchHistoryManager
 import com.clotube.desktop.data.DesktopWatchHistorySync
 import com.clotube.desktop.data.DesktopWatchlistManager
@@ -185,6 +186,9 @@ fun DesktopMoviePlayerScreen(
     var currentPlayingMovie by remember(initialMovie.id) { mutableStateOf(initialMovie) }
     var maxObservedPositionMs by remember(currentPlayingMovie.id) { mutableLongStateOf(0L) }
     var lastKnownDurationMs by remember(currentPlayingMovie.id) { mutableLongStateOf(0L) }
+    var nextSequenceMovie by remember(currentPlayingMovie.id) { mutableStateOf<DesktopMovieItem?>(null) }
+    var nextSequenceLabel by remember(currentPlayingMovie.id) { mutableStateOf("") }
+    var isNextSequenceDismissed by remember(currentPlayingMovie.id) { mutableStateOf(false) }
     var richDetails by remember(currentPlayingMovie.id, currentPlayingMovie.title) {
         mutableStateOf<MovieRichDetails?>(null)
     }
@@ -383,6 +387,38 @@ fun DesktopMoviePlayerScreen(
         }
     }
 
+    val triggerNextSequenceLookup: (String, String) -> Unit = { movieId, movieTitle ->
+        if (userEmail.isNotBlank() && !isNextSequenceDismissed && nextSequenceMovie == null) {
+            MovieProgressSaveScope.launch(Dispatchers.IO) {
+                val driveMediaList = allMovies.map {
+                    DesktopMediaItem(
+                        id = it.id,
+                        title = it.title,
+                        thumbnailUrl = it.thumbnailUrl,
+                        durationMs = it.durationMs
+                    )
+                }
+                val nextStep = DesktopSequenceManager.findNextInAnySequence(
+                    email = userEmail,
+                    completedTitle = movieTitle,
+                    completedDriveId = movieId,
+                    driveMovies = driveMediaList,
+                    driveSeries = emptyList()
+                )
+                val matchedId = nextStep?.matchedDriveMedia?.id
+                val matchedMovie = if (matchedId != null) allMovies.firstOrNull { it.id == matchedId } else null
+                if (nextStep != null && matchedMovie != null) {
+                    withContext(Dispatchers.Main) {
+                        if (currentPlayingMovie.id == movieId && !isNextSequenceDismissed && nextSequenceMovie == null) {
+                            nextSequenceLabel = "Up Next in Sequence: #${nextStep.item.orderIndex} ${nextStep.item.title}"
+                            nextSequenceMovie = matchedMovie
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     LaunchedEffect(activePlayer?.isPlaying, canRecordPlaybackProgress, currentPlayingMovie.id, userEmail) {
         val p = activePlayer ?: return@LaunchedEffect
         if (!canRecordPlaybackProgress) return@LaunchedEffect
@@ -393,6 +429,10 @@ fun DesktopMoviePlayerScreen(
                 }
                 if (p.totalDurationMs > 0L) {
                     lastKnownDurationMs = p.totalDurationMs
+                }
+                val curDur = p.totalDurationMs.takeIf { it > 0L } ?: lastKnownDurationMs
+                if (curDur > 0L && p.currentTimeMs >= (curDur * 0.90).toLong()) {
+                    triggerNextSequenceLookup(currentPlayingMovie.id, currentPlayingMovie.title)
                 }
                 delay(5000L)
                 saveMovieProgress()
@@ -436,6 +476,7 @@ fun DesktopMoviePlayerScreen(
                         )
                         DesktopWatchHistorySync.pushHistoryAsync(force = true)
                     }
+                    triggerNextSequenceLookup(boundMovieId, boundMovieTitle)
                 }
             }
         } else null
@@ -940,6 +981,25 @@ fun DesktopMoviePlayerScreen(
                             .align(Alignment.BottomCenter)
                             .padding(bottom = if (controlsVisible) 96.dp else 36.dp, start = 24.dp, end = 24.dp)
                     )
+
+                    val upcomingFullscreenMovie = nextSequenceMovie
+                    if (upcomingFullscreenMovie != null && !isNextSequenceDismissed) {
+                        SequenceUpNextOverlayCard(
+                            label = nextSequenceLabel,
+                            onPlayNow = {
+                                saveMovieProgress()
+                                activePlayer?.release()
+                                currentPlayingMovie = upcomingFullscreenMovie
+                            },
+                            onDismiss = {
+                                isNextSequenceDismissed = true
+                                nextSequenceMovie = null
+                            },
+                            modifier = Modifier
+                                .align(Alignment.BottomEnd)
+                                .padding(end = 24.dp, bottom = if (controlsVisible) 90.dp else 28.dp)
+                        )
+                    }
                 }
             }
         } else {
@@ -1239,6 +1299,25 @@ fun DesktopMoviePlayerScreen(
                                             .align(Alignment.BottomCenter)
                                             .padding(bottom = if (controlsVisible) 72.dp else 24.dp, start = 16.dp, end = 16.dp)
                                     )
+
+                                    val upcomingWindowedMovie = nextSequenceMovie
+                                    if (upcomingWindowedMovie != null && !isNextSequenceDismissed) {
+                                        SequenceUpNextOverlayCard(
+                                            label = nextSequenceLabel,
+                                            onPlayNow = {
+                                                saveMovieProgress()
+                                                activePlayer.release()
+                                                currentPlayingMovie = upcomingWindowedMovie
+                                            },
+                                            onDismiss = {
+                                                isNextSequenceDismissed = true
+                                                nextSequenceMovie = null
+                                            },
+                                            modifier = Modifier
+                                                .align(Alignment.BottomEnd)
+                                                .padding(end = 16.dp, bottom = if (controlsVisible) 76.dp else 18.dp)
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -2731,5 +2810,101 @@ private fun formatDuration(millis: Long): String {
         String.format("%02d:%02d:%02d", hours, minutes, seconds)
     } else {
         String.format("%02d:%02d", minutes, seconds)
+    }
+}
+
+@Composable
+private fun SequenceUpNextOverlayCard(
+    label: String,
+    onPlayNow: () -> Unit,
+    onDismiss: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        modifier = modifier.width(340.dp),
+        shape = RoundedCornerShape(12.dp),
+        color = ClotubeStudioTokens.ElevatedSurface.copy(alpha = 0.96f),
+        border = BorderStroke(1.dp, ClotubeStudioTokens.CinemaCobalt.copy(alpha = 0.45f)),
+        elevation = 10.dp
+    ) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Text(
+                text = "OFFICIAL RELEASE SEQUENCE",
+                color = ClotubeStudioTokens.CinemaCobalt,
+                fontSize = 10.sp,
+                fontWeight = FontWeight.Bold,
+                letterSpacing = 1.1.sp
+            )
+            Text(
+                text = label,
+                color = ClotubeStudioTokens.TextPrimary,
+                fontSize = 13.5.sp,
+                fontWeight = FontWeight.Bold,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                style = ClotubeStudioTokens.TabularNumericStyle
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(8.dp),
+                    color = ClotubeStudioTokens.StudioWhite,
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(34.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable { onPlayNow() }
+                        .pointerHoverIcon(PointerIcon.Hand)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxSize(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.PlayArrow,
+                            contentDescription = "Play Now",
+                            tint = ClotubeStudioTokens.StudioWhiteInk,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text(
+                            text = "Play Now",
+                            color = ClotubeStudioTokens.StudioWhiteInk,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                }
+                Surface(
+                    shape = RoundedCornerShape(8.dp),
+                    color = ClotubeStudioTokens.VoidCanvas,
+                    border = BorderStroke(1.dp, ClotubeStudioTokens.HairlineDivider),
+                    modifier = Modifier
+                        .height(34.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable { onDismiss() }
+                        .pointerHoverIcon(PointerIcon.Hand)
+                ) {
+                    Box(
+                        modifier = Modifier.padding(horizontal = 12.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = "Dismiss",
+                            color = ClotubeStudioTokens.TextSecondary,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium
+                        )
+                    }
+                }
+            }
+        }
     }
 }

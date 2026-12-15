@@ -90,8 +90,8 @@ object LocalStreamServer {
         ) {
             return trimmedUrl
         }
-        val port = start()
-        if (port <= 0) return trimmedUrl
+        val port = if (server != null && serverPort > 0) serverPort else start()
+        if (port <= 0) return targetUrl
         val encodedUrl = URLEncoder.encode(trimmedUrl, "UTF-8")
         val encodedRef = URLEncoder.encode(referer.trim(), "UTF-8")
         return "http://127.0.0.1:$port/proxy?url=$encodedUrl&ref=$encodedRef"
@@ -296,18 +296,6 @@ object LocalStreamServer {
         return result
     }
 
-    private fun extractOrigin(referer: String): String? {
-        if (referer.isBlank()) return null
-        return runCatching {
-            val uri = URI(referer)
-            if (!uri.scheme.isNullOrBlank() && !uri.authority.isNullOrBlank()) {
-                "${uri.scheme}://${uri.authority}"
-            } else {
-                null
-            }
-        }.getOrNull()
-    }
-
     private fun openProxyConnection(
         targetUrl: String,
         referer: String,
@@ -317,22 +305,49 @@ object LocalStreamServer {
         var currentUrl = targetUrl
         var redirectCount = 0
         val effectiveMethod = if (requestMethod.equals("HEAD", ignoreCase = true)) "HEAD" else "GET"
-        val origin = extractOrigin(referer)
+        val chromeUserAgent =
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
 
         while (true) {
+            val isGooglevideo = currentUrl.contains("googlevideo.com", ignoreCase = true)
+            val isPlaylistUrl = currentUrl.substringBefore('?').endsWith(".m3u8", ignoreCase = true) ||
+                currentUrl.substringBefore('?').endsWith(".m3u", ignoreCase = true)
+
             val conn = (URI(currentUrl).toURL().openConnection() as HttpURLConnection).apply {
                 this.requestMethod = effectiveMethod
-                setRequestProperty(
-                    "User-Agent",
-                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
-                )
-                if (referer.isNotBlank()) {
-                    setRequestProperty("Referer", referer)
+                if (isGooglevideo) {
+                    when {
+                        currentUrl.contains("c=ANDROID_VR", ignoreCase = true) -> {
+                            setRequestProperty(
+                                "User-Agent",
+                                "com.google.android.apps.youtube.vr.oculus/1.61.48 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip"
+                            )
+                        }
+                        currentUrl.contains("c=IOS", ignoreCase = true) -> {
+                            setRequestProperty(
+                                "User-Agent",
+                                "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_1 like Mac OS X)"
+                            )
+                        }
+                        currentUrl.contains("c=ANDROID", ignoreCase = true) -> {
+                            setRequestProperty(
+                                "User-Agent",
+                                "com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip"
+                            )
+                        }
+                        else -> {
+                            setRequestProperty("User-Agent", chromeUserAgent)
+                            setRequestProperty("Referer", "https://www.youtube.com/")
+                            setRequestProperty("Origin", "https://www.youtube.com")
+                        }
+                    }
+                } else {
+                    setRequestProperty("User-Agent", chromeUserAgent)
+                    if (referer.isNotBlank()) {
+                        setRequestProperty("Referer", referer)
+                    }
                 }
-                if (!origin.isNullOrBlank()) {
-                    setRequestProperty("Origin", origin)
-                }
-                if (!rangeHeader.isNullOrBlank()) {
+                if (!rangeHeader.isNullOrBlank() && !isPlaylistUrl) {
                     setRequestProperty("Range", rangeHeader)
                 }
                 setRequestProperty("Accept", "*/*")
@@ -409,8 +424,17 @@ object LocalStreamServer {
             conn = openedConn
             val responseCode = conn.responseCode
 
-            val acceptRanges = conn.getHeaderField("Accept-Ranges") ?: "bytes"
-            exchange.responseHeaders.set("Accept-Ranges", acceptRanges)
+            if (responseCode !in 200..299) {
+                val host = runCatching { URI(finalUrl).host }.getOrNull() ?: "unknown"
+                System.err.println("[LocalStreamServer] Proxy HTTP $responseCode for host=$host")
+            }
+
+            val acceptRanges = conn.getHeaderField("Accept-Ranges")
+            if (!acceptRanges.isNullOrBlank()) {
+                exchange.responseHeaders.set("Accept-Ranges", acceptRanges)
+            } else if (responseCode in 200..299) {
+                exchange.responseHeaders.set("Accept-Ranges", "bytes")
+            }
             conn.getHeaderField("Content-Range")?.let { cr ->
                 exchange.responseHeaders.set("Content-Range", cr)
             }
@@ -446,7 +470,12 @@ object LocalStreamServer {
             }
 
             val contentLength = conn.contentLengthLong
-            val responseStatus = if (responseCode == 200 && !clientRange.isNullOrBlank()) 206 else responseCode
+            val hasContentRange = !conn.getHeaderField("Content-Range").isNullOrBlank()
+            val responseStatus = if (responseCode == 200 && !clientRange.isNullOrBlank() && hasContentRange) {
+                206
+            } else {
+                responseCode
+            }
             val bodyLenHeader = if (responseCode in 200..299) {
                 if (contentLength > 0L) contentLength else 0L
             } else {

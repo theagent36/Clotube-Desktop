@@ -55,6 +55,7 @@ target/
 /build/compose/binaries/
 *.exe
 *.msi
+*.apk
 *.zip
 *.tar.gz
 *_source_bundle.md

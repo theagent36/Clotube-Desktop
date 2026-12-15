@@ -45,7 +45,7 @@ sealed class AuthState {
 object DesktopAuthManager {
 
     private val JSON_FACTORY = GsonFactory.getDefaultInstance()
-    private val HTTP_TRANSPORT = GoogleNetHttpTransport.newTrustedTransport()
+    private val HTTP_TRANSPORT by lazy { GoogleNetHttpTransport.newTrustedTransport() }
     private val gson = Gson()
 
     private val SCOPES = listOf(
@@ -307,14 +307,8 @@ object DesktopAuthManager {
             val json = authFile.readText(Charsets.UTF_8)
             val state = gson.fromJson(json, DesktopAuthState::class.java)
             if (state != null && state.isSignedIn && state.accessToken.isNotBlank()) {
-                val credential = getCredential(activeEmail)
-                if (credential != null && credential.accessToken != null) {
-                    val validState = state.copy(accessToken = credential.accessToken)
-                    cachedAuthState = validState
-                    validState
-                } else {
-                    DesktopAuthState(isSignedIn = false)
-                }
+                cachedAuthState = state
+                state
             } else {
                 DesktopAuthState(isSignedIn = false)
             }

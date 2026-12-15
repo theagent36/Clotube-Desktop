@@ -34,6 +34,8 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.gestures.animateScrollBy
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.ArrowForward
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowLeft
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.rounded.Logout
@@ -43,7 +45,9 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.BiasAlignment
+import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.awt.awtEventOrNull
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.draw.shadow
@@ -60,9 +64,12 @@ import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
+import androidx.compose.ui.input.pointer.PointerButton
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.PointerIcon
 import androidx.compose.ui.input.pointer.isSecondaryPressed
+import androidx.compose.ui.input.pointer.onPointerEvent
 import androidx.compose.ui.input.pointer.pointerHoverIcon
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.focus.FocusRequester
@@ -107,6 +114,8 @@ import com.clotube.desktop.model.DesktopEpisode
 import com.clotube.desktop.model.DesktopMediaItem
 import com.clotube.desktop.model.GlobalSearchResult
 import com.clotube.desktop.ui.components.ExternalTitlePreviewModal
+import com.clotube.desktop.ui.components.HeroCarouselEntry
+import com.clotube.desktop.ui.components.HeroStackedCarousel
 import com.clotube.desktop.ui.components.YouTubeAmbientWorkspaceOverlay
 import com.clotube.desktop.ui.state.HeroSlotState
 import com.clotube.desktop.ui.state.HeroSlotStateMachine
@@ -122,6 +131,7 @@ import com.clotube.desktop.network.DesktopNetworkMonitor
 import java.awt.KeyEventDispatcher
 import java.awt.KeyboardFocusManager
 import java.awt.event.KeyEvent
+import java.awt.event.MouseEvent
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -130,10 +140,10 @@ import kotlinx.coroutines.withContext
 
 enum class DesktopNavSection(val label: String, val icon: ImageVector) {
     HOME("Home", Icons.Rounded.Home),
-    DISCOVER("Discover", Icons.Rounded.Explore),
     MOVIES("Movies", Icons.Rounded.Movie),
     SERIES("Series", Icons.Rounded.Tv),
     WATCHLIST("Watchlist", Icons.Rounded.Bookmarks),
+    DISCOVER("Discover", Icons.Rounded.Explore),
     RECENTS("Recents", Icons.Rounded.History),
     SETTINGS("Settings", Icons.Rounded.Settings);
 
@@ -148,6 +158,15 @@ private sealed interface DesktopActiveView {
     data class Movie(val movie: DesktopMediaItem) : DesktopActiveView
     data class Library(val section: DesktopNavSection) : DesktopActiveView
 }
+
+private data class NavHistoryEntry(
+    val section: DesktopNavSection,
+    val seriesDetail: DesktopMediaItem? = null,
+    val moviePlayer: DesktopMediaItem? = null,
+    val searchQuery: String = "",
+    val isSearchOverlayOpen: Boolean = false,
+    val titleDetailResult: GlobalSearchResult? = null
+)
 
 // [4.7] Hoisted immutable graphics tokens to prevent 60fps GC allocation churn
 private val CardBottomScrimBrush = Brush.verticalGradient(
@@ -191,6 +210,7 @@ private fun calculateLandscapeColumns(
         .coerceAtLeast(1)
 }
 
+@OptIn(ExperimentalComposeUiApi::class)
 @Composable
 fun DesktopHomeScreen(
     userEmail: String,
@@ -229,8 +249,13 @@ fun DesktopHomeScreen(
 
     var selectedSeriesForDetail by remember { mutableStateOf<DesktopMediaItem?>(null) }
     var selectedMovieForPlayer by remember { mutableStateOf<DesktopMediaItem?>(null) }
+    var activeTitleDetailResult by remember { mutableStateOf<GlobalSearchResult?>(null) }
+    var isSearchOverlayOpen by remember { mutableStateOf(false) }
+    var watchlistScrollTarget by remember { mutableStateOf<WatchlistScrollTarget?>(null) }
     var watchHistoryRevision by remember { mutableIntStateOf(0) }
     var isSidebarOpen by remember { mutableStateOf(false) }
+    val backStack = remember { mutableStateListOf<NavHistoryEntry>() }
+    val forwardStack = remember { mutableStateListOf<NavHistoryEntry>() }
     val coroutineScope = rememberCoroutineScope()
 
     val recentSearchesRevision = DesktopSearchHistoryManager.recentSearchesRevision.intValue
@@ -238,14 +263,18 @@ fun DesktopHomeScreen(
         DesktopSearchHistoryManager.getRecentSearches(userEmail)
     }
 
-    // Reset search UI and clear cached online responses on profile switch
+    // Reset search UI, navigation history, and cached online responses on profile switch
     LaunchedEffect(userEmail) {
         searchQuery = ""
         isSearchFieldFocused = false
+        isSearchOverlayOpen = false
+        activeTitleDetailResult = null
         isTrailerFullscreen = false
         isSearchDetailOpen = false
         previewExternalResult = null
         isSidebarOpen = false
+        backStack.clear()
+        forwardStack.clear()
         DesktopGlobalSearchEngine.clearCache()
     }
 
@@ -258,10 +287,14 @@ fun DesktopHomeScreen(
     val handleSignOut: () -> Unit = {
         searchQuery = ""
         isSearchFieldFocused = false
+        isSearchOverlayOpen = false
+        activeTitleDetailResult = null
         isTrailerFullscreen = false
         isSearchDetailOpen = false
         previewExternalResult = null
         isSidebarOpen = false
+        backStack.clear()
+        forwardStack.clear()
         DesktopGlobalSearchEngine.clearCache()
         DesktopSearchHistoryManager.clearMemoryCache()
         onSignOut()
@@ -269,19 +302,110 @@ fun DesktopHomeScreen(
 
     val posterTransitionState = remember { PosterTransitionState() }
 
-    val openDiscoverAndFocusSearch: (Boolean) -> Unit = { requestFocus ->
-        posterTransitionState.clear()
-        isSidebarOpen = false
-        selectedSeriesForDetail = null
-        selectedMovieForPlayer = null
-        targetedEpisodeId = null
-        previewExternalResult = null
-        if (effectiveFullscreen) {
-            onToggleFullscreen()
+    fun currentHistoryEntry(): NavHistoryEntry = NavHistoryEntry(
+        section = currentSection,
+        seriesDetail = selectedSeriesForDetail,
+        moviePlayer = selectedMovieForPlayer,
+        searchQuery = searchQuery,
+        isSearchOverlayOpen = isSearchOverlayOpen,
+        titleDetailResult = activeTitleDetailResult
+    )
+
+    fun applyHistoryEntry(entry: NavHistoryEntry) {
+        val wasInMedia = selectedMovieForPlayer != null || selectedSeriesForDetail != null
+        selectedSeriesForDetail = entry.seriesDetail
+        selectedMovieForPlayer = entry.moviePlayer
+        activeTitleDetailResult = entry.titleDetailResult
+        searchQuery = entry.searchQuery
+        isSearchOverlayOpen = entry.isSearchOverlayOpen || entry.searchQuery.isNotBlank() || entry.titleDetailResult != null
+        if (entry.seriesDetail == null) {
+            targetedEpisodeId = null
         }
-        if (currentSection != DesktopNavSection.DISCOVER) {
-            currentSection = DesktopNavSection.DISCOVER
-            onNavigateSection(DesktopNavSection.DISCOVER)
+        currentSection = entry.section
+        onNavigateSection(entry.section)
+        isSidebarOpen = false
+        isTrailerFullscreen = false
+        isSearchDetailOpen = entry.titleDetailResult != null
+        previewExternalResult = null
+        if (entry.section != DesktopNavSection.DISCOVER) {
+            isSearchFieldFocused = false
+            focusManager.clearFocus()
+        }
+        if (entry.moviePlayer == null && entry.seriesDetail == null) {
+            if (wasInMedia) {
+                watchHistoryRevision++
+            }
+            onFullscreenToggle(false)
+        }
+    }
+
+    fun navigateWithHistory(target: NavHistoryEntry) {
+        val current = currentHistoryEntry()
+        if (current == target) return
+        if (backStack.size >= 50) {
+            backStack.removeAt(0)
+        }
+        backStack.add(current)
+        forwardStack.clear()
+        applyHistoryEntry(target)
+    }
+
+    fun navigateBack() {
+        if (backStack.isEmpty()) return
+        forwardStack.add(currentHistoryEntry())
+        val previous = backStack.removeAt(backStack.lastIndex)
+        applyHistoryEntry(previous)
+    }
+
+    fun navigateForward() {
+        if (forwardStack.isEmpty()) return
+        if (backStack.size >= 50) {
+            backStack.removeAt(0)
+        }
+        backStack.add(currentHistoryEntry())
+        val next = forwardStack.removeAt(forwardStack.lastIndex)
+        applyHistoryEntry(next)
+    }
+
+    fun openTitleDetailWithHistory(result: GlobalSearchResult) {
+        val target = currentHistoryEntry().copy(
+            isSearchOverlayOpen = true,
+            titleDetailResult = result
+        )
+        navigateWithHistory(target)
+    }
+
+    fun closeTitleDetailWithHistory() {
+        if (activeTitleDetailResult == null) return
+        val target = currentHistoryEntry().copy(
+            titleDetailResult = null
+        )
+        navigateWithHistory(target)
+    }
+
+    val openDiscoverAndFocusSearch: (Boolean) -> Unit = { requestFocus ->
+        val needsNavigation = currentSection != DesktopNavSection.DISCOVER ||
+            selectedSeriesForDetail != null ||
+            selectedMovieForPlayer != null
+        if (needsNavigation) {
+            posterTransitionState.clear()
+            isSidebarOpen = false
+            targetedEpisodeId = null
+            previewExternalResult = null
+            if (effectiveFullscreen) {
+                onToggleFullscreen()
+            }
+            navigateWithHistory(
+                NavHistoryEntry(
+                    section = DesktopNavSection.DISCOVER,
+                    searchQuery = searchQuery,
+                    isSearchOverlayOpen = true
+                )
+            )
+        } else {
+            isSidebarOpen = false
+            previewExternalResult = null
+            isSearchOverlayOpen = true
         }
         if (requestFocus) {
             isSearchFieldFocused = true
@@ -294,12 +418,9 @@ fun DesktopHomeScreen(
     val navigateTo: (DesktopNavSection) -> Unit = { section ->
         posterTransitionState.clear()
         isSidebarOpen = false
-        selectedSeriesForDetail = null
-        selectedMovieForPlayer = null
         targetedEpisodeId = null
         if (section != DesktopNavSection.DISCOVER) {
             isSearchFieldFocused = false
-            searchQuery = ""
             focusManager.clearFocus()
         }
         isTrailerFullscreen = false
@@ -308,8 +429,14 @@ fun DesktopHomeScreen(
         if (effectiveFullscreen) {
             onToggleFullscreen()
         }
-        currentSection = section
-        onNavigateSection(section)
+        navigateWithHistory(
+            NavHistoryEntry(
+                section = section,
+                searchQuery = "",
+                isSearchOverlayOpen = false,
+                titleDetailResult = null
+            )
+        )
     }
 
     val filteredMovies = remember(movies, searchQuery) {
@@ -321,13 +448,29 @@ fun DesktopHomeScreen(
         else series.filter { it.title.contains(searchQuery, ignoreCase = true) }
     }
 
-    // Keyboard Shortcuts (Ctrl+K to switch to Discover & focus search; ESC closes Drawer, Modal, Dropdown, then search)
+    val latestOpenDiscoverAndFocusSearch by rememberUpdatedState(openDiscoverAndFocusSearch)
+    val latestNavigateBack by rememberUpdatedState(::navigateBack)
+    val latestNavigateForward by rememberUpdatedState(::navigateForward)
+
+    // Keyboard Shortcuts (Ctrl+K to switch to Discover & focus search; Alt+Left/Right history nav; ESC closes Drawer, Modal, Dropdown, then search)
     val dispatcher = remember(focusManager) {
         KeyEventDispatcher { e ->
             if (e.id == KeyEvent.KEY_PRESSED) {
                 if ((e.isControlDown || e.isMetaDown) && e.keyCode == KeyEvent.VK_K) {
-                    openDiscoverAndFocusSearch(true)
+                    latestOpenDiscoverAndFocusSearch(true)
                     true
+                } else if (e.isAltDown && !e.isControlDown && !e.isShiftDown && e.keyCode == KeyEvent.VK_LEFT) {
+                    if (backStack.isNotEmpty()) {
+                        latestNavigateBack()
+                        return@KeyEventDispatcher true
+                    }
+                    false
+                } else if (e.isAltDown && !e.isControlDown && !e.isShiftDown && e.keyCode == KeyEvent.VK_RIGHT) {
+                    if (forwardStack.isNotEmpty()) {
+                        latestNavigateForward()
+                        return@KeyEventDispatcher true
+                    }
+                    false
                 } else if (e.keyCode == KeyEvent.VK_ESCAPE) {
                     val isRecentDropdownOpen = isSearchFieldFocused &&
                         searchQuery.trim().length < 2 &&
@@ -382,6 +525,36 @@ fun DesktopHomeScreen(
     Box(
         modifier = modifier
             .fillMaxSize()
+            .onPointerEvent(PointerEventType.Press, pass = PointerEventPass.Initial) { event ->
+                val awtButton = (event.awtEventOrNull as? MouseEvent)?.button
+                val isMouseBack = event.button == PointerButton.Back || awtButton == 4
+                val isMouseForward = event.button == PointerButton.Forward || awtButton == 5
+
+                when {
+                    isMouseBack -> {
+                        when {
+                            previewExternalResult != null -> {
+                                previewExternalResult = null
+                                event.changes.forEach { it.consume() }
+                            }
+                            isSidebarOpen -> {
+                                isSidebarOpen = false
+                                event.changes.forEach { it.consume() }
+                            }
+                            backStack.isNotEmpty() -> {
+                                navigateBack()
+                                event.changes.forEach { it.consume() }
+                            }
+                        }
+                    }
+                    isMouseForward -> {
+                        if (previewExternalResult == null && !isSidebarOpen && forwardStack.isNotEmpty()) {
+                            navigateForward()
+                            event.changes.forEach { it.consume() }
+                        }
+                    }
+                }
+            }
             .background(ClotubeStudioTokens.VoidCanvas)
             .onSizeChanged { posterTransitionState.viewportSize = it }
     ) {
@@ -431,7 +604,11 @@ fun DesktopHomeScreen(
                         onSignOut = handleSignOut,
                         onOpenSettings = { navigateTo(DesktopNavSection.SETTINGS) },
                         onToggleSidebar = { isSidebarOpen = !isSidebarOpen },
-                        onBrandClick = { navigateTo(DesktopNavSection.HOME) }
+                        onBrandClick = { navigateTo(DesktopNavSection.HOME) },
+                        canGoBack = backStack.isNotEmpty(),
+                        canGoForward = forwardStack.isNotEmpty(),
+                        onNavigateBack = ::navigateBack,
+                        onNavigateForward = ::navigateForward
                     )
                 }
             }
@@ -563,9 +740,13 @@ fun DesktopHomeScreen(
                                 onToggleFullscreen = onToggleFullscreen,
                                 onBack = { 
                                     if (effectiveFullscreen) onToggleFullscreen() else {
-                                        selectedSeriesForDetail = null
                                         targetedEpisodeId = null
                                         watchHistoryRevision++
+                                        if (backStack.isNotEmpty()) {
+                                            navigateBack()
+                                        } else {
+                                            selectedSeriesForDetail = null
+                                        }
                                     }
                                 },
                                 modifier = Modifier.fillMaxSize()
@@ -586,8 +767,12 @@ fun DesktopHomeScreen(
                                 initialSeekMs = movieResumePos,
                                 onBack = {
                                     if (effectiveFullscreen) onToggleFullscreen()
-                                    selectedMovieForPlayer = null
                                     watchHistoryRevision++
+                                    if (backStack.isNotEmpty()) {
+                                        navigateBack()
+                                    } else {
+                                        selectedMovieForPlayer = null
+                                    }
                                 },
                                 isFullscreen = effectiveFullscreen,
                                 onToggleFullscreen = onToggleFullscreen
@@ -606,12 +791,24 @@ fun DesktopHomeScreen(
                                     accessToken = accessToken,
                                     watchHistoryRevision = watchHistoryRevision,
                                     onMovieClick = { movie ->
-                                        selectedMovieForPlayer = movie
+                                        targetedEpisodeId = null
+                                        navigateWithHistory(
+                                            NavHistoryEntry(
+                                                section = currentSection,
+                                                moviePlayer = movie
+                                            )
+                                        )
                                         onMediaClick(movie)
                                     },
                                     onNavigateSection = navigateTo,
                                     onSeriesClick = { seriesItem ->
-                                        selectedSeriesForDetail = seriesItem
+                                        targetedEpisodeId = null
+                                        navigateWithHistory(
+                                            NavHistoryEntry(
+                                                section = currentSection,
+                                                seriesDetail = seriesItem
+                                            )
+                                        )
                                     },
                                     onContinueWatchingClick = { item ->
                                         val isMovie = movies.any { it.id == item.mediaId }
@@ -627,7 +824,12 @@ fun DesktopHomeScreen(
                                                 isSeries = true
                                             )
                                             targetedEpisodeId = item.mediaId
-                                            selectedSeriesForDetail = matchedSeries
+                                            navigateWithHistory(
+                                                NavHistoryEntry(
+                                                    section = currentSection,
+                                                    seriesDetail = matchedSeries
+                                                )
+                                            )
                                         } else {
                                             val matchedMovie = movies.find { it.id == item.mediaId } ?: DesktopMediaItem(
                                                 id = item.mediaId,
@@ -640,7 +842,13 @@ fun DesktopHomeScreen(
                                                 streamUrl = "https://www.googleapis.com/drive/v3/files/${item.mediaId}?alt=media",
                                                 isSeries = false
                                             )
-                                            selectedMovieForPlayer = matchedMovie
+                                            targetedEpisodeId = null
+                                            navigateWithHistory(
+                                                NavHistoryEntry(
+                                                    section = currentSection,
+                                                    moviePlayer = matchedMovie
+                                                )
+                                            )
                                         }
                                     },
                                     onRescan = onRescan,
@@ -657,32 +865,40 @@ fun DesktopHomeScreen(
                                     onClearSearch = {
                                         searchQuery = ""
                                         isSearchFieldFocused = false
+                                        isSearchOverlayOpen = false
+                                        activeTitleDetailResult = null
                                         isTrailerFullscreen = false
                                         isSearchDetailOpen = false
                                         focusManager.clearFocus()
                                     },
                                     onOpenDriveMovie = { movieItem ->
-                                        searchQuery = ""
                                         isSearchFieldFocused = false
                                         isTrailerFullscreen = false
                                         isSearchDetailOpen = false
                                         previewExternalResult = null
                                         focusManager.clearFocus()
-                                        selectedSeriesForDetail = null
                                         targetedEpisodeId = null
-                                        selectedMovieForPlayer = movieItem
+                                        navigateWithHistory(
+                                            NavHistoryEntry(
+                                                section = currentSection,
+                                                moviePlayer = movieItem
+                                            )
+                                        )
                                         onMediaClick(movieItem)
                                     },
                                     onOpenDriveSeries = { seriesItem, episodeId ->
-                                        searchQuery = ""
                                         isSearchFieldFocused = false
                                         isTrailerFullscreen = false
                                         isSearchDetailOpen = false
                                         previewExternalResult = null
                                         focusManager.clearFocus()
-                                        selectedMovieForPlayer = null
                                         targetedEpisodeId = episodeId
-                                        selectedSeriesForDetail = seriesItem
+                                        navigateWithHistory(
+                                            NavHistoryEntry(
+                                                section = currentSection,
+                                                seriesDetail = seriesItem
+                                            )
+                                        )
                                     },
                                     onTrailerFullscreenChanged = { fs ->
                                         isTrailerFullscreen = fs
@@ -692,6 +908,15 @@ fun DesktopHomeScreen(
                                     },
                                     onDetailOrTrailerActiveChanged = { active ->
                                         isSearchDetailOpen = active
+                                    },
+                                    selectedDetailResult = activeTitleDetailResult,
+                                    onOpenDetail = ::openTitleDetailWithHistory,
+                                    onCloseDetail = ::closeTitleDetailWithHistory,
+                                    onNavigateToWatchlist = { target ->
+                                        isTrailerFullscreen = false
+                                        isSearchDetailOpen = false
+                                        watchlistScrollTarget = target
+                                        navigateTo(DesktopNavSection.WATCHLIST)
                                     },
                                     modifier = Modifier.fillMaxSize()
                                 )
@@ -703,7 +928,13 @@ fun DesktopHomeScreen(
                                     accessToken = accessToken,
                                     watchHistoryRevision = watchHistoryRevision,
                                     onMovieClick = { movieItem ->
-                                        selectedMovieForPlayer = movieItem
+                                        targetedEpisodeId = null
+                                        navigateWithHistory(
+                                            NavHistoryEntry(
+                                                section = currentSection,
+                                                moviePlayer = movieItem
+                                            )
+                                        )
                                         onMediaClick(movieItem)
                                     }
                                 )
@@ -716,7 +947,12 @@ fun DesktopHomeScreen(
                                     watchHistoryRevision = watchHistoryRevision,
                                     onSeriesClick = { seriesItem, epId ->
                                         targetedEpisodeId = epId
-                                        selectedSeriesForDetail = seriesItem
+                                        navigateWithHistory(
+                                            NavHistoryEntry(
+                                                section = currentSection,
+                                                seriesDetail = seriesItem
+                                            )
+                                        )
                                     }
                                 )
                             }
@@ -726,13 +962,26 @@ fun DesktopHomeScreen(
                                     accessToken = accessToken,
                                     movies = movies,
                                     series = series,
+                                    initialScrollTarget = watchlistScrollTarget,
+                                    onConsumeScrollTarget = { watchlistScrollTarget = null },
                                     onMovieClick = { movie ->
-                                        selectedMovieForPlayer = movie
+                                        targetedEpisodeId = null
+                                        navigateWithHistory(
+                                            NavHistoryEntry(
+                                                section = currentSection,
+                                                moviePlayer = movie
+                                            )
+                                        )
                                         onMediaClick(movie)
                                     },
                                     onSeriesClick = { seriesItem ->
                                         targetedEpisodeId = null
-                                        selectedSeriesForDetail = seriesItem
+                                        navigateWithHistory(
+                                            NavHistoryEntry(
+                                                section = currentSection,
+                                                seriesDetail = seriesItem
+                                            )
+                                        )
                                     }
                                 )
                             }
@@ -744,12 +993,23 @@ fun DesktopHomeScreen(
                                     series = series,
                                     watchHistoryRevision = watchHistoryRevision,
                                     onMovieClick = { movieItem ->
-                                        selectedMovieForPlayer = movieItem
+                                        targetedEpisodeId = null
+                                        navigateWithHistory(
+                                            NavHistoryEntry(
+                                                section = currentSection,
+                                                moviePlayer = movieItem
+                                            )
+                                        )
                                         onMediaClick(movieItem)
                                     },
                                     onSeriesEpisodeClick = { seriesItem, episodeId ->
                                         targetedEpisodeId = episodeId
-                                        selectedSeriesForDetail = seriesItem
+                                        navigateWithHistory(
+                                            NavHistoryEntry(
+                                                section = currentSection,
+                                                seriesDetail = seriesItem
+                                            )
+                                        )
                                     },
                                     onHistoryChanged = {
                                         watchHistoryRevision++
@@ -796,6 +1056,11 @@ fun DesktopHomeScreen(
             userEmail = userEmail,
             accessToken = accessToken,
             onDismiss = { previewExternalResult = null },
+            onNavigateToWatchlist = { target ->
+                previewExternalResult = null
+                watchlistScrollTarget = target
+                navigateTo(DesktopNavSection.WATCHLIST)
+            },
             modifier = Modifier.zIndex(50f)
         )
     }
@@ -942,10 +1207,10 @@ private fun DesktopSlideInSidebarDrawer(
                     ) {
                         val navItems = listOf(
                             DesktopNavSection.HOME,
-                            DesktopNavSection.DISCOVER,
                             DesktopNavSection.MOVIES,
                             DesktopNavSection.SERIES,
                             DesktopNavSection.WATCHLIST,
+                            DesktopNavSection.DISCOVER,
                             DesktopNavSection.RECENTS
                         )
 
@@ -1058,6 +1323,83 @@ private fun DrawerNavItemRow(
 }
 
 @Composable
+private fun TopBarHistoryNavButtons(
+    canGoBack: Boolean,
+    canGoForward: Boolean,
+    onBack: () -> Unit,
+    onForward: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Row(
+        modifier = modifier,
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        TopBarNavCircleButton(
+            icon = Icons.AutoMirrored.Rounded.ArrowBack,
+            contentDescription = "Navigate Back",
+            enabled = canGoBack,
+            onClick = onBack
+        )
+        TopBarNavCircleButton(
+            icon = Icons.AutoMirrored.Rounded.ArrowForward,
+            contentDescription = "Navigate Forward",
+            enabled = canGoForward,
+            onClick = onForward
+        )
+    }
+}
+
+@Composable
+private fun TopBarNavCircleButton(
+    icon: ImageVector,
+    contentDescription: String,
+    enabled: Boolean,
+    onClick: () -> Unit
+) {
+    val interactionSource = remember { MutableInteractionSource() }
+    val isHovered by interactionSource.collectIsHoveredAsState()
+
+    Box(
+        modifier = Modifier
+            .size(32.dp)
+            .clip(CircleShape)
+            .background(
+                when {
+                    !enabled -> ClotubeStudioTokens.ElevatedSurface.copy(alpha = 0.42f)
+                    isHovered -> ClotubeStudioTokens.ElevatedHover
+                    else -> ClotubeStudioTokens.ElevatedSurface
+                }
+            )
+            .then(
+                if (enabled) {
+                    Modifier
+                        .clickable(
+                            interactionSource = interactionSource,
+                            indication = null,
+                            onClick = onClick
+                        )
+                        .pointerHoverIcon(PointerIcon.Hand)
+                } else {
+                    Modifier
+                }
+            ),
+        contentAlignment = Alignment.Center
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = contentDescription,
+            tint = when {
+                !enabled -> ClotubeStudioTokens.TextMuted.copy(alpha = 0.35f)
+                isHovered -> Color.White
+                else -> Color(0xFFCBD5E1)
+            },
+            modifier = Modifier.size(16.dp)
+        )
+    }
+}
+
+@Composable
 private fun DesktopFigmaTopBar(
     searchQuery: String,
     onSearchChange: (String) -> Unit,
@@ -1072,7 +1414,11 @@ private fun DesktopFigmaTopBar(
     onSignOut: () -> Unit,
     onOpenSettings: () -> Unit = {},
     onToggleSidebar: () -> Unit = {},
-    onBrandClick: () -> Unit = {}
+    onBrandClick: () -> Unit = {},
+    canGoBack: Boolean = false,
+    canGoForward: Boolean = false,
+    onNavigateBack: () -> Unit = {},
+    onNavigateForward: () -> Unit = {}
 ) {
     var showAccountMenu by remember { mutableStateOf(false) }
     var searchPillWidthPx by remember { mutableIntStateOf(0) }
@@ -1126,7 +1472,16 @@ private fun DesktopFigmaTopBar(
                 onLogoClick = onBrandClick
             )
 
-            Spacer(modifier = Modifier.width(24.dp))
+            Spacer(modifier = Modifier.width(14.dp))
+
+            TopBarHistoryNavButtons(
+                canGoBack = canGoBack,
+                canGoForward = canGoForward,
+                onBack = onNavigateBack,
+                onForward = onNavigateForward
+            )
+
+            Spacer(modifier = Modifier.width(16.dp))
 
             // Search Input Pill (borderless tonal at rest, subtle CinemaCobalt focus hairline when active)
             Box(
@@ -2231,6 +2586,39 @@ private fun FigmaHomeContent(
         return
     }
 
+    val heroScope = rememberCoroutineScope()
+    val homeCatalogKey = remember(effectiveMovies, effectiveSeries) {
+        (effectiveMovies.map { it.id } + effectiveSeries.map { it.id }).toSet()
+    }
+    val randomHomeHeroEntries = remember(homeCatalogKey) {
+        val combined = (effectiveMovies + effectiveSeries)
+            .distinctBy { it.id }
+            .shuffled(kotlin.random.Random(System.nanoTime()))
+
+        val pool = if (combined.isNotEmpty()) combined else listOfNotNull(featuredItem)
+        val seriesIds = effectiveSeries.map { it.id }.toSet()
+
+        pool.map { media ->
+            val isSeriesItem = seriesIds.contains(media.id)
+            val inProgress = continueWatching.find { it.id == media.id }
+            HeroCarouselEntry(
+                item = media,
+                isSeries = isSeriesItem,
+                overlineLabel = if (isSeriesItem) "FEATURED SERIES IN YOUR DRIVE" else "FEATURED MOVIE IN YOUR DRIVE",
+                primaryCtaLabel = when {
+                    isSeriesItem -> "View series"
+                    inProgress != null -> "Resume watching"
+                    else -> "Watch now"
+                },
+                secondaryCtaLabel = "My list",
+                portraitPosterUrl = media.thumbnailUrl,
+                portraitFallbackUrl = media.fallbackThumbnailUrl,
+                wideBackdropUrl = media.fallbackThumbnailUrl?.takeIf { it.isNotBlank() } ?: media.thumbnailUrl,
+                wideFallbackUrl = media.thumbnailUrl
+            )
+        }
+    }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -2238,13 +2626,42 @@ private fun FigmaHomeContent(
             .padding(start = 28.dp, end = 28.dp, top = 8.dp, bottom = 48.dp),
         verticalArrangement = Arrangement.spacedBy(28.dp)
     ) {
-        // 1. LAYER 2 MONOTONIC HERO SLOT: Frame-1 Snapshot -> Continue Watching -> Featured Fallback
-        HomeHeroSlotBanner(
-            heroState = heroSlotState,
-            accessToken = accessToken,
-            onResumeContinueWatching = handleResumeHero,
-            onFeaturedClick = handleFeaturedHeroClick
-        )
+        if (randomHomeHeroEntries.isNotEmpty()) {
+            HeroStackedCarousel(
+                entries = randomHomeHeroEntries,
+                userEmail = userEmail,
+                accessToken = accessToken,
+                cardHeight = 380.dp,
+                onPrimaryAction = { entry ->
+                    if (entry.isSeries) onSeriesClick(entry.item)
+                    else onMovieClick(entry.item)
+                },
+                onSecondaryAction = { entry ->
+                    if (userEmail.isNotBlank()) {
+                        heroScope.launch {
+                            DesktopWatchlistManager.upsertEntry(
+                                email = userEmail,
+                                title = entry.item.title,
+                                mediaType = if (entry.isSeries) WatchlistMediaType.SERIES else WatchlistMediaType.MOVIE,
+                                status = WatchlistStatus.WATCH_LATER,
+                                driveId = entry.item.id,
+                                posterUrl = entry.item.thumbnailUrl,
+                                year = entry.item.releaseYear
+                            )
+                            DesktopWatchlistSync.pushLocalWatchlist(userEmail, accessToken)
+                        }
+                    }
+                }
+            )
+        } else {
+            // Layer 2 fallback when catalog is still hydrating while continueWatching exists
+            HomeHeroSlotBanner(
+                heroState = heroSlotState,
+                accessToken = accessToken,
+                onResumeContinueWatching = handleResumeHero,
+                onFeaturedClick = handleFeaturedHeroClick
+            )
+        }
 
         // 2. Continue Watching Shelf (Renders immediately on Frame 1 from cw_shelf_snapshot.json or RAM)
         if (continueWatchingItems.isNotEmpty()) {
@@ -2381,10 +2798,29 @@ private fun FigmaMoviesContent(
         }
     }
 
-    val featuredMovie = remember(displayMovies, lastWatchedMovie) {
-        lastWatchedMovie?.let { l -> displayMovies.find { it.id == l.mediaId } }
-            ?: displayMovies.find { it.title.equals("Crime 101", ignoreCase = true) }
-            ?: displayMovies.firstOrNull()
+    val heroScope = rememberCoroutineScope()
+    val moviesCatalogKey = remember(movies) { movies.map { it.id }.toSet() }
+    val randomMovieHeroEntries = remember(moviesCatalogKey, lastWatchedMovie) {
+        movies
+            .distinctBy { it.id }
+            .shuffled(kotlin.random.Random(System.nanoTime()))
+            .map { movie ->
+                val resume = lastWatchedMovie?.takeIf { it.mediaId == movie.id && it.positionMs > 0L }
+                HeroCarouselEntry(
+                    item = movie,
+                    isSeries = false,
+                    overlineLabel = if (resume != null) "RESUME WATCHING" else "FEATURED MOVIE",
+                    primaryCtaLabel = if (resume != null) "Resume watching" else "Watch now",
+                    secondaryCtaLabel = "My list",
+                    resumeItem = resume,
+                    portraitPosterUrl = movie.thumbnailUrl,
+                    portraitFallbackUrl = movie.fallbackThumbnailUrl,
+                    wideBackdropUrl = resume?.thumbnailUrl?.takeIf { it.isNotBlank() }
+                        ?: movie.fallbackThumbnailUrl?.takeIf { it.isNotBlank() }
+                        ?: movie.thumbnailUrl,
+                    wideFallbackUrl = movie.thumbnailUrl
+                )
+            }
     }
 
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
@@ -2436,14 +2872,30 @@ private fun FigmaMoviesContent(
             }
         }
 
-        featuredMovie?.let { hero ->
-            item(key = "movie_hero_billboard") {
-                MovieHeroBillboard(
-                    movieItem = hero,
-                    resumeItem = lastWatchedMovie,
+        if (randomMovieHeroEntries.isNotEmpty()) {
+            item(key = "movies_stacked_hero_carousel") {
+                HeroStackedCarousel(
+                    entries = randomMovieHeroEntries,
                     userEmail = userEmail,
                     accessToken = accessToken,
-                    onPlayClick = { onMovieClick(hero) }
+                    cardHeight = 350.dp,
+                    onPrimaryAction = { entry -> onMovieClick(entry.item) },
+                    onSecondaryAction = { entry ->
+                        if (userEmail.isNotBlank()) {
+                            heroScope.launch {
+                                DesktopWatchlistManager.upsertEntry(
+                                    email = userEmail,
+                                    title = entry.item.title,
+                                    mediaType = WatchlistMediaType.MOVIE,
+                                    status = WatchlistStatus.WATCH_LATER,
+                                    driveId = entry.item.id,
+                                    posterUrl = entry.item.thumbnailUrl,
+                                    year = entry.item.releaseYear
+                                )
+                                DesktopWatchlistSync.pushLocalWatchlist(userEmail, accessToken)
+                            }
+                        }
+                    }
                 )
             }
         }
@@ -2857,10 +3309,32 @@ private fun FigmaSeriesContent(
         DesktopWatchHistoryManager.getLastWatchedSeries(userEmail, series)
     }
 
-    val featuredSeries = remember(series, lastWatchedSeries) {
-        lastWatchedSeries?.seriesId?.let { sId -> series.find { it.id == sId } }
-            ?: series.find { it.title.equals("Dark", ignoreCase = true) }
-            ?: series.firstOrNull()
+    val seriesCatalogKey = remember(series) { series.map { it.id }.toSet() }
+    val randomSeriesHeroEntries = remember(seriesCatalogKey, lastWatchedSeries) {
+        series
+            .distinctBy { it.id }
+            .shuffled(kotlin.random.Random(System.nanoTime()))
+            .map { show ->
+                val resume = lastWatchedSeries?.takeIf { it.seriesId == show.id && it.mediaId.isNotBlank() }
+                HeroCarouselEntry(
+                    item = show,
+                    isSeries = true,
+                    overlineLabel = if (resume != null) "RESUME EPISODE" else "FEATURED SERIES",
+                    primaryCtaLabel = if (resume != null) "Resume S${resume.seasonNumber}E${resume.episodeNumber}" else "View Episodes",
+                    secondaryCtaLabel = "All Episodes",
+                    episodeSubtitle = resume?.let { r ->
+                        val code = "S${r.seasonNumber}E${r.episodeNumber}"
+                        if (r.episodeTitle.isNotBlank()) "$code • ${r.episodeTitle}" else code
+                    },
+                    resumeItem = resume,
+                    portraitPosterUrl = show.thumbnailUrl,
+                    portraitFallbackUrl = show.fallbackThumbnailUrl,
+                    wideBackdropUrl = resume?.thumbnailUrl?.takeIf { it.isNotBlank() }
+                        ?: show.fallbackThumbnailUrl?.takeIf { it.isNotBlank() }
+                        ?: show.thumbnailUrl,
+                    wideFallbackUrl = show.thumbnailUrl
+                )
+            }
     }
 
     val genreFilters = remember(series) {
@@ -2923,15 +3397,20 @@ private fun FigmaSeriesContent(
             }
         }
 
-        featuredSeries?.let { hero ->
-            item(key = "series_hero_billboard") {
-                SeriesHeroBillboard(
-                    seriesItem = hero,
-                    resumeItem = if (lastWatchedSeries?.seriesId == hero.id) lastWatchedSeries else null,
+        if (randomSeriesHeroEntries.isNotEmpty()) {
+            item(key = "series_stacked_hero_carousel") {
+                HeroStackedCarousel(
+                    entries = randomSeriesHeroEntries,
                     userEmail = userEmail,
                     accessToken = accessToken,
-                    onResumeEpisode = { epId -> onSeriesClick(hero, epId) },
-                    onViewEpisodes = { onSeriesClick(hero, null) }
+                    cardHeight = 350.dp,
+                    onPrimaryAction = { entry ->
+                        val epId = entry.resumeItem?.mediaId
+                        onSeriesClick(entry.item, epId)
+                    },
+                    onSecondaryAction = { entry ->
+                        onSeriesClick(entry.item, null)
+                    }
                 )
             }
         }

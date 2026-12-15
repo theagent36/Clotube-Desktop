@@ -11,13 +11,16 @@ import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.HorizontalScrollbar
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.defaultScrollbarStyle
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
@@ -31,12 +34,16 @@ import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.rememberScrollbarAdapter
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.ArrowForward
 import androidx.compose.material.icons.automirrored.rounded.ManageSearch
 import androidx.compose.material.icons.automirrored.rounded.VolumeOff
 import androidx.compose.material.icons.automirrored.rounded.VolumeUp
@@ -64,6 +71,7 @@ import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onKeyEvent
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.PointerIcon
 import androidx.compose.ui.input.pointer.pointerHoverIcon
@@ -88,9 +96,13 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Popup
 import androidx.compose.ui.window.PopupProperties
 import com.clotube.desktop.data.DesktopDriveCatalogMatcher
+import com.clotube.desktop.ui.screens.WatchlistScrollTarget
 import com.clotube.desktop.data.DesktopGlobalSearchEngine
+import com.clotube.desktop.data.DesktopLibraryCache
 import com.clotube.desktop.data.DesktopOnlineMetadataResolver
 import com.clotube.desktop.data.DesktopSearchHistoryManager
+import com.clotube.desktop.data.DesktopSequenceManager
+import com.clotube.desktop.data.DesktopSequenceSync
 import com.clotube.desktop.data.DesktopWatchHistoryManager
 import com.clotube.desktop.data.DesktopWatchlistManager
 import com.clotube.desktop.data.DesktopWatchlistSync
@@ -98,8 +110,10 @@ import com.clotube.desktop.data.ImdbCastCredit
 import com.clotube.desktop.data.ImdbPageDetail
 import com.clotube.desktop.data.ImdbRelatedTitle
 import com.clotube.desktop.data.PosterPair
+import com.clotube.desktop.data.SequenceEntryItem
 import com.clotube.desktop.data.TrailerInfo
 import com.clotube.desktop.data.TrailerQualityOption
+import com.clotube.desktop.data.WatchlistMediaType
 import com.clotube.desktop.data.WatchlistStatus
 import com.clotube.desktop.image.rememberCanonicalArtwork
 import com.clotube.desktop.media.DirectMemoryVideoPlayer
@@ -180,6 +194,14 @@ enum class SearchWatchlistFilter(val label: String) {
     REWATCH("Rewatch")
 }
 
+enum class SearchRatingFilter(val label: String, val minRating: Double) {
+    ANY("Any Rating", 0.0),
+    PLUS_6("6.0+", 6.0),
+    PLUS_7("7.0+", 7.0),
+    PLUS_8("8.0+", 8.0),
+    PLUS_9("9.0+", 9.0)
+}
+
 enum class SearchSortOption(val label: String) {
     RELEVANCE("Relevance"),
     TITLE_AZ("Title A–Z"),
@@ -208,24 +230,39 @@ fun DesktopGlobalSearchOverlay(
     @Suppress("UNUSED_PARAMETER") onOpenExternalPreview: (GlobalSearchResult) -> Unit,
     onTrailerFullscreenChanged: (Boolean) -> Unit = {},
     onDetailOrTrailerActiveChanged: (Boolean) -> Unit = {},
+    selectedDetailResult: GlobalSearchResult? = null,
+    onOpenDetail: ((GlobalSearchResult) -> Unit)? = null,
+    onCloseDetail: (() -> Unit)? = null,
+    onNavigateToWatchlist: (WatchlistScrollTarget) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val cleanQuery = searchQuery.trim()
     val isQuerySearchable = cleanQuery.length >= 2
 
     // Detail View Selection State (opens full IMDb-layout detail view inside search workspace)
-    var selectedDetailResult by remember { mutableStateOf<GlobalSearchResult?>(null) }
+    var internalDetailResult by remember { mutableStateOf<GlobalSearchResult?>(null) }
+    val activeDetailResult = if (onOpenDetail != null) selectedDetailResult else internalDetailResult
+    val openDetail: (GlobalSearchResult) -> Unit = { item ->
+        if (onOpenDetail != null) onOpenDetail(item) else internalDetailResult = item
+    }
+    val closeDetail: () -> Unit = {
+        if (onCloseDetail != null) onCloseDetail() else internalDetailResult = null
+    }
     var isTrailerFullscreen by remember { mutableStateOf(false) }
 
+    var previousCleanQuery by remember { mutableStateOf(cleanQuery) }
     LaunchedEffect(cleanQuery) {
-        selectedDetailResult = null
+        if (cleanQuery != previousCleanQuery) {
+            previousCleanQuery = cleanQuery
+            closeDetail()
+        }
     }
 
-    LaunchedEffect(selectedDetailResult) {
-        if (selectedDetailResult == null) {
+    LaunchedEffect(activeDetailResult) {
+        if (activeDetailResult == null) {
             isTrailerFullscreen = false
         }
-        onDetailOrTrailerActiveChanged(selectedDetailResult != null)
+        onDetailOrTrailerActiveChanged(activeDetailResult != null)
     }
 
     LaunchedEffect(isTrailerFullscreen) {
@@ -283,7 +320,7 @@ fun DesktopGlobalSearchOverlay(
                     movies = movies,
                     series = series,
                     onOpenDriveSeries = onOpenDriveSeries,
-                    onSelectResultForDetail = { item -> selectedDetailResult = item },
+                    onSelectResultForDetail = { item -> openDetail(item) },
                     onDismiss = onDismiss,
                     modifier = Modifier.fillMaxSize()
                 )
@@ -291,7 +328,7 @@ fun DesktopGlobalSearchOverlay(
         }
 
         // Full-Bleed IMDb-Layout Detail View inside the Search Workspace
-        selectedDetailResult?.let { detailItem ->
+        activeDetailResult?.let { detailItem ->
             ImdbStyleTitleDetailScreen(
                 result = detailItem,
                 searchQuery = searchQuery,
@@ -299,28 +336,35 @@ fun DesktopGlobalSearchOverlay(
                 accessToken = accessToken,
                 onCloseDetail = {
                     isTrailerFullscreen = false
-                    selectedDetailResult = null
+                    closeDetail()
                 },
                 onPlayMovie = { mediaItem ->
                     isTrailerFullscreen = false
-                    selectedDetailResult = null
+                    if (onOpenDetail == null) {
+                        internalDetailResult = null
+                    }
                     onOpenDriveMovie(mediaItem)
                 },
                 onOpenSeries = { seriesItem ->
                     isTrailerFullscreen = false
-                    selectedDetailResult = null
+                    if (onOpenDetail == null) {
+                        internalDetailResult = null
+                    }
                     onOpenDriveSeries(seriesItem, null)
                 },
                 onSelectRelatedTitle = { related ->
                     isTrailerFullscreen = false
-                    selectedDetailResult = resolveRelatedTitleToGlobalSearchResult(
-                        related = related,
-                        userEmail = userEmail,
-                        movies = movies,
-                        series = series
+                    openDetail(
+                        resolveRelatedTitleToGlobalSearchResult(
+                            related = related,
+                            userEmail = userEmail,
+                            movies = movies,
+                            series = series
+                        )
                     )
                 },
-                onTrailerFullscreenChanged = { isTrailerFullscreen = it }
+                onTrailerFullscreenChanged = { isTrailerFullscreen = it },
+                onNavigateToWatchlist = onNavigateToWatchlist
             )
         }
     }
@@ -394,6 +438,7 @@ fun DesktopHybridSearchResultsPane(
     var availabilityFilter by remember { mutableStateOf(SearchAvailabilityFilter.ALL) }
     var mediaTypeFilter by remember { mutableStateOf(SearchMediaTypeFilter.ALL_TYPES) }
     var watchlistFilter by remember { mutableStateOf(SearchWatchlistFilter.ANY_STATUS) }
+    var ratingFilter by remember { mutableStateOf(SearchRatingFilter.ANY) }
     var sortOption by remember { mutableStateOf(SearchSortOption.RELEVANCE) }
 
     // 2. Instantaneous (0 ms) Local Drive Catalog Search
@@ -455,6 +500,7 @@ fun DesktopHybridSearchResultsPane(
         availabilityFilter == SearchAvailabilityFilter.ALL &&
         mediaTypeFilter == SearchMediaTypeFilter.ALL_TYPES &&
         watchlistFilter == SearchWatchlistFilter.ANY_STATUS &&
+        ratingFilter == SearchRatingFilter.ANY &&
         sortOption == SearchSortOption.RELEVANCE
 
     val prefersSeriesByQuery = remember(cleanQuery) {
@@ -467,6 +513,7 @@ fun DesktopHybridSearchResultsPane(
         availabilityFilter,
         mediaTypeFilter,
         watchlistFilter,
+        ratingFilter,
         sortOption,
         isDefaultUnfiltered,
         prefersSeriesByQuery,
@@ -501,6 +548,9 @@ fun DesktopHybridSearchResultsPane(
                 }
                 if (status != target) return@filter false
             }
+
+            val matchesRating = ratingFilter == SearchRatingFilter.ANY || item.rating >= ratingFilter.minRating
+            if (!matchesRating) return@filter false
 
             true
         }
@@ -556,7 +606,8 @@ fun DesktopHybridSearchResultsPane(
 
     val hasActiveFilters = availabilityFilter != SearchAvailabilityFilter.ALL ||
         mediaTypeFilter != SearchMediaTypeFilter.ALL_TYPES ||
-        watchlistFilter != SearchWatchlistFilter.ANY_STATUS
+        watchlistFilter != SearchWatchlistFilter.ANY_STATUS ||
+        ratingFilter != SearchRatingFilter.ANY
 
     Column(modifier = modifier.background(ObsidianCanvas)) {
         // Full-width Filter & Sort Chip Strips
@@ -567,6 +618,8 @@ fun DesktopHybridSearchResultsPane(
             onSelectMediaType = { mediaTypeFilter = it },
             watchlistFilter = watchlistFilter,
             onSelectWatchlist = { watchlistFilter = it },
+            ratingFilter = ratingFilter,
+            onSelectRating = { ratingFilter = it },
             sortOption = sortOption,
             onSelectSort = { sortOption = it },
             resultCount = filteredAndSortedResults.size,
@@ -619,6 +672,7 @@ fun DesktopHybridSearchResultsPane(
                     availabilityFilter = SearchAvailabilityFilter.ALL
                     mediaTypeFilter = SearchMediaTypeFilter.ALL_TYPES
                     watchlistFilter = SearchWatchlistFilter.ANY_STATUS
+                    ratingFilter = SearchRatingFilter.ANY
                     sortOption = SearchSortOption.RELEVANCE
                 }
             )
@@ -877,6 +931,8 @@ private fun SearchFilterAndSortHeader(
     onSelectMediaType: (SearchMediaTypeFilter) -> Unit,
     watchlistFilter: SearchWatchlistFilter,
     onSelectWatchlist: (SearchWatchlistFilter) -> Unit,
+    ratingFilter: SearchRatingFilter,
+    onSelectRating: (SearchRatingFilter) -> Unit,
     sortOption: SearchSortOption,
     onSelectSort: (SearchSortOption) -> Unit,
     resultCount: Int,
@@ -889,6 +945,7 @@ private fun SearchFilterAndSortHeader(
         availabilityFilter != SearchAvailabilityFilter.ALL,
         mediaTypeFilter != SearchMediaTypeFilter.ALL_TYPES,
         watchlistFilter != SearchWatchlistFilter.ANY_STATUS,
+        ratingFilter != SearchRatingFilter.ANY,
         sortOption != SearchSortOption.RELEVANCE
     ).count { it }
 
@@ -1033,6 +1090,7 @@ private fun SearchFilterAndSortHeader(
                                                     onSelectAvailability(SearchAvailabilityFilter.ALL)
                                                     onSelectMediaType(SearchMediaTypeFilter.ALL_TYPES)
                                                     onSelectWatchlist(SearchWatchlistFilter.ANY_STATUS)
+                                                    onSelectRating(SearchRatingFilter.ANY)
                                                     onSelectSort(SearchSortOption.RELEVANCE)
                                                 }
                                                 .pointerHoverIcon(PointerIcon.Hand)
@@ -1068,6 +1126,14 @@ private fun SearchFilterAndSortHeader(
                                     selected = watchlistFilter,
                                     labelOf = { it.label },
                                     onSelect = onSelectWatchlist
+                                )
+
+                                FilterMenuSection(
+                                    title = "RATING",
+                                    options = SearchRatingFilter.entries,
+                                    selected = ratingFilter,
+                                    labelOf = { it.label },
+                                    onSelect = onSelectRating
                                 )
 
                                 FilterMenuSection(
@@ -2010,9 +2076,12 @@ fun ImdbStyleTitleDetailScreen(
     onOpenSeries: (DesktopMediaItem) -> Unit,
     onSelectRelatedTitle: (ImdbRelatedTitle) -> Unit = {},
     onTrailerFullscreenChanged: (Boolean) -> Unit = {},
+    onNavigateToWatchlist: (WatchlistScrollTarget) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val scrollState = rememberScrollState()
+    var isPointerOverTrailers by remember(result.id) { mutableStateOf(false) }
+    val detailCoroutineScope = rememberCoroutineScope()
     val focusRequester = remember { FocusRequester() }
     LaunchedEffect(result.id) {
         scrollState.scrollTo(0)
@@ -2146,7 +2215,7 @@ fun ImdbStyleTitleDetailScreen(
     var resolvedTrailerUrl by remember(result.id) { mutableStateOf<String?>(null) }
     var trailerPlaybackError by remember(result.id) { mutableStateOf(false) }
     var trailerRetryCount by remember(result.id) { mutableIntStateOf(0) }
-    var isTrailerFullscreen by remember(result.id, detail.trailer) { mutableStateOf(false) }
+    var isTrailerFullscreen by remember(result.id) { mutableStateOf(false) }
     var isTrailerCaptionsOn by remember(result.id) { mutableStateOf(false) }
     var trailerCaptionCues by remember(result.id) { mutableStateOf<List<SubtitleCue>>(emptyList()) }
     var noCaptionsOsdTrigger by remember(result.id) { mutableIntStateOf(0) }
@@ -2158,17 +2227,29 @@ fun ImdbStyleTitleDetailScreen(
     var qualityOsdTrigger by remember(result.id) { mutableIntStateOf(0) }
     var showTrailerQualityMenu by remember(result.id) { mutableStateOf(false) }
 
+    val availableTrailers = remember(detail.trailers, detail.trailer) {
+        detail.trailers.ifEmpty { listOfNotNull(detail.trailer) }.filter { it.isAvailable }
+    }
+    var selectedTrailerIndex by remember(result.id) { mutableIntStateOf(0) }
+    val safeTrailerIndex = selectedTrailerIndex.coerceIn(0, (availableTrailers.size - 1).coerceAtLeast(0))
+    val activeTrailer = availableTrailers.getOrNull(safeTrailerIndex)
+    var failedQualityIndices by remember(result.id, activeTrailer, trailerRetryCount) {
+        mutableStateOf<Set<Int>>(emptySet())
+    }
+
     // Hoisted on Main/Compose thread above inline vs fullscreen branch so fullscreen reparenting never reloads LibVLC
-    val rawSelectedStreamUrl = trailerQualityOptions.getOrNull(selectedQualityIndex)?.streamUrl
-    val activeStreamUrl = if (!rawSelectedStreamUrl.isNullOrBlank()) {
-        remember(rawSelectedStreamUrl) {
-            LocalStreamServer.buildProxyUrl(
-                targetUrl = rawSelectedStreamUrl,
-                referer = "https://www.youtube.com/"
-            )
-        }
+    val selectedQualityOption = trailerQualityOptions.getOrNull(selectedQualityIndex)
+    val rawVideoUrl = selectedQualityOption?.streamUrl
+    val rawAudioUrl = selectedQualityOption?.audioUrl
+    val activeStreamUrl = if (!rawVideoUrl.isNullOrBlank()) {
+        remember(rawVideoUrl) { proxyExternalTrailerStreamUrl(rawVideoUrl) }
     } else {
         resolvedTrailerUrl
+    }
+    val proxiedAudioUrl = if (!rawAudioUrl.isNullOrBlank()) {
+        remember(rawAudioUrl) { proxyExternalTrailerStreamUrl(rawAudioUrl) }
+    } else {
+        null
     }
     val trailerPlayer: DirectMemoryVideoPlayer? = if (
         isTrailerActive &&
@@ -2176,20 +2257,38 @@ fun ImdbStyleTitleDetailScreen(
         !trailerPlaybackError &&
         !activeStreamUrl.isNullOrBlank()
     ) {
-        remember(activeStreamUrl) {
+        remember(activeStreamUrl, proxiedAudioUrl, trailerRetryCount) {
             DirectMemoryVideoPlayer(
                 mediaUrl = activeStreamUrl,
-                initialSeekMs = pendingQualitySeekMs
+                initialSeekMs = pendingQualitySeekMs,
+                audioStreamUrl = proxiedAudioUrl
             )
         }
     } else {
         null
     }
 
+    fun handleTrailerQualityPlaybackError(currentPositionMs: Long) {
+        val updatedFailed = failedQualityIndices + selectedQualityIndex
+        failedQualityIndices = updatedFailed
+        val nextIndex = trailerQualityOptions.indices.firstOrNull { it > selectedQualityIndex && it !in updatedFailed }
+            ?: trailerQualityOptions.indices.firstOrNull { it !in updatedFailed }
+        val nextOption = nextIndex?.let { trailerQualityOptions.getOrNull(it) }
+        if (nextIndex != null && nextOption != null) {
+            showTrailerQualityMenu = false
+            pendingQualitySeekMs = currentPositionMs.coerceAtLeast(0L)
+            selectedQualityIndex = nextIndex
+            qualityOsdLabel = "Quality: ${nextOption.label}"
+            qualityOsdTrigger++
+        } else {
+            trailerPlaybackError = true
+        }
+    }
+
     if (trailerPlayer != null) {
-        LaunchedEffect(trailerPlayer, trailerPlayer.hasPlaybackError) {
-            if (trailerPlayer.hasPlaybackError) {
-                trailerPlaybackError = true
+        LaunchedEffect(trailerPlayer, trailerPlayer.hasPlaybackError, isTrailerFullscreen, selectedQualityIndex, trailerQualityOptions.size) {
+            if (isTrailerFullscreen && trailerPlayer.hasPlaybackError) {
+                handleTrailerQualityPlaybackError(trailerPlayer.currentTimeMs)
             }
         }
         LaunchedEffect(trailerPlayer, trailerPlayer.isFirstFrameRendered, isTrailerCaptionsOn) {
@@ -2218,6 +2317,7 @@ fun ImdbStyleTitleDetailScreen(
             showTrailerQualityMenu = false
             trailerQualityOptions = emptyList()
             selectedQualityIndex = 0
+            failedQualityIndices = emptySet()
             pendingQualitySeekMs = 0L
             qualityOsdLabel = null
         } else {
@@ -2298,6 +2398,28 @@ fun ImdbStyleTitleDetailScreen(
         }
     }
 
+    fun selectAndPlayTrailer(index: Int) {
+        if (index !in availableTrailers.indices) return
+        if (index == safeTrailerIndex && isTrailerActive && !trailerPlaybackError) return
+        selectedTrailerIndex = index
+        resolvedTrailerUrl = null
+        trailerQualityOptions = emptyList()
+        selectedQualityIndex = 0
+        failedQualityIndices = emptySet()
+        pendingQualitySeekMs = 0L
+        qualityOsdLabel = null
+        showTrailerQualityMenu = false
+        trailerCaptionCues = emptyList()
+        isTrailerCaptionsOn = false
+        trailerPlaybackError = false
+        trailerRetryCount = 0
+        isResolvingTrailer = true
+        isTrailerActive = true
+        detailCoroutineScope.launch {
+            runCatching { scrollState.animateScrollTo(0) }
+        }
+    }
+
     fun openTrailer() {
         resolvedTrailerUrl = null
         trailerPlaybackError = false
@@ -2308,6 +2430,7 @@ fun ImdbStyleTitleDetailScreen(
         trailerCaptionCues = emptyList()
         trailerQualityOptions = emptyList()
         selectedQualityIndex = 0
+        failedQualityIndices = emptySet()
         pendingQualitySeekMs = 0L
         qualityOsdLabel = null
         isResolvingTrailer = true
@@ -2320,6 +2443,7 @@ fun ImdbStyleTitleDetailScreen(
         showTrailerQualityMenu = false
         trailerQualityOptions = emptyList()
         selectedQualityIndex = 0
+        failedQualityIndices = emptySet()
         pendingQualitySeekMs = 0L
         qualityOsdLabel = null
         isTrailerActive = false
@@ -2328,12 +2452,13 @@ fun ImdbStyleTitleDetailScreen(
     }
 
     fun retryTrailer() {
-        detail.trailer?.let { DesktopOnlineMetadataResolver.invalidateTrailerStreamCache(it) }
+        activeTrailer?.let { DesktopOnlineMetadataResolver.invalidateTrailerStreamCache(it) }
         isTrailerFullscreen = false
         isTrailerCaptionsOn = false
         showTrailerQualityMenu = false
         trailerQualityOptions = emptyList()
         selectedQualityIndex = 0
+        failedQualityIndices = emptySet()
         pendingQualitySeekMs = 0L
         qualityOsdLabel = null
         resolvedTrailerUrl = null
@@ -2342,8 +2467,8 @@ fun ImdbStyleTitleDetailScreen(
         trailerRetryCount++
     }
 
-    LaunchedEffect(result.id, isTrailerActive, detail.trailer, trailerRetryCount) {
-        val trailer = detail.trailer
+    LaunchedEffect(result.id, isTrailerActive, activeTrailer, trailerRetryCount) {
+        val trailer = activeTrailer
         if (!isTrailerActive || resolvedTrailerUrl != null || trailer == null) return@LaunchedEffect
         isResolvingTrailer = true
         trailerPlaybackError = false
@@ -2368,10 +2493,7 @@ fun ImdbStyleTitleDetailScreen(
             selectedQualityIndex = 0
             val streamUrl = options.firstOrNull()?.streamUrl
             if (!streamUrl.isNullOrBlank()) {
-                resolvedTrailerUrl = LocalStreamServer.buildProxyUrl(
-                    targetUrl = streamUrl,
-                    referer = "https://www.youtube.com/"
-                )
+                resolvedTrailerUrl = proxyExternalTrailerStreamUrl(streamUrl)
             } else {
                 trailerPlaybackError = true
             }
@@ -2391,6 +2513,7 @@ fun ImdbStyleTitleDetailScreen(
         trailerCaptionCues = emptyList()
         trailerQualityOptions = emptyList()
         selectedQualityIndex = 0
+        selectedTrailerIndex = 0
         pendingQualitySeekMs = 0L
         qualityOsdLabel = null
         isTrailerActive = false
@@ -2473,7 +2596,31 @@ fun ImdbStyleTitleDetailScreen(
         cacheKeyPrefix = "detail_backdrop_${result.id}"
     )
 
-    val activeTrailerInfo = detail.trailer
+    val heroTrailerPrimaryUrl = remember(activeTrailer) {
+        activeTrailer?.heroThumbnailUrl.orEmpty()
+    }
+    val heroTrailerFallbackUrl = remember(activeTrailer, effectiveBackdropUrl) {
+        when {
+            activeTrailer != null && activeTrailer.youtubeKey.isNotBlank() ->
+                "https://i.ytimg.com/vi/${activeTrailer.youtubeKey}/hqdefault.jpg"
+            !effectiveBackdropUrl.isNullOrBlank() -> effectiveBackdropUrl
+            else -> ""
+        }
+    }
+    val heroTrailerBitmap = if (heroTrailerPrimaryUrl.isNotBlank()) {
+        rememberThumbnailBitmap(
+            primaryUrl = heroTrailerPrimaryUrl,
+            fallbackUrl = heroTrailerFallbackUrl,
+            accessToken = accessToken,
+            userEmail = userEmail,
+            size = ThumbnailSize.HERO
+        )
+    } else {
+        null
+    }
+    val effectiveHeroBackdropBitmap = heroTrailerBitmap ?: backdropBitmap
+
+    val activeTrailerInfo = activeTrailer
 
     Box(
         modifier = modifier
@@ -2555,7 +2702,7 @@ fun ImdbStyleTitleDetailScreen(
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .verticalScroll(scrollState)
+                .verticalScroll(scrollState, enabled = !isPointerOverTrailers)
         ) {
             Column(
                 modifier = Modifier
@@ -2630,8 +2777,9 @@ fun ImdbStyleTitleDetailScreen(
                             )
                         }
 
+                        val primaryDateLabel = detail.releaseDateFormatted.ifBlank { detail.year }
                         val metaParts = listOf(
-                            detail.year,
+                            primaryDateLabel,
                             detail.certification,
                             detail.runtimeFormatted
                         ).filter { it.isNotBlank() }
@@ -2641,7 +2789,8 @@ fun ImdbStyleTitleDetailScreen(
                                 text = metaParts.joinToString("  ·  "),
                                 color = Color(0xFF94A3B8),
                                 fontSize = 12.5.sp,
-                                fontWeight = FontWeight.Medium
+                                fontWeight = FontWeight.Medium,
+                                style = ClotubeStudioTokens.TabularNumericStyle
                             )
                         }
                     }
@@ -2803,7 +2952,7 @@ fun ImdbStyleTitleDetailScreen(
                     }
 
                     // Right — Wide Cinematic Backdrop / Inline Trailer Player
-                    val trailerInfo = detail.trailer
+                    val trailerInfo = activeTrailer
                     val hasTrailer = trailerInfo?.isAvailable == true
                     val backdropInteraction = remember { MutableInteractionSource() }
 
@@ -2831,12 +2980,23 @@ fun ImdbStyleTitleDetailScreen(
                             if (!isTrailerFullscreen) {
                                 InlineBackdropTrailerPlayer(
                                     trailer = trailerInfo,
-                                    backdropBitmap = backdropBitmap,
+                                    backdropBitmap = effectiveHeroBackdropBitmap,
                                     title = detail.title,
                                     isResolvingTrailer = isResolvingTrailer,
                                     resolvedTrailerUrl = resolvedTrailerUrl,
                                     trailerPlaybackError = trailerPlaybackError,
-                                    hasPlayer = trailerPlayer != null,
+                                    trailerPlayer = trailerPlayer,
+                                    trailerQualityOptions = trailerQualityOptions,
+                                    selectedQualityIndex = selectedQualityIndex,
+                                    failedQualityIndices = failedQualityIndices,
+                                    availableTrailers = availableTrailers,
+                                    selectedTrailerIndex = safeTrailerIndex,
+                                    onHandlePlaybackError = { currentMs ->
+                                        handleTrailerQualityPlaybackError(currentMs)
+                                    },
+                                    onSelectQualityIndex = { selectTrailerQuality(it) },
+                                    onMarkPlaybackError = { trailerPlaybackError = true },
+                                    onSelectTrailerIndex = { selectAndPlayTrailer(it) },
                                     onRetryTrailer = { retryTrailer() },
                                     onCloseTrailer = { closeTrailer() },
                                     playerContent = {
@@ -2850,11 +3010,15 @@ fun ImdbStyleTitleDetailScreen(
                                                 trailerCaptionCues = trailerCaptionCues,
                                                 showNoCaptionsOsd = showNoCaptionsOsd,
                                                 qualityLabel = trailerQualityOptions.getOrNull(selectedQualityIndex)?.label ?: "HD",
-                                                hasMultipleQualities = trailerQualityOptions.size > 1,
+                                                hasMultipleQualities = trailerQualityOptions.indices.count { it !in failedQualityIndices } > 1,
                                                 qualityOsdLabel = qualityOsdLabel,
                                                 trailerQualityOptions = trailerQualityOptions,
                                                 selectedQualityIndex = selectedQualityIndex,
+                                                failedQualityIndices = failedQualityIndices,
                                                 showTrailerQualityMenu = showTrailerQualityMenu,
+                                                availableTrailers = availableTrailers,
+                                                selectedTrailerIndex = safeTrailerIndex,
+                                                onSelectTrailerIndex = { selectAndPlayTrailer(it) },
                                                 onToggleFullscreen = {
                                                     showTrailerQualityMenu = false
                                                     isTrailerFullscreen = true
@@ -2874,9 +3038,9 @@ fun ImdbStyleTitleDetailScreen(
                                 )
                             }
                         } else {
-                            if (backdropBitmap != null) {
+                            if (effectiveHeroBackdropBitmap != null) {
                                 Image(
-                                    bitmap = backdropBitmap,
+                                    bitmap = effectiveHeroBackdropBitmap,
                                     contentDescription = "${detail.title} backdrop",
                                     contentScale = ContentScale.Crop,
                                     modifier = Modifier.fillMaxSize()
@@ -2914,55 +3078,77 @@ fun ImdbStyleTitleDetailScreen(
                                         )
                                 )
 
-                                val playPillInteraction = remember { MutableInteractionSource() }
-                                val playPillHovered by playPillInteraction.collectIsHoveredAsState()
                                 Row(
                                     modifier = Modifier
                                         .align(Alignment.BottomStart)
-                                        .padding(18.dp)
-                                        .clip(RoundedCornerShape(24.dp))
-                                        .clickable(
-                                            interactionSource = playPillInteraction,
-                                            indication = null,
-                                            onClick = { openTrailer() }
-                                        )
-                                        .pointerHoverIcon(PointerIcon.Hand)
-                                        .padding(end = 6.dp),
+                                        .padding(18.dp),
                                     verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp)
                                 ) {
-                                    Box(
+                                    val playPillInteraction = remember { MutableInteractionSource() }
+                                    val playPillHovered by playPillInteraction.collectIsHoveredAsState()
+                                    Row(
                                         modifier = Modifier
-                                            .size(36.dp)
-                                            .clip(CircleShape)
-                                            .background(
-                                                if (playPillHovered) Color.White.copy(alpha = 0.16f) else Color(0x66090D14)
+                                            .clip(RoundedCornerShape(24.dp))
+                                            .clickable(
+                                                interactionSource = playPillInteraction,
+                                                indication = null,
+                                                onClick = { openTrailer() }
                                             )
-                                            .border(1.5.dp, Color.White, CircleShape),
-                                        contentAlignment = Alignment.Center
+                                            .pointerHoverIcon(PointerIcon.Hand)
+                                            .padding(end = 6.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp)
                                     ) {
-                                        Icon(
-                                            imageVector = Icons.Rounded.PlayArrow,
-                                            contentDescription = "Play trailer",
-                                            tint = Color.White,
-                                            modifier = Modifier.size(20.dp)
+                                        Box(
+                                            modifier = Modifier
+                                                .size(36.dp)
+                                                .clip(CircleShape)
+                                                .background(
+                                                    if (playPillHovered) Color.White.copy(alpha = 0.16f) else Color(0x66090D14)
+                                                )
+                                                .border(1.5.dp, Color.White, CircleShape),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.PlayArrow,
+                                                contentDescription = "Play trailer",
+                                                tint = Color.White,
+                                                modifier = Modifier.size(20.dp)
+                                            )
+                                        }
+
+                                        Text(
+                                            text = "Play trailer",
+                                            color = Color.White,
+                                            fontSize = 15.sp,
+                                            fontWeight = FontWeight.SemiBold
                                         )
+
+                                        if (trailerInfo.durationFormatted.isNotBlank()) {
+                                            Text(
+                                                text = trailerInfo.durationFormatted,
+                                                color = Color(0xFFCBD5E1),
+                                                fontSize = 14.sp,
+                                                fontWeight = FontWeight.Medium
+                                            )
+                                        }
                                     }
 
-                                    Text(
-                                        text = "Play trailer",
-                                        color = Color.White,
-                                        fontSize = 15.sp,
-                                        fontWeight = FontWeight.SemiBold
-                                    )
-
-                                    if (trailerInfo.durationFormatted.isNotBlank()) {
-                                        Text(
-                                            text = trailerInfo.durationFormatted,
-                                            color = Color(0xFFCBD5E1),
-                                            fontSize = 14.sp,
-                                            fontWeight = FontWeight.Medium
-                                        )
+                                    if (availableTrailers.size > 1) {
+                                        Surface(
+                                            shape = RoundedCornerShape(20.dp),
+                                            color = Color(0xCC0B0F17),
+                                            border = BorderStroke(1.dp, Color(0xFF263248))
+                                        ) {
+                                            Text(
+                                                text = "${safeTrailerIndex + 1} of ${availableTrailers.size} trailers",
+                                                color = Color(0xFF38BDF8),
+                                                fontSize = 12.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                                            )
+                                        }
                                     }
                                 }
                             } else if (isLoadingDetail) {
@@ -3002,6 +3188,125 @@ fun ImdbStyleTitleDetailScreen(
                                     )
                                 }
                             }
+                        }
+                    }
+                }
+
+                if (availableTrailers.size > 1) {
+                    val trailersListState = rememberLazyListState()
+                    val trailersScrollScope = rememberCoroutineScope()
+                    LaunchedEffect(safeTrailerIndex, availableTrailers.size) {
+                        if (availableTrailers.size > 1 && safeTrailerIndex in availableTrailers.indices) {
+                            trailersListState.animateScrollToItem(safeTrailerIndex)
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(24.dp))
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .pointerInput(result.id) {
+                                awaitPointerEventScope {
+                                    while (true) {
+                                        val event = awaitPointerEvent(PointerEventPass.Initial)
+                                        when (event.type) {
+                                            PointerEventType.Enter, PointerEventType.Move, PointerEventType.Scroll -> {
+                                                if (!isPointerOverTrailers) {
+                                                    isPointerOverTrailers = true
+                                                }
+                                            }
+                                            PointerEventType.Exit -> {
+                                                isPointerOverTrailers = false
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            .pointerInput(trailersListState) {
+                                awaitPointerEventScope {
+                                    while (true) {
+                                        val event = awaitPointerEvent(PointerEventPass.Main)
+                                        if (event.type == PointerEventType.Scroll) {
+                                            val scrollDelta = event.changes.firstOrNull()?.scrollDelta ?: Offset.Zero
+                                            val rawDelta = if (kotlin.math.abs(scrollDelta.x) > kotlin.math.abs(scrollDelta.y)) {
+                                                scrollDelta.x
+                                            } else {
+                                                scrollDelta.y
+                                            }
+                                            if (rawDelta != 0f) {
+                                                val deltaPx = rawDelta * 56.dp.toPx()
+                                                trailersScrollScope.launch {
+                                                    trailersListState.scrollBy(deltaPx)
+                                                }
+                                            }
+                                            // Always consume scroll events over the Trailers section, even at boundaries
+                                            event.changes.forEach { it.consume() }
+                                        }
+                                    }
+                                }
+                            }
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            DetailStripSectionHeader(title = "Trailers")
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = Color(0xFF0E1420),
+                                border = BorderStroke(1.dp, Color(0xFF222D42))
+                            ) {
+                                Text(
+                                    text = "${availableTrailers.size} trailers",
+                                    color = Color(0xFF38BDF8),
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 3.dp)
+                                )
+                            }
+                        }
+                        Spacer(modifier = Modifier.height(14.dp))
+                        val trailerFallbackBackdrop = effectiveBackdropUrl.orEmpty()
+                        LazyRow(
+                            state = trailersListState,
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(14.dp)
+                        ) {
+                            itemsIndexed(
+                                items = availableTrailers,
+                                key = { idx, item -> "trailer_${idx}_${item.imdbVideoId}_${item.youtubeKey}_${item.title}" }
+                            ) { index, trailerItem ->
+                                DetailTrailerCard(
+                                    trailerItem = trailerItem,
+                                    fallbackBackdropUrl = trailerFallbackBackdrop,
+                                    resultId = result.id,
+                                    index = index,
+                                    isPlayingNow = index == safeTrailerIndex && isTrailerActive,
+                                    accessToken = accessToken,
+                                    userEmail = userEmail,
+                                    onClick = { selectAndPlayTrailer(index) }
+                                )
+                            }
+                        }
+                        if (trailersListState.canScrollForward || trailersListState.canScrollBackward) {
+                            HorizontalScrollbar(
+                                adapter = rememberScrollbarAdapter(trailersListState),
+                                style = defaultScrollbarStyle().copy(
+                                    thickness = 4.dp,
+                                    shape = RoundedCornerShape(2.dp),
+                                    unhoverColor = Color(0xFF263042),
+                                    hoverColor = Color(0xFF38BDF8)
+                                ),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(top = 8.dp)
+                            )
+                        }
+                    }
+                } else {
+                    LaunchedEffect(availableTrailers.size) {
+                        if (availableTrailers.size <= 1) {
+                            isPointerOverTrailers = false
                         }
                     }
                 }
@@ -3334,6 +3639,57 @@ fun ImdbStyleTitleDetailScreen(
                                 }
                             )
                         }
+
+                        if (!result.isSeries) {
+                            Spacer(modifier = Modifier.height(10.dp))
+                            SaveFranchiseInReleaseOrderButton(
+                                title = detail.title.ifBlank { result.title },
+                                year = detail.year.ifBlank { result.year },
+                                imdbId = detail.imdbId.ifBlank { knownImdbId.orEmpty() },
+                                tmdbId = detail.tmdbId.takeIf { it > 0L }?.toInt(),
+                                searchResult = result,
+                                userEmail = userEmail,
+                                accessToken = accessToken
+                            )
+                            val isInWatchlist = currentStatus == WatchlistStatus.WATCHED ||
+                                currentStatus == WatchlistStatus.WATCH_LATER ||
+                                currentStatus == WatchlistStatus.REWATCH
+                            if (isInWatchlist) {
+                                Spacer(modifier = Modifier.height(8.dp))
+                                Row(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .clickable {
+                                            val targetTitle = detail.title.ifBlank { result.title }
+                                            onNavigateToWatchlist(
+                                                WatchlistScrollTarget(
+                                                    title = targetTitle,
+                                                    normalizedTitle = DesktopWatchlistManager.normalizeTitle(targetTitle),
+                                                    driveId = result.driveMediaItem?.id,
+                                                    imdbId = detail.imdbId.ifBlank { knownImdbId.orEmpty() }.ifBlank { null }
+                                                )
+                                            )
+                                        }
+                                        .pointerHoverIcon(PointerIcon.Hand)
+                                        .padding(vertical = 4.dp, horizontal = 2.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Text(
+                                        text = "View in Watchlist",
+                                        color = ClotubeStudioTokens.CinemaCobalt,
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.Medium
+                                    )
+                                    Icon(
+                                        imageVector = Icons.AutoMirrored.Rounded.ArrowForward,
+                                        contentDescription = "View in Watchlist",
+                                        tint = ClotubeStudioTokens.CinemaCobalt,
+                                        modifier = Modifier.size(14.dp)
+                                    )
+                                }
+                            }
+                        }
                     }
                 }
 
@@ -3410,11 +3766,15 @@ fun ImdbStyleTitleDetailScreen(
                     trailerCaptionCues = trailerCaptionCues,
                     showNoCaptionsOsd = showNoCaptionsOsd,
                     qualityLabel = trailerQualityOptions.getOrNull(selectedQualityIndex)?.label ?: "HD",
-                    hasMultipleQualities = trailerQualityOptions.size > 1,
+                    hasMultipleQualities = trailerQualityOptions.indices.count { it !in failedQualityIndices } > 1,
                     qualityOsdLabel = qualityOsdLabel,
                     trailerQualityOptions = trailerQualityOptions,
                     selectedQualityIndex = selectedQualityIndex,
+                    failedQualityIndices = failedQualityIndices,
                     showTrailerQualityMenu = showTrailerQualityMenu,
+                    availableTrailers = availableTrailers,
+                    selectedTrailerIndex = safeTrailerIndex,
+                    onSelectTrailerIndex = { selectAndPlayTrailer(it) },
                     onToggleFullscreen = {
                         showTrailerQualityMenu = false
                         isTrailerFullscreen = false
@@ -3430,6 +3790,169 @@ fun ImdbStyleTitleDetailScreen(
                     onCloseTrailer = { closeTrailer() }
                 )
             }
+        }
+    }
+}
+
+@Composable
+private fun DetailTrailerCard(
+    trailerItem: TrailerInfo,
+    fallbackBackdropUrl: String,
+    resultId: String,
+    index: Int,
+    isPlayingNow: Boolean,
+    accessToken: String,
+    userEmail: String,
+    onClick: () -> Unit
+) {
+    val interaction = remember { MutableInteractionSource() }
+    val hovered by interaction.collectIsHoveredAsState()
+    val thumbBitmap = rememberThumbnailBitmap(
+        primaryUrl = trailerItem.effectiveThumbnailUrl.ifBlank { null },
+        fallbackUrl = fallbackBackdropUrl.ifBlank { null },
+        accessToken = accessToken,
+        userEmail = userEmail,
+        size = ThumbnailSize.CARD,
+        cacheKeyPrefix = "detail_trailer_${resultId}_$index"
+    )
+    val borderColor = when {
+        isPlayingNow -> Color(0xFF38BDF8)
+        hovered -> Color(0xFF334155)
+        else -> Color(0xFF1E2638)
+    }
+    val borderWidth = if (isPlayingNow) 1.5.dp else 1.dp
+
+    Column(
+        modifier = Modifier
+            .width(236.dp)
+            .clip(RoundedCornerShape(8.dp))
+            .clickable(
+                interactionSource = interaction,
+                indication = null,
+                onClick = onClick
+            )
+            .pointerHoverIcon(PointerIcon.Hand)
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .aspectRatio(16f / 9f)
+                .clip(RoundedCornerShape(8.dp))
+                .background(Color(0xFF0D111A))
+                .border(borderWidth, borderColor, RoundedCornerShape(8.dp))
+        ) {
+            if (thumbBitmap != null) {
+                Image(
+                    bitmap = thumbBitmap,
+                    contentDescription = trailerItem.title,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize()
+                )
+            } else {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(
+                            Brush.verticalGradient(
+                                colors = listOf(Color(0xFF131823), Color(0xFF0A0D14))
+                            )
+                        ),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Movie,
+                        contentDescription = null,
+                        tint = Color(0xFF334155),
+                        modifier = Modifier.size(26.dp)
+                    )
+                }
+            }
+
+            Box(
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .fillMaxWidth()
+                    .height(56.dp)
+                    .background(
+                        Brush.verticalGradient(
+                            colors = listOf(Color.Transparent, Color(0xCC07090E))
+                        )
+                    )
+            )
+
+            Box(
+                modifier = Modifier
+                    .align(Alignment.BottomStart)
+                    .padding(10.dp)
+                    .size(28.dp)
+                    .clip(CircleShape)
+                    .background(if (isPlayingNow) Color(0xFF38BDF8) else Color(0xB3090D14))
+                    .border(
+                        width = 1.dp,
+                        color = if (isPlayingNow) Color(0xFF38BDF8) else Color.White.copy(alpha = 0.75f),
+                        shape = CircleShape
+                    ),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.PlayArrow,
+                    contentDescription = "Play ${trailerItem.title}",
+                    tint = if (isPlayingNow) Color(0xFF07090E) else Color.White,
+                    modifier = Modifier.size(16.dp)
+                )
+            }
+
+            val badgeText = when {
+                isPlayingNow -> "Playing"
+                trailerItem.durationFormatted.isNotBlank() -> trailerItem.durationFormatted
+                else -> trailerItem.typeLabel
+            }
+            if (badgeText.isNotBlank()) {
+                Surface(
+                    shape = RoundedCornerShape(6.dp),
+                    color = if (isPlayingNow) Color(0xE60EA5E9) else Color(0xCC090D14),
+                    border = BorderStroke(
+                        1.dp,
+                        if (isPlayingNow) Color(0xFF38BDF8) else Color(0xFF263248)
+                    ),
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(10.dp)
+                ) {
+                    Text(
+                        text = badgeText,
+                        color = if (isPlayingNow) Color(0xFF07090E) else Color(0xFFE2E8F0),
+                        fontSize = 10.5.sp,
+                        fontWeight = if (isPlayingNow) FontWeight.Bold else FontWeight.SemiBold,
+                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
+                    )
+                }
+            }
+        }
+
+        Spacer(modifier = Modifier.height(7.dp))
+
+        Text(
+            text = trailerItem.title,
+            color = if (isPlayingNow) Color(0xFF38BDF8) else Color.White,
+            fontSize = 12.5.sp,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+
+        val subtitleText = listOf(trailerItem.typeLabel, trailerItem.durationFormatted)
+            .filter { it.isNotBlank() }
+            .joinToString(" · ")
+        if (subtitleText.isNotBlank()) {
+            Spacer(modifier = Modifier.height(2.dp))
+            Text(
+                text = subtitleText,
+                color = Color(0xFF94A3B8),
+                fontSize = 11.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
         }
     }
 }
@@ -3690,11 +4213,45 @@ private fun InlineBackdropTrailerPlayer(
     isResolvingTrailer: Boolean,
     resolvedTrailerUrl: String?,
     trailerPlaybackError: Boolean,
-    hasPlayer: Boolean,
+    trailerPlayer: DirectMemoryVideoPlayer?,
+    trailerQualityOptions: List<TrailerQualityOption> = emptyList(),
+    selectedQualityIndex: Int = 0,
+    failedQualityIndices: Set<Int> = emptySet(),
+    availableTrailers: List<TrailerInfo> = emptyList(),
+    selectedTrailerIndex: Int = 0,
+    onHandlePlaybackError: ((Long) -> Unit)? = null,
+    onSelectQualityIndex: (Int) -> Unit = {},
+    onMarkPlaybackError: () -> Unit = {},
+    onSelectTrailerIndex: (Int) -> Unit = {},
     onRetryTrailer: () -> Unit,
     onCloseTrailer: () -> Unit,
     playerContent: @Composable () -> Unit
 ) {
+    val hasPlayer = trailerPlayer != null
+
+    LaunchedEffect(
+        trailerPlayer,
+        trailerPlayer?.hasPlaybackError,
+        selectedQualityIndex,
+        failedQualityIndices,
+        trailerQualityOptions.size
+    ) {
+        if (trailerPlayer != null && trailerPlayer.hasPlaybackError) {
+            if (onHandlePlaybackError != null) {
+                onHandlePlaybackError(trailerPlayer.currentTimeMs)
+            } else {
+                val nextIndex = trailerQualityOptions.indices.firstOrNull {
+                    it > selectedQualityIndex && it !in failedQualityIndices
+                } ?: trailerQualityOptions.indices.firstOrNull { it !in failedQualityIndices }
+                if (nextIndex != null) {
+                    onSelectQualityIndex(nextIndex)
+                } else {
+                    onMarkPlaybackError()
+                }
+            }
+        }
+    }
+
     Box(
         modifier = Modifier
             .fillMaxSize()
@@ -3729,12 +4286,34 @@ private fun InlineBackdropTrailerPlayer(
                         fontWeight = FontWeight.Medium
                     )
                 }
-                TrailerClosePill(
-                    onClick = onCloseTrailer,
+                Row(
                     modifier = Modifier
                         .align(Alignment.TopEnd)
-                        .padding(12.dp)
-                )
+                        .padding(12.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    if (availableTrailers.size > 1) {
+                        TrailerSwitcherPillButton(
+                            availableTrailers = availableTrailers,
+                            selectedTrailerIndex = selectedTrailerIndex,
+                            onSelectTrailerIndex = onSelectTrailerIndex
+                        )
+                    }
+                    if (trailer.youtubeWatchUrl.isNotBlank()) {
+                        TrailerOverlayPillButton(
+                            label = "YouTube ↗",
+                            onClick = {
+                                runCatching {
+                                    if (Desktop.isDesktopSupported()) {
+                                        Desktop.getDesktop().browse(URI(trailer.youtubeWatchUrl))
+                                    }
+                                }
+                            }
+                        )
+                    }
+                    TrailerClosePill(onClick = onCloseTrailer)
+                }
             }
 
             trailerPlaybackError || resolvedTrailerUrl.isNullOrBlank() || !hasPlayer -> {
@@ -3746,6 +4325,34 @@ private fun InlineBackdropTrailerPlayer(
                         alpha = 0.35f,
                         modifier = Modifier.fillMaxSize()
                     )
+                }
+                Row(
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(12.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    if (availableTrailers.size > 1) {
+                        TrailerSwitcherPillButton(
+                            availableTrailers = availableTrailers,
+                            selectedTrailerIndex = selectedTrailerIndex,
+                            onSelectTrailerIndex = onSelectTrailerIndex
+                        )
+                    }
+                    if (trailer.youtubeWatchUrl.isNotBlank()) {
+                        TrailerOverlayPillButton(
+                            label = "YouTube ↗",
+                            onClick = {
+                                runCatching {
+                                    if (Desktop.isDesktopSupported()) {
+                                        Desktop.getDesktop().browse(URI(trailer.youtubeWatchUrl))
+                                    }
+                                }
+                            }
+                        )
+                    }
+                    TrailerClosePill(onClick = onCloseTrailer)
                 }
                 Column(
                     modifier = Modifier.align(Alignment.Center),
@@ -3807,7 +4414,11 @@ private fun TrailerPlayerViewport(
     qualityOsdLabel: String?,
     trailerQualityOptions: List<TrailerQualityOption>,
     selectedQualityIndex: Int,
+    failedQualityIndices: Set<Int> = emptySet(),
     showTrailerQualityMenu: Boolean,
+    availableTrailers: List<TrailerInfo> = emptyList(),
+    selectedTrailerIndex: Int = 0,
+    onSelectTrailerIndex: (Int) -> Unit = {},
     onToggleFullscreen: () -> Unit,
     onExitFullscreen: () -> Unit,
     onToggleCaptions: () -> Unit,
@@ -3819,12 +4430,20 @@ private fun TrailerPlayerViewport(
     var isHudVisible by remember { mutableStateOf(true) }
     var lastPointerMoveMs by remember { mutableStateOf(System.currentTimeMillis()) }
     var isScrubbing by remember { mutableStateOf(false) }
+    var showTrailerSwitcherMenu by remember(availableTrailers, selectedTrailerIndex) { mutableStateOf(false) }
 
     val latestShowQualityMenu by rememberUpdatedState(showTrailerQualityMenu)
+    val latestShowSwitcherMenu by rememberUpdatedState(showTrailerSwitcherMenu)
 
-    LaunchedEffect(lastPointerMoveMs, trailerPlayer.isPlaying, isScrubbing, showTrailerQualityMenu) {
+    LaunchedEffect(
+        lastPointerMoveMs,
+        trailerPlayer.isPlaying,
+        isScrubbing,
+        showTrailerQualityMenu,
+        showTrailerSwitcherMenu
+    ) {
         isHudVisible = true
-        if (trailerPlayer.isPlaying && !isScrubbing && !showTrailerQualityMenu) {
+        if (trailerPlayer.isPlaying && !isScrubbing && !showTrailerQualityMenu && !showTrailerSwitcherMenu) {
             delay(2500L)
             isHudVisible = false
         }
@@ -3858,10 +4477,10 @@ private fun TrailerPlayerViewport(
                     detectTapGestures(
                         onTap = {
                             lastPointerMoveMs = System.currentTimeMillis()
-                            if (latestShowQualityMenu) {
-                                onDismissQualityMenu()
-                            } else {
-                                trailerPlayer.togglePlayPause()
+                            when {
+                                latestShowSwitcherMenu -> showTrailerSwitcherMenu = false
+                                latestShowQualityMenu -> onDismissQualityMenu()
+                                else -> trailerPlayer.togglePlayPause()
                             }
                         },
                         onDoubleTap = {
@@ -4020,6 +4639,21 @@ private fun TrailerPlayerViewport(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
+                    if (availableTrailers.size > 1) {
+                        TrailerSwitcherPillButton(
+                            availableTrailers = availableTrailers,
+                            selectedTrailerIndex = selectedTrailerIndex,
+                            onSelectTrailerIndex = { idx ->
+                                lastPointerMoveMs = System.currentTimeMillis()
+                                onSelectTrailerIndex(idx)
+                            },
+                            externalExpanded = showTrailerSwitcherMenu,
+                            onExpandedChange = { expanded ->
+                                lastPointerMoveMs = System.currentTimeMillis()
+                                showTrailerSwitcherMenu = expanded
+                            }
+                        )
+                    }
                     if (trailer.youtubeWatchUrl.isNotBlank()) {
                         TrailerOverlayPillButton(
                             label = "YouTube ↗",
@@ -4067,7 +4701,10 @@ private fun TrailerPlayerViewport(
                             letterSpacing = 1.sp,
                             modifier = Modifier.padding(horizontal = 14.dp, vertical = 5.dp)
                         )
-                        menuOptions.forEachIndexed { index, option ->
+                        val indexedOptions = menuOptions.mapIndexed { index, option -> index to option }
+                        val visibleOptions = indexedOptions.filter { (index, _) -> index !in failedQualityIndices }
+                            .ifEmpty { indexedOptions }
+                        visibleOptions.forEach { (index, option) ->
                             val isSelected = index == selectedQualityIndex
                             Row(
                                 modifier = Modifier
@@ -4387,6 +5024,123 @@ private fun TrailerClosePill(
 }
 
 @Composable
+private fun TrailerSwitcherPillButton(
+    availableTrailers: List<TrailerInfo>,
+    selectedTrailerIndex: Int,
+    onSelectTrailerIndex: (Int) -> Unit,
+    externalExpanded: Boolean? = null,
+    onExpandedChange: ((Boolean) -> Unit)? = null
+) {
+    var internalExpanded by remember(availableTrailers, selectedTrailerIndex) { mutableStateOf(false) }
+    val expanded = externalExpanded ?: internalExpanded
+    val setExpanded: (Boolean) -> Unit = { next ->
+        if (onExpandedChange != null) onExpandedChange(next) else internalExpanded = next
+    }
+    val density = LocalDensity.current
+
+    Box {
+        TrailerOverlayPillButton(
+            label = "Trailer ${selectedTrailerIndex + 1}/${availableTrailers.size} ▾",
+            onClick = { setExpanded(!expanded) }
+        )
+
+        if (expanded) {
+            Popup(
+                alignment = Alignment.TopEnd,
+                offset = IntOffset(0, with(density) { 34.dp.roundToPx() }),
+                onDismissRequest = { setExpanded(false) },
+                properties = PopupProperties(focusable = true)
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = Color(0xF50F1420),
+                    border = BorderStroke(1.dp, Color(0xFF263248)),
+                    shadowElevation = 14.dp,
+                    modifier = Modifier.widthIn(min = 210.dp, max = 300.dp)
+                ) {
+                    Column(
+                        modifier = Modifier.padding(vertical = 6.dp)
+                    ) {
+                        Text(
+                            text = "TRAILERS",
+                            color = Color(0xFF64748B),
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold,
+                            letterSpacing = 1.sp,
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 5.dp)
+                        )
+                        availableTrailers.forEachIndexed { index, item ->
+                            val isSelected = index == selectedTrailerIndex
+                            val rowInteraction = remember { MutableInteractionSource() }
+                            val rowHovered by rowInteraction.collectIsHoveredAsState()
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .background(
+                                        when {
+                                            isSelected -> Color(0xFF132238)
+                                            rowHovered -> Color(0xFF172033)
+                                            else -> Color.Transparent
+                                        }
+                                    )
+                                    .clickable(
+                                        interactionSource = rowInteraction,
+                                        indication = null,
+                                        onClick = {
+                                            setExpanded(false)
+                                            onSelectTrailerIndex(index)
+                                        }
+                                    )
+                                    .pointerHoverIcon(PointerIcon.Hand)
+                                    .padding(horizontal = 14.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Column(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .padding(end = 10.dp),
+                                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                                ) {
+                                    Text(
+                                        text = "${index + 1}. ${item.title}",
+                                        color = if (isSelected) Color(0xFF38BDF8) else Color.White,
+                                        fontSize = 12.sp,
+                                        fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    val sub = listOf(item.typeLabel, item.durationFormatted)
+                                        .filter { it.isNotBlank() }
+                                        .joinToString(" · ")
+                                    if (sub.isNotBlank()) {
+                                        Text(
+                                            text = sub,
+                                            color = Color(0xFF94A3B8),
+                                            fontSize = 10.5.sp,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                }
+                                if (isSelected) {
+                                    Text(
+                                        text = "✓",
+                                        color = Color(0xFF38BDF8),
+                                        fontSize = 12.5.sp,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun TrailerOverlayPillButton(
     label: String,
     onClick: () -> Unit
@@ -4439,6 +5193,7 @@ fun ExternalTitlePreviewModal(
     userEmail: String,
     accessToken: String,
     onDismiss: () -> Unit,
+    onNavigateToWatchlist: (WatchlistScrollTarget) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val watchlistRevision = DesktopWatchlistManager.watchlistRevision.intValue
@@ -4951,10 +5706,182 @@ fun ExternalTitlePreviewModal(
                                 }
                             }
                         }
+
+                        if (!enrichedResult.isSeries) {
+                            SaveFranchiseInReleaseOrderButton(
+                                title = enrichedResult.title,
+                                year = enrichedResult.year,
+                                imdbId = enrichedResult.imdbId,
+                                tmdbId = null,
+                                searchResult = enrichedResult,
+                                userEmail = userEmail,
+                                accessToken = accessToken
+                            )
+                            val isInWatchlist = activeStatus == WatchlistStatus.WATCHED ||
+                                activeStatus == WatchlistStatus.WATCH_LATER ||
+                                activeStatus == WatchlistStatus.REWATCH
+                            if (isInWatchlist) {
+                                Spacer(modifier = Modifier.height(4.dp))
+                                Row(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .clickable {
+                                            onDismiss()
+                                            onNavigateToWatchlist(
+                                                WatchlistScrollTarget(
+                                                    title = enrichedResult.title,
+                                                    normalizedTitle = DesktopWatchlistManager.normalizeTitle(enrichedResult.title),
+                                                    driveId = enrichedResult.driveMediaItem?.id,
+                                                    imdbId = enrichedResult.imdbId.ifBlank { null }
+                                                )
+                                            )
+                                        }
+                                        .pointerHoverIcon(PointerIcon.Hand)
+                                        .padding(vertical = 4.dp, horizontal = 2.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Text(
+                                        text = "View in Watchlist",
+                                        color = ClotubeStudioTokens.CinemaCobalt,
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.Medium
+                                    )
+                                    Icon(
+                                        imageVector = Icons.AutoMirrored.Rounded.ArrowForward,
+                                        contentDescription = "View in Watchlist",
+                                        tint = ClotubeStudioTokens.CinemaCobalt,
+                                        modifier = Modifier.size(14.dp)
+                                    )
+                                }
+                            }
+                        }
                     }
                 }
             }
             }
+        }
+    }
+}
+
+@Composable
+private fun SaveFranchiseInReleaseOrderButton(
+    title: String,
+    year: String,
+    imdbId: String,
+    tmdbId: Int?,
+    searchResult: GlobalSearchResult,
+    userEmail: String,
+    accessToken: String
+) {
+    val coroutineScope = rememberCoroutineScope()
+    var isResolvingFranchise by remember(searchResult.id, title) { mutableStateOf(false) }
+    var feedbackMessage by remember(searchResult.id, title) { mutableStateOf<Pair<String, Boolean>?>(null) }
+
+    val interaction = remember { MutableInteractionSource() }
+    val isHovered by interaction.collectIsHoveredAsState()
+
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        Surface(
+            shape = RoundedCornerShape(8.dp),
+            color = if (isHovered && !isResolvingFranchise) ClotubeStudioTokens.ElevatedHover else ClotubeStudioTokens.ElevatedSurface,
+            border = BorderStroke(
+                width = 1.dp,
+                color = if (isHovered) ClotubeStudioTokens.CinemaCobalt.copy(alpha = 0.55f) else ClotubeStudioTokens.HairlineDivider
+            ),
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(38.dp)
+                .clip(RoundedCornerShape(8.dp))
+                .clickable(
+                    enabled = !isResolvingFranchise && userEmail.isNotBlank(),
+                    interactionSource = interaction,
+                    indication = null
+                ) {
+                    if (isResolvingFranchise || userEmail.isBlank()) return@clickable
+                    isResolvingFranchise = true
+                    feedbackMessage = null
+                    coroutineScope.launch {
+                        val resolvedSeq = withContext(Dispatchers.IO) {
+                            val driveMovies = DesktopLibraryCache.loadSync(userEmail)?.movies.orEmpty()
+                            val cleanTitle = title.trim()
+                            val candidateTmdbId = tmdbId
+                                ?: searchResult.externalId
+                                    .takeIf { it.startsWith("tmdb_movie_") || (searchResult.externalSource.equals("TMDB", ignoreCase = true) && it.all(Char::isDigit)) }
+                                    ?.substringAfterLast('_')
+                                    ?.toIntOrNull()
+                                ?: searchResult.matchedProviderIds
+                                    .firstOrNull { it.startsWith("tmdb_movie_") }
+                                    ?.substringAfterLast('_')
+                                    ?.toIntOrNull()
+
+                            DesktopSequenceManager.resolveAndCreateFranchiseSequence(
+                                email = userEmail,
+                                title = cleanTitle,
+                                year = year,
+                                imdbId = imdbId,
+                                tmdbId = candidateTmdbId,
+                                driveMovies = driveMovies,
+                                driveSeries = emptyList()
+                            )
+                        }
+
+                        if (resolvedSeq != null) {
+                            DesktopSequenceSync.pushLocalSequences(userEmail, accessToken)
+                            feedbackMessage = "Saved '${resolvedSeq.name}' (${resolvedSeq.items.size} movies)" to true
+                        } else {
+                            feedbackMessage = "No multi-movie franchise found" to false
+                        }
+                        isResolvingFranchise = false
+                    }
+                }
+                .pointerHoverIcon(if (isResolvingFranchise) PointerIcon.Default else PointerIcon.Hand)
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(horizontal = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.Center
+            ) {
+                if (isResolvingFranchise) {
+                    CircularProgressIndicator(
+                        color = ClotubeStudioTokens.CinemaCobalt,
+                        strokeWidth = 2.dp,
+                        modifier = Modifier.size(14.dp)
+                    )
+                } else {
+                    Icon(
+                        imageVector = Icons.Rounded.FormatListNumbered,
+                        contentDescription = "Save Franchise in Release Order",
+                        tint = ClotubeStudioTokens.CinemaCobalt,
+                        modifier = Modifier.size(16.dp)
+                    )
+                }
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(
+                    text = if (isResolvingFranchise) "Resolving Franchise Order..." else "Save Franchise in Release Order",
+                    color = ClotubeStudioTokens.TextPrimary,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+
+        val feedback = feedbackMessage
+        if (feedback != null) {
+            val (msg, isOk) = feedback
+            Text(
+                text = msg,
+                color = if (isOk) Color(0xFF34D399) else ClotubeStudioTokens.TextMuted,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Medium
+            )
         }
     }
 }
@@ -5030,5 +5957,22 @@ private fun ModalWatchlistActionButton(
                 overflow = TextOverflow.Ellipsis
             )
         }
+    }
+}
+
+private fun proxyExternalTrailerStreamUrl(rawUrl: String): String {
+    val trimmed = rawUrl.trim()
+    if (trimmed.isBlank()) return trimmed
+    val isExternalHttp = (trimmed.startsWith("http://", ignoreCase = true) ||
+        trimmed.startsWith("https://", ignoreCase = true)) &&
+        !trimmed.startsWith("http://127.0.0.1:", ignoreCase = true) &&
+        !trimmed.startsWith("http://localhost:", ignoreCase = true)
+    return if (isExternalHttp) {
+        LocalStreamServer.buildProxyUrl(
+            targetUrl = trimmed,
+            referer = "https://www.youtube.com/"
+        )
+    } else {
+        trimmed
     }
 }

@@ -17,6 +17,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -56,6 +57,7 @@ object DesktopWatchHistorySync {
     private val uploadMutex = Mutex()
     private val lastUploadTime = AtomicLong(0L)
     private val isPullingFromCloud = AtomicBoolean(false)
+    private val exitFlushExecuted = AtomicBoolean(false)
     private val lastCloudPullTimeMs = AtomicLong(0L)
     private var debouncedProgressJob: Job? = null
     private var backgroundPullJob: Job? = null
@@ -957,7 +959,8 @@ object DesktopWatchHistorySync {
         }
     }
 
-    fun flushBlockingOnWindowClose() {
+    fun flushBlockingOnWindowClose(isProcessExit: Boolean = false) {
+        if (isProcessExit && !exitFlushExecuted.compareAndSet(false, true)) return
         debouncedProgressJob?.cancel()
         val email = activeUserEmail.ifBlank { DesktopProfileManager.getActiveEmail().orEmpty() }
         if (email.isNotBlank()) {
@@ -981,24 +984,31 @@ object DesktopWatchHistorySync {
                 confirmedEmpty = shelfItems.isEmpty()
             )
         }
-        if (DesktopWatchHistoryManager.snapshotEntries().isEmpty() &&
-            DesktopWatchHistoryManager.getLatestTimestampMs() <= 0L
-        ) {
-            if (email.isNotBlank()) {
-                DesktopWatchlistSync.flushBlockingOnWindowClose(email)
-            }
-            return
-        }
+
+        val hasHistoryToUpload = DesktopWatchHistoryManager.snapshotEntries().isNotEmpty() ||
+            DesktopWatchHistoryManager.getLatestTimestampMs() > 0L
+        val hasWatchlistToUpload = email.isNotBlank() && DesktopWatchlistSync.hasPendingPush()
+        if (!hasHistoryToUpload && !hasWatchlistToUpload) return
         if (!isInternetAvailable()) return
+
+        val timeoutMs = if (isProcessExit) 2000L else 4500L
         runCatching {
             runBlocking(Dispatchers.IO) {
-                withTimeoutOrNull(4000L) {
-                    executeDirectUpload(DesktopSyncPriority.CRITICAL_WATCH_STATE, updateArchive = false)
+                withTimeoutOrNull(timeoutMs) {
+                    coroutineScope {
+                        if (hasHistoryToUpload) {
+                            launch {
+                                executeDirectUpload(DesktopSyncPriority.CRITICAL_WATCH_STATE, updateArchive = false)
+                            }
+                        }
+                        if (hasWatchlistToUpload) {
+                            launch {
+                                DesktopWatchlistSync.pushLocalWatchlist(email, "")
+                            }
+                        }
+                    }
                 }
             }
-        }
-        if (email.isNotBlank()) {
-            DesktopWatchlistSync.flushBlockingOnWindowClose(email)
         }
     }
 

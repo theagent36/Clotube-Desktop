@@ -12,6 +12,7 @@ import com.clotube.desktop.data.DesktopDriveScanner
 import com.clotube.desktop.data.DesktopGlobalSearchEngine
 import com.clotube.desktop.data.DesktopLibraryCache
 import com.clotube.desktop.data.DesktopOnlineMetadataResolver
+import com.clotube.desktop.data.DesktopSequenceSync
 import com.clotube.desktop.data.DesktopThumbnailPrefetcher
 import com.clotube.desktop.data.DesktopWatchHistoryManager
 import com.clotube.desktop.data.DesktopWatchHistorySync
@@ -194,17 +195,23 @@ fun App(
     // 1. Startup & Profile Switch Boot-Gating: Configure RAM state holder, purge legacy disk cache, and pull latest V2 history
     LaunchedEffect(activeEmail, authState.accessToken) {
         val email = activeEmail
-        val token = authState.accessToken
-        if (email.isNotBlank() && token.isNotBlank() && authState.isSignedIn) {
+        val initialToken = authState.accessToken
+        if (email.isNotBlank() && initialToken.isNotBlank() && authState.isSignedIn) {
             try {
-                DesktopWatchHistorySync.configure(email, token)
+                val effectiveToken = withContext(Dispatchers.IO) {
+                    DesktopAuthManager.getCredential(email)?.accessToken?.takeIf { it.isNotBlank() } ?: initialToken
+                }
+                DesktopWatchHistorySync.configure(email, effectiveToken)
                 if (DesktopNetworkMonitor.isOnline.value) {
+                    launch(Dispatchers.IO) {
+                        DesktopSequenceSync.pullRemoteSequences(email, effectiveToken, force = false)
+                    }
                     withContext(Dispatchers.IO) {
                         DesktopWatchHistorySync.syncFromCloud(force = true)
-                        DesktopWatchlistSync.syncBidirectional(email, token, force = false)
+                        DesktopWatchlistSync.syncBidirectional(email, effectiveToken, force = false)
                     }
                     DesktopWatchHistorySync.startAutoRecoveryWorker(email) {
-                        DesktopAuthManager.getCredential(email)?.accessToken ?: token
+                        DesktopAuthManager.getCredential(email)?.accessToken ?: effectiveToken
                     }
                 } else if (DesktopContinueWatchingSnapshotStore.readSnapshot(email) == null) {
                     HeroSlotStateMachine.onContinueWatchingResolved(null, explicitClear = false)
@@ -223,6 +230,9 @@ fun App(
         val token = authState.accessToken
         if (AppLifecycleManager.isAppActive && email.isNotBlank() && token.isNotBlank() && authState.isSignedIn) {
             if (DesktopNetworkMonitor.isOnline.value) {
+                launch(Dispatchers.IO) {
+                    DesktopSequenceSync.pullRemoteSequences(email, token, force = false)
+                }
                 withContext(Dispatchers.IO) {
                     DesktopWatchHistorySync.syncFromCloud(force = false)
                     DesktopWatchlistSync.pullRemoteWatchlist(email, token, force = false)
@@ -233,19 +243,8 @@ fun App(
 
     // App shutdown flush (persist cw_hero_snapshot.json synchronously + flush Drive V2)
     DisposableEffect(activeEmail, authState.accessToken) {
-        val email = activeEmail
-        val token = authState.accessToken
-        val hook = Thread {
-            if (email.isNotBlank() && token.isNotBlank()) {
-                DesktopWatchHistorySync.flushBlockingOnWindowClose()
-            }
-        }
-        Runtime.getRuntime().addShutdownHook(hook)
         onDispose {
             DesktopWatchHistorySync.stopAutoRecoveryWorker()
-            try {
-                Runtime.getRuntime().removeShutdownHook(hook)
-            } catch (_: Throwable) {}
         }
     }
 

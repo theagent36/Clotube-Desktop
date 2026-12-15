@@ -74,6 +74,12 @@ object DesktopGlobalSearchEngine {
         val popularSeries: List<GlobalSearchResult>
     )
 
+    data class PagedDiscoveryResult(
+        val items: List<GlobalSearchResult>,
+        val page: Int,
+        val hasMore: Boolean
+    )
+
     private data class CachedOnlineSearch(
         val results: List<GlobalSearchResult>,
         val expiresAtMs: Long
@@ -84,8 +90,21 @@ object DesktopGlobalSearchEngine {
         val expiresAtMs: Long
     )
 
+    private data class CachedExpandedCatalog(
+        val items: List<GlobalSearchResult>,
+        val expiresAtMs: Long
+    )
+
+    private data class CachedPagedDiscovery(
+        val result: PagedDiscoveryResult,
+        val expiresAtMs: Long
+    )
+
     private val onlineSearchCache = ConcurrentHashMap<String, CachedOnlineSearch>()
     private val discoverFeedsCache = ConcurrentHashMap<String, CachedDiscoverFeeds>()
+    private val expandedTrendingMoviesCache = ConcurrentHashMap<String, CachedExpandedCatalog>()
+    private val expandedPopularSeriesCache = ConcurrentHashMap<String, CachedExpandedCatalog>()
+    private val pagedDiscoveryCache = ConcurrentHashMap<String, CachedPagedDiscovery>()
     private val detailEnrichmentCache = ConcurrentHashMap<String, GlobalSearchResult>()
     private val itunesRateLimitedUntilMs = AtomicLong(0L)
 
@@ -612,18 +631,22 @@ object DesktopGlobalSearchEngine {
             val imdbHadFailure = AtomicBoolean(false)
             val cinemetaHadFailure = AtomicBoolean(false)
             val tmdbHadFailure = AtomicBoolean(false)
+            val wikidataHadFailure = AtomicBoolean(false)
+            val wikipediaHadFailure = AtomicBoolean(false)
+            val imdbPersonPageHadFailure = AtomicBoolean(false)
+            val tvMazeHadFailure = AtomicBoolean(false)
 
             val imdbDeferred = async(Dispatchers.IO) {
                 try {
                     if (!runTitleSearch && !runActorSearch) {
-                        return@async ImdbSuggestionOutcome(emptyList(), emptyList())
+                        return@async ImdbSuggestionOutcome(emptyList(), emptyList(), emptyList())
                     }
                     val primaryOutcome = if (runTitleSearch) {
                         withTimeoutOrNull(PROVIDER_TIMEOUT_MS) {
                             queryImdbSuggestionWithPeople(titleQuery, intent)
                         }
                     } else {
-                        ImdbSuggestionOutcome(emptyList(), emptyList())
+                        ImdbSuggestionOutcome(emptyList(), emptyList(), emptyList())
                     }
                     val actorOutcome = if (runActorSearch && !intent.coreSubjectQuery.equals(titleQuery, ignoreCase = true)) {
                         withTimeoutOrNull(PROVIDER_TIMEOUT_MS) {
@@ -637,12 +660,14 @@ object DesktopGlobalSearchEngine {
                         .distinctBy { it.imdbId.ifBlank { it.id } }
                     val combinedPeople = (primaryOutcome?.detectedPersonNames.orEmpty() + actorOutcome?.detectedPersonNames.orEmpty())
                         .distinct()
-                    ImdbSuggestionOutcome(combinedHits, combinedPeople)
+                    val combinedMatchedPersons = (actorOutcome?.matchedPersons.orEmpty() + primaryOutcome?.matchedPersons.orEmpty())
+                        .distinctBy { it.imdbId }
+                    ImdbSuggestionOutcome(combinedHits, combinedPeople, combinedMatchedPersons)
                 } catch (e: CancellationException) {
                     throw e
                 } catch (_: Exception) {
                     imdbHadFailure.set(true)
-                    ImdbSuggestionOutcome(emptyList(), emptyList())
+                    ImdbSuggestionOutcome(emptyList(), emptyList(), emptyList())
                 }
             }
 
@@ -732,14 +757,118 @@ object DesktopGlobalSearchEngine {
                 }
             }
 
+            val itunesActorDeferred = async(Dispatchers.IO) {
+                try {
+                    if (!runActorSearch) {
+                        return@async ItunesSearchOutcome(hits = emptyList(), hadFailure = false, nonRateLimitFailure = false)
+                    }
+                    withTimeoutOrNull(PROVIDER_TIMEOUT_MS) {
+                        queryItunesActorMovies(intent.coreSubjectQuery, intent)
+                    } ?: ItunesSearchOutcome(hits = emptyList(), hadFailure = true, nonRateLimitFailure = true)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    ItunesSearchOutcome(hits = emptyList(), hadFailure = true, nonRateLimitFailure = true)
+                }
+            }
+
+            val tvMazeActorDeferred = async(Dispatchers.IO) {
+                try {
+                    if (!runActorSearch) return@async emptyList()
+                    val res = withTimeoutOrNull(PROVIDER_TIMEOUT_MS) {
+                        queryTvMazeActorCredits(intent.coreSubjectQuery, intent)
+                    }
+                    if (res == null) tvMazeHadFailure.set(true)
+                    res.orEmpty()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    tvMazeHadFailure.set(true)
+                    emptyList()
+                }
+            }
+
+            val wikidataActorDeferred = async(Dispatchers.IO) {
+                try {
+                    if (!runActorSearch) return@async emptyList()
+                    val personOutcome = imdbDeferred.await()
+                    val bestPerson = selectBestImdbPersonMatch(personOutcome.matchedPersons, intent.coreSubjectQuery)
+                        ?: return@async emptyList()
+                    val res = withTimeoutOrNull(PROVIDER_TIMEOUT_MS) {
+                        queryWikidataFilmography(
+                            personImdbId = bestPerson.imdbId,
+                            personDisplayName = bestPerson.name,
+                            intent = intent
+                        )
+                    }
+                    if (res == null) wikidataHadFailure.set(true)
+                    res.orEmpty()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    wikidataHadFailure.set(true)
+                    emptyList()
+                }
+            }
+
+            val wikipediaActorDeferred = async(Dispatchers.IO) {
+                try {
+                    if (!runActorSearch) return@async emptyList()
+                    val res = withTimeoutOrNull(PROVIDER_TIMEOUT_MS) {
+                        queryWikipediaFilmography(
+                            personName = intent.coreSubjectQuery,
+                            intent = intent
+                        )
+                    }
+                    if (res == null) wikipediaHadFailure.set(true)
+                    res.orEmpty()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    wikipediaHadFailure.set(true)
+                    emptyList()
+                }
+            }
+
+            val imdbPersonPageDeferred = async(Dispatchers.IO) {
+                try {
+                    if (!runActorSearch) return@async emptyList()
+                    val personOutcome = imdbDeferred.await()
+                    val bestPerson = selectBestImdbPersonMatch(personOutcome.matchedPersons, intent.coreSubjectQuery)
+                        ?: return@async emptyList()
+                    val res = withTimeoutOrNull(PROVIDER_TIMEOUT_MS) {
+                        queryImdbPersonPage(
+                            personImdbId = bestPerson.imdbId,
+                            personName = bestPerson.name,
+                            intent = intent
+                        )
+                    }
+                    if (res == null) imdbPersonPageHadFailure.set(true)
+                    res.orEmpty()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    imdbPersonPageHadFailure.set(true)
+                    emptyList()
+                }
+            }
+
             val imdbOutcome = imdbDeferred.await()
-            val imdbHits = imdbOutcome.results
+            val imdbBaseHits = imdbOutcome.results
+            val imdbPersonPageHits = imdbPersonPageDeferred.await()
+            val imdbHits = (imdbBaseHits + imdbPersonPageHits).distinctBy {
+                if (it.imdbId.startsWith("tt")) "${it.imdbId}|${it.mediaType}" else it.id
+            }
             val baseCinemetaHits = cinemetaDeferred.await()
             val tmdbTitleHits = tmdbTitleDeferred.await()
             val tmdbActorHits = tmdbActorDeferred.await()
             val tmdbGenreHits = tmdbGenreDeferred.await()
             val itunesOutcome = itunesDeferred.await()
-            val itunesHits = itunesOutcome.hits
+            val itunesActorOutcome = itunesActorDeferred.await()
+            val itunesHits = (itunesOutcome.hits + itunesActorOutcome.hits).distinctBy { it.id }
+            val tvMazeActorHits = tvMazeActorDeferred.await()
+            val wikidataActorHits = wikidataActorDeferred.await()
+            val wikipediaActorHits = wikipediaActorDeferred.await()
 
             // ISP-resilient IMDb nm... -> Cinemeta fallback if TMDB actor lookup was empty/blocked
             val resolvedPersonAlias = imdbOutcome.detectedPersonNames.firstOrNull { detectedName ->
@@ -763,10 +892,17 @@ object DesktopGlobalSearchEngine {
             val allProvidersHealthy = !imdbHadFailure.get() &&
                 !cinemetaHadFailure.get() &&
                 !tmdbHadFailure.get() &&
-                !itunesOutcome.hadFailure
+                !itunesOutcome.hadFailure &&
+                (!runActorSearch || (
+                    !itunesActorOutcome.hadFailure &&
+                        !wikidataHadFailure.get() &&
+                        !wikipediaHadFailure.get() &&
+                        !imdbPersonPageHadFailure.get() &&
+                        !tvMazeHadFailure.get()
+                    ))
             val fastImdbCinemetaHealthy = !imdbHadFailure.get() &&
                 !cinemetaHadFailure.get() &&
-                (imdbHits.isNotEmpty() || cinemetaHits.isNotEmpty())
+                (imdbHits.isNotEmpty() || cinemetaHits.isNotEmpty() || wikidataActorHits.isNotEmpty() || wikipediaActorHits.isNotEmpty() || tvMazeActorHits.isNotEmpty())
 
             val observedNow = System.currentTimeMillis()
             cacheExpiryMs = when {
@@ -775,14 +911,23 @@ object DesktopGlobalSearchEngine {
                 else -> null
             }
 
-            mergeOnlineProviderResults(
+            val merged = mergeOnlineProviderResults(
                 query = trimmed,
                 imdbHits = imdbHits,
                 tmdbHits = tmdbHits,
                 cinemetaHits = cinemetaHits,
                 itunesHits = itunesHits,
+                wikidataHits = wikidataActorHits,
+                wikipediaHits = wikipediaActorHits,
+                tvMazeHits = tvMazeActorHits,
                 intent = intent
             )
+
+            if (runActorSearch && merged.isNotEmpty()) {
+                hydrateActorResultsWithCinemetaMeta(merged, intent)
+            } else {
+                merged
+            }
         }
 
         val resolvedExpiry = cacheExpiryMs
@@ -1014,6 +1159,719 @@ object DesktopGlobalSearchEngine {
         return items.filter { it.genre.contains(genre, ignoreCase = true) }
     }
 
+    private data class TmdbPagedResponse(
+        val items: List<GlobalSearchResult>,
+        val totalPages: Int
+    )
+
+    private suspend fun fetchTmdbPagedList(
+        endpoint: String,
+        mediaType: SearchMediaType?
+    ): TmdbPagedResponse? {
+        val jsonText = executeHttpGet(
+            endpoint = endpoint,
+            userAgent = USER_AGENT_DESKTOP,
+            acceptJson = true
+        ) ?: return null
+
+        val root = try {
+            JsonParser.parseString(jsonText).takeIf { it.isJsonObject }?.asJsonObject
+        } catch (_: Exception) {
+            null
+        } ?: return null
+
+        val totalPages = root.get("total_pages")
+            ?.takeIf { it.isJsonPrimitive }
+            ?.let { runCatching { it.asInt }.getOrNull() }
+            ?: 1
+        val resultsArray = root.get("results")?.takeIf { it.isJsonArray }?.asJsonArray
+            ?: return TmdbPagedResponse(emptyList(), totalPages)
+        val items = parseTmdbArrayItems(
+            resultsArray = resultsArray,
+            query = "",
+            forcedMediaType = mediaType,
+            intent = null
+        )
+        return TmdbPagedResponse(items = items, totalPages = totalPages)
+    }
+
+    private fun matchesDiscoverGenre(itemGenre: String, cleanGenre: String): Boolean {
+        if (itemGenre.isBlank()) return false
+        if (itemGenre.contains(cleanGenre, ignoreCase = true)) return true
+        if (cleanGenre.equals("Sci-Fi", ignoreCase = true)) {
+            return itemGenre.contains("Science Fiction", ignoreCase = true) ||
+                itemGenre.contains("Science-Fiction", ignoreCase = true)
+        }
+        return false
+    }
+
+    private fun mapCinemetaGenreParam(genre: String): String {
+        return if (genre.equals("Sci-Fi", ignoreCase = true)) "Science Fiction" else genre
+    }
+
+    private suspend inline fun <T> safeAsyncOrDefault(
+        timeoutMs: Long,
+        defaultValue: T,
+        crossinline block: suspend () -> T
+    ): T {
+        return try {
+            withTimeoutOrNull(timeoutMs) { block() } ?: defaultValue
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            defaultValue
+        }
+    }
+
+    /**
+     * Fetches a single infinite-scroll page (1..30) of trending/discover movies
+     * for [genreFilter] on [Dispatchers.IO], using ISP-resilient Cinemeta catalogs
+     * alongside concurrent TMDB discovery, cached in memory with TTL.
+     */
+    suspend fun fetchTrendingMoviesPage(
+        page: Int,
+        genreFilter: String? = null
+    ): PagedDiscoveryResult = withContext(Dispatchers.IO) {
+        if (page !in 1..30) {
+            return@withContext PagedDiscoveryResult(emptyList(), page, hasMore = false)
+        }
+
+        val cleanGenre = genreFilter?.trim()?.takeIf { it.isNotBlank() && !it.equals("All", ignoreCase = true) }
+        val cacheKey = "movie|${cleanGenre.orEmpty().lowercase()}|$page"
+        val now = System.currentTimeMillis()
+        pagedDiscoveryCache[cacheKey]?.let { cached ->
+            if (now <= cached.expiresAtMs) {
+                return@withContext cached.result
+            }
+            pagedDiscoveryCache.remove(cacheKey, cached)
+        }
+
+        val skip = (page - 1) * 20
+        val cinemetaGenre = cleanGenre?.let { mapCinemetaGenreParam(it) }
+
+        val (tmdbItems, cinemetaItems) = coroutineScope {
+            val cinemetaTopDeferred = async {
+                safeAsyncOrDefault(PROVIDER_TIMEOUT_MS + 2000L, emptyList()) {
+                    val hits = fetchFromCinemeta(
+                        query = "",
+                        isSeries = false,
+                        filterByQuery = false,
+                        genreFilter = cinemetaGenre,
+                        catalogName = "top",
+                        skip = skip
+                    ).orEmpty()
+                    if (cleanGenre != null) {
+                        hits.filter { it.genre.isBlank() || matchesDiscoverGenre(it.genre, cleanGenre) }
+                    } else {
+                        hits
+                    }
+                }
+            }
+
+            val cinemetaImdbRatingDeferred = async {
+                if (cleanGenre != null || page < 2) return@async emptyList()
+                safeAsyncOrDefault(PROVIDER_TIMEOUT_MS + 2000L, emptyList()) {
+                    fetchFromCinemeta(
+                        query = "",
+                        isSeries = false,
+                        filterByQuery = false,
+                        genreFilter = null,
+                        catalogName = "imdbRating",
+                        skip = skip
+                    ).orEmpty()
+                }
+            }
+
+            val tmdbTrendingDeferred = async {
+                if (cleanGenre != null) return@async emptyList()
+                safeAsyncOrDefault(PROVIDER_TIMEOUT_MS + 1500L, emptyList()) {
+                    fetchTmdbPagedList(
+                        endpoint = "https://api.themoviedb.org/3/trending/movie/week?api_key=$TMDB_API_KEY&language=en-US&page=$page",
+                        mediaType = SearchMediaType.MOVIE
+                    )?.items.orEmpty()
+                }
+            }
+
+            val tmdbDiscoverDeferred = async {
+                val genreId = cleanGenre?.let { tmdbDiscoverMovieGenreParam(it) }
+                if (cleanGenre != null && genreId == null) return@async emptyList()
+                val endpoint = if (genreId != null) {
+                    "https://api.themoviedb.org/3/discover/movie?api_key=$TMDB_API_KEY&with_genres=$genreId&sort_by=popularity.desc&vote_count.gte=100&include_adult=false&language=en-US&page=$page"
+                } else {
+                    "https://api.themoviedb.org/3/discover/movie?api_key=$TMDB_API_KEY&sort_by=popularity.desc&include_adult=false&language=en-US&page=$page"
+                }
+                safeAsyncOrDefault(PROVIDER_TIMEOUT_MS + 1500L, emptyList()) {
+                    fetchTmdbPagedList(
+                        endpoint = endpoint,
+                        mediaType = SearchMediaType.MOVIE
+                    )?.items.orEmpty()
+                }
+            }
+
+            val combinedTmdb = tmdbTrendingDeferred.await() + tmdbDiscoverDeferred.await()
+            val combinedCinemeta = cinemetaTopDeferred.await() + cinemetaImdbRatingDeferred.await()
+            combinedTmdb to combinedCinemeta
+        }
+
+        val mergedPageItems = deduplicateExpandedDiscoverItems(
+            tmdbItems = tmdbItems,
+            cinemetaItems = cinemetaItems
+        )
+        val hasMore = mergedPageItems.isNotEmpty() && page < 30
+        val result = PagedDiscoveryResult(
+            items = mergedPageItems,
+            page = page,
+            hasMore = hasMore
+        )
+        if (mergedPageItems.isNotEmpty()) {
+            pagedDiscoveryCache[cacheKey] = CachedPagedDiscovery(
+                result = result,
+                expiresAtMs = System.currentTimeMillis() + DISCOVER_CACHE_TTL_MS
+            )
+        }
+        return@withContext result
+    }
+
+    /**
+     * Fetches a single infinite-scroll page (1..30) of popular/trending series
+     * for [genreFilter] on [Dispatchers.IO], using ISP-resilient Cinemeta and TVMaze
+     * feeds alongside concurrent TMDB discovery, cached in memory with TTL.
+     */
+    suspend fun fetchPopularSeriesPage(
+        page: Int,
+        genreFilter: String? = null
+    ): PagedDiscoveryResult = withContext(Dispatchers.IO) {
+        if (page !in 1..30) {
+            return@withContext PagedDiscoveryResult(emptyList(), page, hasMore = false)
+        }
+
+        val cleanGenre = genreFilter?.trim()?.takeIf { it.isNotBlank() && !it.equals("All", ignoreCase = true) }
+        val cacheKey = "series|${cleanGenre.orEmpty().lowercase()}|$page"
+        val now = System.currentTimeMillis()
+        pagedDiscoveryCache[cacheKey]?.let { cached ->
+            if (now <= cached.expiresAtMs) {
+                return@withContext cached.result
+            }
+            pagedDiscoveryCache.remove(cacheKey, cached)
+        }
+
+        val skip = (page - 1) * 20
+        val cinemetaGenre = cleanGenre?.let { mapCinemetaGenreParam(it) }
+
+        val (tmdbItems, cinemetaItems, tvMazeItems) = coroutineScope {
+            val cinemetaTopDeferred = async {
+                safeAsyncOrDefault(PROVIDER_TIMEOUT_MS + 2000L, emptyList()) {
+                    val hits = fetchFromCinemeta(
+                        query = "",
+                        isSeries = true,
+                        filterByQuery = false,
+                        genreFilter = cinemetaGenre,
+                        catalogName = "top",
+                        skip = skip
+                    ).orEmpty()
+                    if (cleanGenre != null) {
+                        hits.filter { it.genre.isBlank() || matchesDiscoverGenre(it.genre, cleanGenre) }
+                    } else {
+                        hits
+                    }
+                }
+            }
+
+            val cinemetaImdbRatingDeferred = async {
+                if (cleanGenre != null || page < 2) return@async emptyList()
+                safeAsyncOrDefault(PROVIDER_TIMEOUT_MS + 2000L, emptyList()) {
+                    fetchFromCinemeta(
+                        query = "",
+                        isSeries = true,
+                        filterByQuery = false,
+                        genreFilter = null,
+                        catalogName = "imdbRating",
+                        skip = skip
+                    ).orEmpty()
+                }
+            }
+
+            val tvMazeDeferred = async {
+                safeAsyncOrDefault(PROVIDER_TIMEOUT_MS + 2500L, emptyList()) {
+                    fetchTvMazeShowsPage(page = page, cleanGenre = cleanGenre)
+                }
+            }
+
+            val tmdbTrendingDeferred = async {
+                if (cleanGenre != null) return@async emptyList()
+                safeAsyncOrDefault(PROVIDER_TIMEOUT_MS + 1500L, emptyList()) {
+                    fetchTmdbPagedList(
+                        endpoint = "https://api.themoviedb.org/3/trending/tv/week?api_key=$TMDB_API_KEY&language=en-US&page=$page",
+                        mediaType = SearchMediaType.TV_SERIES
+                    )?.items.orEmpty()
+                }
+            }
+
+            val tmdbPopularOrDiscoverDeferred = async {
+                val genreId = cleanGenre?.let { tmdbDiscoverTvGenreParam(it) }
+                if (cleanGenre != null && genreId == null) return@async emptyList()
+                val endpoint = if (genreId != null) {
+                    "https://api.themoviedb.org/3/discover/tv?api_key=$TMDB_API_KEY&with_genres=$genreId&sort_by=popularity.desc&vote_count.gte=50&include_adult=false&language=en-US&page=$page"
+                } else {
+                    "https://api.themoviedb.org/3/tv/popular?api_key=$TMDB_API_KEY&language=en-US&page=$page"
+                }
+                safeAsyncOrDefault(PROVIDER_TIMEOUT_MS + 1500L, emptyList()) {
+                    fetchTmdbPagedList(
+                        endpoint = endpoint,
+                        mediaType = SearchMediaType.TV_SERIES
+                    )?.items.orEmpty()
+                }
+            }
+
+            val combinedTmdb = tmdbTrendingDeferred.await() + tmdbPopularOrDiscoverDeferred.await()
+            val combinedCinemeta = cinemetaTopDeferred.await() + cinemetaImdbRatingDeferred.await()
+            Triple(combinedTmdb, combinedCinemeta, tvMazeDeferred.await())
+        }
+
+        val mergedPageItems = deduplicateExpandedDiscoverItems(
+            tmdbItems = tmdbItems,
+            cinemetaItems = cinemetaItems,
+            tvMazeItems = tvMazeItems
+        )
+        val hasMore = mergedPageItems.isNotEmpty() && page < 30
+        val result = PagedDiscoveryResult(
+            items = mergedPageItems,
+            page = page,
+            hasMore = hasMore
+        )
+        if (mergedPageItems.isNotEmpty()) {
+            pagedDiscoveryCache[cacheKey] = CachedPagedDiscovery(
+                result = result,
+                expiresAtMs = System.currentTimeMillis() + DISCOVER_CACHE_TTL_MS
+            )
+        }
+        return@withContext result
+    }
+
+    private suspend fun fetchTvMazeShowsPage(
+        page: Int,
+        cleanGenre: String?
+    ): List<GlobalSearchResult> {
+        val pageIndex = (page - 1).coerceAtLeast(0)
+        val jsonText = executeHttpGet(
+            endpoint = "https://api.tvmaze.com/shows?page=$pageIndex",
+            userAgent = USER_AGENT_DESKTOP,
+            acceptJson = true
+        ) ?: return emptyList()
+
+        val showsArray = try {
+            JsonParser.parseString(jsonText).takeIf { it.isJsonArray }?.asJsonArray
+        } catch (_: Exception) {
+            null
+        } ?: return emptyList()
+
+        val htmlTagRegex = Regex("<[^>]+>")
+        val whitespaceRegex = Regex("\\s+")
+        val scoredShows = ArrayList<Pair<Double, GlobalSearchResult>>(showsArray.size())
+
+        for (i in 0 until showsArray.size()) {
+            val showObj = showsArray.get(i)?.takeIf { it.isJsonObject }?.asJsonObject ?: continue
+            val showId = safeLong(showObj, "id") ?: continue
+            val title = safeString(showObj, "name").trim()
+            if (title.isBlank()) continue
+
+            val genre = extractStringArrayGenres(showObj)
+            if (cleanGenre != null && !matchesDiscoverGenre(genre, cleanGenre)) continue
+
+            val weight = safeDouble(showObj, "weight")
+            val rating = showObj.get("rating")?.takeIf { it.isJsonObject }?.asJsonObject
+                ?.let { safeDouble(it, "average") } ?: 0.0
+            val score = weight + rating
+
+            val imdbId = showObj.get("externals")?.takeIf { it.isJsonObject }?.asJsonObject
+                ?.let { safeString(it, "imdb").trim() }.orEmpty()
+                .takeIf { it.startsWith("tt") }.orEmpty()
+
+            val year = extractFourDigitYear(safeString(showObj, "premiered").take(4))
+            val imageObj = showObj.get("image")?.takeIf { it.isJsonObject }?.asJsonObject
+            val originalImage = if (imageObj != null) safeString(imageObj, "original").trim() else ""
+            val mediumImage = if (imageObj != null) safeString(imageObj, "medium").trim() else ""
+            val metahubUrl = if (imdbId.isNotBlank()) "https://images.metahub.space/poster/medium/$imdbId/img" else ""
+            val candidatePosters = listOfNotNull(
+                originalImage.takeIf { it.isNotBlank() },
+                mediumImage.takeIf { it.isNotBlank() },
+                metahubUrl.takeIf { it.isNotBlank() }
+            ).distinct()
+            if (candidatePosters.isEmpty()) continue
+
+            val overview = safeString(showObj, "summary")
+                .replace(htmlTagRegex, " ")
+                .replace(whitespaceRegex, " ")
+                .trim()
+            val canonicalId = imdbId.ifBlank { "tvmaze_show_$showId" }
+
+            scoredShows.add(
+                score to GlobalSearchResult(
+                    id = canonicalId,
+                    title = title,
+                    originalTitle = title,
+                    mediaType = SearchMediaType.TV_SERIES,
+                    isInDrive = false,
+                    year = year,
+                    overview = overview,
+                    rating = rating,
+                    posterUrl = candidatePosters.first(),
+                    fallbackPosterUrl = candidatePosters.getOrNull(1),
+                    candidatePosterUrls = candidatePosters,
+                    backdropUrl = originalImage,
+                    genre = genre,
+                    castSubtitle = "",
+                    imdbId = imdbId,
+                    driveMediaItem = null,
+                    parentSeriesItem = null,
+                    episodeId = null,
+                    seasonNumber = null,
+                    episodeNumber = null,
+                    externalSource = "TVMAZE",
+                    externalId = "tvmaze_show_$showId",
+                    popularity = score,
+                    voteCount = 0,
+                    imdbRank = Int.MAX_VALUE
+                )
+            )
+        }
+
+        return scoredShows
+            .sortedByDescending { it.first }
+            .take(30)
+            .map { it.second }
+    }
+
+    /**
+     * Fetches an expanded multi-page list (~50-60 deduplicated items) of trending movies
+     * for [genreFilter] across TMDB `/trending/movie/week`, `/discover/movie` (pages 1..3),
+     * and Stremio Cinemeta `top` movie catalog, cached in memory with TTL.
+     */
+    suspend fun fetchExpandedTrendingMovies(genreFilter: String? = null): List<GlobalSearchResult> {
+        val cleanGenre = genreFilter?.trim()?.takeIf { it.isNotBlank() && !it.equals("All", ignoreCase = true) }
+        val cacheKey = (cleanGenre ?: "All").lowercase()
+        val now = System.currentTimeMillis()
+        expandedTrendingMoviesCache[cacheKey]?.let { cached ->
+            if (now <= cached.expiresAtMs) {
+                return cached.items
+            }
+            expandedTrendingMoviesCache.remove(cacheKey, cached)
+        }
+
+        val tmdbMovieGenreId = cleanGenre?.let { tmdbDiscoverMovieGenreParam(it) }
+        val (tmdbHits, cinemetaHits) = supervisorScope {
+            val trendingPagesDeferred = (1..3).map { page ->
+                async(Dispatchers.IO) {
+                    withTimeoutOrNull(PROVIDER_TIMEOUT_MS + 1500L) {
+                        val endpoint = "https://api.themoviedb.org/3/trending/movie/week?api_key=$TMDB_API_KEY&language=en-US&page=$page"
+                        val hits = fetchTmdbSearchList(
+                            endpoint = endpoint,
+                            query = "",
+                            mediaType = SearchMediaType.MOVIE
+                        ).orEmpty()
+                        if (cleanGenre != null) filterDiscoverByGenre(hits, cleanGenre) else hits
+                    }.orEmpty()
+                }
+            }
+            val discoverPagesDeferred = (1..3).map { page ->
+                async(Dispatchers.IO) {
+                    withTimeoutOrNull(PROVIDER_TIMEOUT_MS + 1500L) {
+                        val endpoint = if (tmdbMovieGenreId != null) {
+                            "https://api.themoviedb.org/3/discover/movie?api_key=$TMDB_API_KEY&with_genres=$tmdbMovieGenreId&sort_by=popularity.desc&include_adult=false&language=en-US&page=$page"
+                        } else {
+                            "https://api.themoviedb.org/3/discover/movie?api_key=$TMDB_API_KEY&sort_by=popularity.desc&include_adult=false&language=en-US&page=$page"
+                        }
+                        val hits = fetchTmdbSearchList(
+                            endpoint = endpoint,
+                            query = "",
+                            mediaType = SearchMediaType.MOVIE
+                        ).orEmpty()
+                        if (cleanGenre != null && tmdbMovieGenreId == null) {
+                            filterDiscoverByGenre(hits, cleanGenre)
+                        } else {
+                            hits
+                        }
+                    }.orEmpty()
+                }
+            }
+            val cinemetaDeferred = async(Dispatchers.IO) {
+                withTimeoutOrNull(PROVIDER_TIMEOUT_MS + 1500L) {
+                    val hits = fetchFromCinemeta(
+                        query = "",
+                        isSeries = false,
+                        filterByQuery = false,
+                        genreFilter = cleanGenre
+                    ).orEmpty()
+                    if (cleanGenre != null) {
+                        hits.filter { it.genre.isBlank() || it.genre.contains(cleanGenre, ignoreCase = true) }
+                    } else {
+                        hits
+                    }
+                }.orEmpty()
+            }
+
+            val allTrending = trendingPagesDeferred.flatMap { it.await() }
+            val allDiscover = discoverPagesDeferred.flatMap { it.await() }
+            (allTrending + allDiscover) to cinemetaDeferred.await()
+        }
+
+        val deduplicated = deduplicateExpandedDiscoverItems(
+            tmdbItems = tmdbHits,
+            cinemetaItems = cinemetaHits
+        ).take(60)
+
+        if (deduplicated.isNotEmpty()) {
+            expandedTrendingMoviesCache[cacheKey] = CachedExpandedCatalog(
+                items = deduplicated,
+                expiresAtMs = System.currentTimeMillis() + DISCOVER_CACHE_TTL_MS
+            )
+        }
+        return deduplicated
+    }
+
+    /**
+     * Fetches an expanded multi-page list (~50-60 deduplicated items) of popular series
+     * for [genreFilter] across TMDB `/trending/tv/week`, `/tv/popular` / `/discover/tv` (pages 1..3),
+     * and Stremio Cinemeta `top` series catalog, cached in memory with TTL.
+     */
+    suspend fun fetchExpandedPopularSeries(genreFilter: String? = null): List<GlobalSearchResult> {
+        val cleanGenre = genreFilter?.trim()?.takeIf { it.isNotBlank() && !it.equals("All", ignoreCase = true) }
+        val cacheKey = (cleanGenre ?: "All").lowercase()
+        val now = System.currentTimeMillis()
+        expandedPopularSeriesCache[cacheKey]?.let { cached ->
+            if (now <= cached.expiresAtMs) {
+                return cached.items
+            }
+            expandedPopularSeriesCache.remove(cacheKey, cached)
+        }
+
+        val tmdbTvGenreId = cleanGenre?.let { tmdbDiscoverTvGenreParam(it) }
+        val (tmdbHits, cinemetaHits) = supervisorScope {
+            val trendingPagesDeferred = (1..3).map { page ->
+                async(Dispatchers.IO) {
+                    withTimeoutOrNull(PROVIDER_TIMEOUT_MS + 1500L) {
+                        val endpoint = "https://api.themoviedb.org/3/trending/tv/week?api_key=$TMDB_API_KEY&language=en-US&page=$page"
+                        val hits = fetchTmdbSearchList(
+                            endpoint = endpoint,
+                            query = "",
+                            mediaType = SearchMediaType.TV_SERIES
+                        ).orEmpty()
+                        if (cleanGenre != null) filterDiscoverByGenre(hits, cleanGenre) else hits
+                    }.orEmpty()
+                }
+            }
+            val popularOrDiscoverDeferred = (1..3).map { page ->
+                async(Dispatchers.IO) {
+                    withTimeoutOrNull(PROVIDER_TIMEOUT_MS + 1500L) {
+                        val endpoint = if (tmdbTvGenreId != null) {
+                            "https://api.themoviedb.org/3/discover/tv?api_key=$TMDB_API_KEY&with_genres=$tmdbTvGenreId&sort_by=popularity.desc&include_adult=false&language=en-US&page=$page"
+                        } else {
+                            "https://api.themoviedb.org/3/tv/popular?api_key=$TMDB_API_KEY&language=en-US&page=$page"
+                        }
+                        val hits = fetchTmdbSearchList(
+                            endpoint = endpoint,
+                            query = "",
+                            mediaType = SearchMediaType.TV_SERIES
+                        ).orEmpty()
+                        if (cleanGenre != null && tmdbTvGenreId == null) {
+                            filterDiscoverByGenre(hits, cleanGenre)
+                        } else {
+                            hits
+                        }
+                    }.orEmpty()
+                }
+            }
+            val cinemetaDeferred = async(Dispatchers.IO) {
+                withTimeoutOrNull(PROVIDER_TIMEOUT_MS + 1500L) {
+                    val hits = fetchFromCinemeta(
+                        query = "",
+                        isSeries = true,
+                        filterByQuery = false,
+                        genreFilter = cleanGenre
+                    ).orEmpty()
+                    if (cleanGenre != null) {
+                        hits.filter { it.genre.isBlank() || it.genre.contains(cleanGenre, ignoreCase = true) }
+                    } else {
+                        hits
+                    }
+                }.orEmpty()
+            }
+
+            val allTrending = trendingPagesDeferred.flatMap { it.await() }
+            val allPopular = popularOrDiscoverDeferred.flatMap { it.await() }
+            (allTrending + allPopular) to cinemetaDeferred.await()
+        }
+
+        val deduplicated = deduplicateExpandedDiscoverItems(
+            tmdbItems = tmdbHits,
+            cinemetaItems = cinemetaHits
+        ).take(60)
+
+        if (deduplicated.isNotEmpty()) {
+            expandedPopularSeriesCache[cacheKey] = CachedExpandedCatalog(
+                items = deduplicated,
+                expiresAtMs = System.currentTimeMillis() + DISCOVER_CACHE_TTL_MS
+            )
+        }
+        return deduplicated
+    }
+
+    private fun deduplicateExpandedDiscoverItems(
+        tmdbItems: List<GlobalSearchResult>,
+        cinemetaItems: List<GlobalSearchResult>,
+        tvMazeItems: List<GlobalSearchResult> = emptyList()
+    ): List<GlobalSearchResult> {
+        data class ExpandedBucket(
+            var primary: GlobalSearchResult,
+            var cinemetaPosterUrl: String = "",
+            var tmdbPosterUrl: String = "",
+            val extraPosterUrls: LinkedHashSet<String> = linkedSetOf(),
+            val providerIds: LinkedHashSet<String> = collectProviderIds(primary)
+        )
+
+        val buckets = ArrayList<ExpandedBucket>(tmdbItems.size + cinemetaItems.size + tvMazeItems.size)
+        val imdbIndex = HashMap<String, Int>()
+        val tmdbIdIndex = HashMap<String, Int>()
+        val titleYearIndex = HashMap<String, Int>()
+        val titleOnlyIndex = HashMap<String, Int>()
+
+        fun capturePosters(bucket: ExpandedBucket, candidate: GlobalSearchResult) {
+            val urls = buildList {
+                if (candidate.posterUrl.isNotBlank()) add(candidate.posterUrl.trim())
+                candidate.fallbackPosterUrl?.trim()?.takeIf { it.isNotBlank() }?.let { add(it) }
+                for (u in candidate.candidatePosterUrls) {
+                    val trimmed = u.trim()
+                    if (trimmed.isNotBlank()) add(trimmed)
+                }
+            }.distinct()
+            for (url in urls) {
+                if (url.contains("images.metahub.space", ignoreCase = true)) continue
+                when {
+                    candidate.externalSource.equals("CINEMETA", ignoreCase = true) -> {
+                        if (bucket.cinemetaPosterUrl.isBlank()) bucket.cinemetaPosterUrl = url
+                    }
+                    candidate.externalSource.equals("TMDB", ignoreCase = true) -> {
+                        if (bucket.tmdbPosterUrl.isBlank()) bucket.tmdbPosterUrl = url
+                    }
+                    else -> bucket.extraPosterUrls.add(url)
+                }
+            }
+        }
+
+        fun registerBucketKeys(idx: Int, item: GlobalSearchResult) {
+            val cleanImdb = item.imdbId.trim().lowercase().takeIf { it.startsWith("tt") }
+            if (cleanImdb != null) imdbIndex.putIfAbsent(cleanImdb, idx)
+
+            if (item.externalSource.equals("TMDB", ignoreCase = true) && item.externalId.isNotBlank()) {
+                tmdbIdIndex.putIfAbsent("${item.mediaType.name}|${item.externalId.trim()}", idx)
+            }
+
+            val normTitle = normalizeDedupeKey(item.title)
+            if (normTitle.isNotBlank()) {
+                val cleanYear = item.year.trim()
+                if (cleanYear.isNotBlank()) {
+                    titleYearIndex.putIfAbsent("${item.mediaType.name}|$normTitle|$cleanYear", idx)
+                }
+                titleOnlyIndex.putIfAbsent("${item.mediaType.name}|$normTitle", idx)
+            }
+        }
+
+        fun findBucketIndex(item: GlobalSearchResult): Int? {
+            val cleanImdb = item.imdbId.trim().lowercase().takeIf { it.startsWith("tt") }
+            if (cleanImdb != null) {
+                imdbIndex[cleanImdb]?.let { return it }
+            }
+            if (item.externalSource.equals("TMDB", ignoreCase = true) && item.externalId.isNotBlank()) {
+                tmdbIdIndex["${item.mediaType.name}|${item.externalId.trim()}"]?.let { return it }
+            }
+            val normTitle = normalizeDedupeKey(item.title)
+            if (normTitle.isNotBlank()) {
+                val cleanYear = item.year.trim()
+                if (cleanYear.isNotBlank()) {
+                    titleYearIndex["${item.mediaType.name}|$normTitle|$cleanYear"]?.let { return it }
+                    val titleOnlyIdx = titleOnlyIndex["${item.mediaType.name}|$normTitle"]
+                    if (titleOnlyIdx != null && buckets[titleOnlyIdx].primary.year.isBlank()) {
+                        return titleOnlyIdx
+                    }
+                } else {
+                    titleOnlyIndex["${item.mediaType.name}|$normTitle"]?.let { return it }
+                }
+            }
+            return null
+        }
+
+        fun ingest(items: List<GlobalSearchResult>) {
+            for (item in items) {
+                if (item.title.isBlank()) continue
+                val existingIdx = findBucketIndex(item)
+                if (existingIdx == null) {
+                    val bucket = ExpandedBucket(primary = item)
+                    capturePosters(bucket, item)
+                    val newIdx = buckets.size
+                    buckets.add(bucket)
+                    registerBucketKeys(newIdx, item)
+                } else {
+                    val bucket = buckets[existingIdx]
+                    val base = bucket.primary
+                    bucket.providerIds.addAll(collectProviderIds(item))
+                    capturePosters(bucket, item)
+                    val mergedImdbId = base.imdbId.ifBlank { item.imdbId }
+                    val mergedCast = base.castSubtitle.ifBlank { item.castSubtitle }
+                    val mergedOverview = base.overview.ifBlank { item.overview }
+                    val mergedBackdrop = base.backdropUrl.ifBlank { item.backdropUrl }
+                    val mergedGenre = base.genre.ifBlank { item.genre }
+                    val mergedYear = base.year.ifBlank { item.year }
+                    val mergedRating = when {
+                        item.externalSource.equals("CINEMETA", ignoreCase = true) && item.rating > 0.0 -> item.rating
+                        base.rating > 0.0 -> base.rating
+                        else -> item.rating
+                    }
+                    val updated = base.copy(
+                        imdbId = mergedImdbId,
+                        castSubtitle = mergedCast,
+                        overview = mergedOverview,
+                        backdropUrl = mergedBackdrop,
+                        genre = mergedGenre,
+                        year = mergedYear,
+                        rating = mergedRating
+                    )
+                    bucket.primary = updated
+                    registerBucketKeys(existingIdx, item)
+                    registerBucketKeys(existingIdx, updated)
+                }
+            }
+        }
+
+        ingest(tmdbItems)
+        ingest(cinemetaItems)
+        ingest(tvMazeItems)
+
+        return buckets.map { bucket ->
+            val base = bucket.primary
+            val resolvedImdbId = base.imdbId.trim()
+            val metahubUrl = if (resolvedImdbId.startsWith("tt")) {
+                "https://images.metahub.space/poster/medium/$resolvedImdbId/img"
+            } else {
+                ""
+            }
+            val orderedPosters = buildList {
+                if (metahubUrl.isNotBlank()) add(metahubUrl)
+                if (bucket.cinemetaPosterUrl.isNotBlank()) add(bucket.cinemetaPosterUrl)
+                if (bucket.tmdbPosterUrl.isNotBlank()) add(bucket.tmdbPosterUrl)
+                for (extra in bucket.extraPosterUrls) {
+                    if (extra.isNotBlank()) add(extra)
+                }
+            }.distinct()
+
+            base.copy(
+                posterUrl = orderedPosters.firstOrNull().orEmpty(),
+                fallbackPosterUrl = orderedPosters.getOrNull(1),
+                candidatePosterUrls = orderedPosters,
+                matchedProviderIds = bucket.providerIds.toSet()
+            )
+        }
+    }
+
     /**
      * Clears all in-memory online search, detail enrichment, and series cache entries
      * (call on profile switch or sign-out).
@@ -1021,6 +1879,9 @@ object DesktopGlobalSearchEngine {
     fun clearCache() {
         onlineSearchCache.clear()
         discoverFeedsCache.clear()
+        expandedTrendingMoviesCache.clear()
+        expandedPopularSeriesCache.clear()
+        pagedDiscoveryCache.clear()
         detailEnrichmentCache.clear()
         seriesMemoryCache.clear()
     }
@@ -1349,9 +2210,16 @@ object DesktopGlobalSearchEngine {
     // PROVIDER 1: KEYLESS IMDB SUGGESTION API
     // -------------------------------------------------------------------------
 
+    private data class ImdbPersonMatch(
+        val imdbId: String,
+        val name: String,
+        val rank: Int = Int.MAX_VALUE
+    )
+
     private data class ImdbSuggestionOutcome(
         val results: List<GlobalSearchResult>,
-        val detectedPersonNames: List<String>
+        val detectedPersonNames: List<String>,
+        val matchedPersons: List<ImdbPersonMatch> = emptyList()
     )
 
     private suspend fun queryImdbSuggestion(query: String): List<GlobalSearchResult>? =
@@ -1384,7 +2252,7 @@ object DesktopGlobalSearchEngine {
             val items = root?.get("d")?.takeIf { it.isJsonArray }?.asJsonArray
             if (items != null && items.size() > 0) {
                 val parsed = parseImdbSuggestionItemsWithPeople(items, query, intent)
-                if (parsed.results.isNotEmpty() || parsed.detectedPersonNames.isNotEmpty()) return parsed
+                if (parsed.results.isNotEmpty() || parsed.detectedPersonNames.isNotEmpty() || parsed.matchedPersons.isNotEmpty()) return parsed
             }
             if (root != null && slug.length >= 2) {
                 // Canonical endpoint responded validly; also try /x/ if canonical returned 0 title/person hits
@@ -1393,14 +2261,14 @@ object DesktopGlobalSearchEngine {
                     endpoint = "https://v3.sg.media-imdb.com/suggestion/x/$encodedTitle.json",
                     userAgent = USER_AGENT_BROWSER,
                     acceptJson = true
-                ) ?: return ImdbSuggestionOutcome(emptyList(), emptyList())
+                ) ?: return ImdbSuggestionOutcome(emptyList(), emptyList(), emptyList())
                 val xRoot = try {
                     JsonParser.parseString(xJson).takeIf { it.isJsonObject }?.asJsonObject
                 } catch (_: Exception) {
                     null
-                } ?: return ImdbSuggestionOutcome(emptyList(), emptyList())
+                } ?: return ImdbSuggestionOutcome(emptyList(), emptyList(), emptyList())
                 val xItems = xRoot.get("d")?.takeIf { it.isJsonArray }?.asJsonArray
-                    ?: return ImdbSuggestionOutcome(emptyList(), emptyList())
+                    ?: return ImdbSuggestionOutcome(emptyList(), emptyList(), emptyList())
                 return parseImdbSuggestionItemsWithPeople(xItems, query, intent)
             }
         }
@@ -1417,7 +2285,7 @@ object DesktopGlobalSearchEngine {
             null
         } ?: return null
         val fallbackItems = fallbackRoot.get("d")?.takeIf { it.isJsonArray }?.asJsonArray
-            ?: return ImdbSuggestionOutcome(emptyList(), emptyList())
+            ?: return ImdbSuggestionOutcome(emptyList(), emptyList(), emptyList())
         return parseImdbSuggestionItemsWithPeople(fallbackItems, query, intent)
     }
 
@@ -1433,8 +2301,10 @@ object DesktopGlobalSearchEngine {
     ): ImdbSuggestionOutcome {
         val results = ArrayList<GlobalSearchResult>(items.size())
         val detectedPeople = ArrayList<String>(4)
+        val matchedPersons = ArrayList<ImdbPersonMatch>(4)
         val seenIds = HashSet<String>()
         val seenPeople = HashSet<String>()
+        val seenPersonIds = HashSet<String>()
 
         for (i in 0 until items.size()) {
             val elem = items.get(i)
@@ -1442,10 +2312,26 @@ object DesktopGlobalSearchEngine {
             val item = elem.asJsonObject
 
             val imdbId = safeString(item, "id").trim()
-            if (imdbId.startsWith("nm")) {
+            val qid = safeString(item, "qid").trim()
+            if (imdbId.startsWith("nm") || qid.equals("name", ignoreCase = true)) {
                 val personName = safeString(item, "l").trim()
                 if (personName.isNotBlank() && seenPeople.add(personName.lowercase())) {
                     detectedPeople.add(personName)
+                }
+                if (imdbId.startsWith("nm") && personName.isNotBlank() && seenPersonIds.add(imdbId)) {
+                    val rawPersonRank = safeLong(item, "rank")
+                    val personRank = if (rawPersonRank != null && rawPersonRank in 1L..Int.MAX_VALUE.toLong()) {
+                        rawPersonRank.toInt()
+                    } else {
+                        Int.MAX_VALUE
+                    }
+                    matchedPersons.add(
+                        ImdbPersonMatch(
+                            imdbId = imdbId,
+                            name = personName,
+                            rank = personRank
+                        )
+                    )
                 }
                 continue
             }
@@ -1453,7 +2339,6 @@ object DesktopGlobalSearchEngine {
             if (!imdbId.startsWith("tt") || !seenIds.add(imdbId)) continue
 
             // Strictly filter to movie, tvMovie, tvSeries, or tvMiniSeries
-            val qid = safeString(item, "qid").trim()
             val mediaType = when (qid.lowercase()) {
                 "movie", "tvmovie" -> SearchMediaType.MOVIE
                 "tvseries", "tvminiseries" -> SearchMediaType.TV_SERIES
@@ -1557,7 +2442,11 @@ object DesktopGlobalSearchEngine {
                 .thenBy { it.imdbRank }
                 .thenBy { it.title.lowercase() }
         )
-        return ImdbSuggestionOutcome(results = sortedResults, detectedPersonNames = detectedPeople)
+        return ImdbSuggestionOutcome(
+            results = sortedResults,
+            detectedPersonNames = detectedPeople,
+            matchedPersons = matchedPersons
+        )
     }
 
     // -------------------------------------------------------------------------
@@ -2326,35 +3215,64 @@ object DesktopGlobalSearchEngine {
         filterByQuery: Boolean = true,
         genreFilter: String? = null,
         intent: ParsedSearchIntent? = null,
-        actorOnly: Boolean = false
+        actorOnly: Boolean = false,
+        catalogName: String = "top",
+        skip: Int = 0
     ): List<GlobalSearchResult>? {
         val catalogType = if (isSeries) "series" else "movie"
         val mediaType = if (isSeries) SearchMediaType.TV_SERIES else SearchMediaType.MOVIE
         val endpoint = when {
             !genreFilter.isNullOrBlank() -> {
                 val encodedGenre = encodeUrlComponent(genreFilter.trim())
-                "https://v3-cinemeta.strem.io/catalog/$catalogType/top/genre=$encodedGenre.json"
+                "https://v3-cinemeta.strem.io/catalog/$catalogType/$catalogName/genre=$encodedGenre&skip=$skip.json"
             }
             filterByQuery && query.isNotBlank() -> {
                 val encodedQuery = URLEncoder.encode(query.trim(), Charsets.UTF_8.name())
-                "https://v3-cinemeta.strem.io/catalog/$catalogType/top/search=$encodedQuery.json"
+                "https://v3-cinemeta.strem.io/catalog/$catalogType/$catalogName/search=$encodedQuery.json"
             }
-            else -> "https://v3-cinemeta.strem.io/catalog/$catalogType/top.json"
+            skip > 0 -> "https://v3-cinemeta.strem.io/catalog/$catalogType/$catalogName/skip=$skip.json"
+            else -> "https://v3-cinemeta.strem.io/catalog/$catalogType/$catalogName.json"
         }
 
-        val jsonText = executeHttpGet(
+        var jsonText = executeHttpGet(
             endpoint = endpoint,
             userAgent = USER_AGENT_DESKTOP,
             acceptJson = true
-        ) ?: return null
+        )
+        if (jsonText.isNullOrBlank() && !genreFilter.isNullOrBlank() && skip == 0) {
+            val encodedGenre = encodeUrlComponent(genreFilter.trim())
+            jsonText = executeHttpGet(
+                endpoint = "https://v3-cinemeta.strem.io/catalog/$catalogType/$catalogName/genre=$encodedGenre.json",
+                userAgent = USER_AGENT_DESKTOP,
+                acceptJson = true
+            )
+        }
+        jsonText ?: return null
 
-        val root = try {
+        var root = try {
             JsonParser.parseString(jsonText).takeIf { it.isJsonObject }?.asJsonObject
         } catch (_: Exception) {
             null
-        } ?: return null
-
-        val metas = root.get("metas")?.takeIf { it.isJsonArray }?.asJsonArray ?: return emptyList()
+        }
+        var metas = root?.get("metas")?.takeIf { it.isJsonArray }?.asJsonArray
+        if ((metas == null || metas.size() == 0) && !genreFilter.isNullOrBlank() && skip == 0) {
+            val encodedGenre = encodeUrlComponent(genreFilter.trim())
+            val fallbackJson = executeHttpGet(
+                endpoint = "https://v3-cinemeta.strem.io/catalog/$catalogType/$catalogName/genre=$encodedGenre.json",
+                userAgent = USER_AGENT_DESKTOP,
+                acceptJson = true
+            )
+            if (!fallbackJson.isNullOrBlank()) {
+                root = try {
+                    JsonParser.parseString(fallbackJson).takeIf { it.isJsonObject }?.asJsonObject
+                } catch (_: Exception) {
+                    null
+                }
+                metas = root?.get("metas")?.takeIf { it.isJsonArray }?.asJsonArray
+            }
+        }
+        root ?: return null
+        metas ?: return emptyList()
 
         val limit = metas.size().coerceAtMost(40)
         val results = ArrayList<GlobalSearchResult>(limit)
@@ -2678,6 +3596,1225 @@ object DesktopGlobalSearchEngine {
         return ItunesFetchStatus(hits = parsed)
     }
 
+    private suspend fun queryItunesActorMovies(
+        personQuery: String,
+        intent: ParsedSearchIntent
+    ): ItunesSearchOutcome {
+        val trimmedPerson = personQuery.trim()
+        if (trimmedPerson.length < 2) {
+            return ItunesSearchOutcome(hits = emptyList(), hadFailure = false, nonRateLimitFailure = false)
+        }
+        val observedCooldownUntil = itunesRateLimitedUntilMs.get()
+        if (System.currentTimeMillis() < observedCooldownUntil) {
+            return ItunesSearchOutcome(
+                hits = emptyList(),
+                hadFailure = true,
+                rateLimited = true,
+                nonRateLimitFailure = false,
+                rateLimitCooldownUntilMs = observedCooldownUntil
+            )
+        }
+
+        val status = fetchFromItunesActorMovieCatalog(trimmedPerson, intent)
+        val hits = status.hits.orEmpty()
+        return ItunesSearchOutcome(
+            hits = hits,
+            hadFailure = status.hits == null,
+            rateLimited = status.rateLimited,
+            nonRateLimitFailure = status.hits == null && !status.rateLimited,
+            rateLimitCooldownUntilMs = status.cooldownUntilMs
+        )
+    }
+
+    private suspend fun fetchFromItunesActorMovieCatalog(
+        personQuery: String,
+        intent: ParsedSearchIntent
+    ): ItunesFetchStatus {
+        val encoded = URLEncoder.encode(personQuery.trim(), Charsets.UTF_8.name())
+        val endpoint = "https://itunes.apple.com/search?term=$encoded&entity=movie&attribute=actorTerm&limit=50"
+
+        val httpRes = executeHttpGetWithStatus(
+            endpoint = endpoint,
+            userAgent = "ClotubeDesktop/2.1",
+            acceptJson = true
+        )
+        if (httpRes.statusCode == 429) {
+            val cooldownDeadline = System.currentTimeMillis() + 60_000L
+            itunesRateLimitedUntilMs.set(cooldownDeadline)
+            return ItunesFetchStatus(hits = null, rateLimited = true, cooldownUntilMs = cooldownDeadline)
+        }
+        val jsonText = httpRes.body ?: return ItunesFetchStatus(hits = null)
+
+        val root = try {
+            JsonParser.parseString(jsonText).takeIf { it.isJsonObject }?.asJsonObject
+        } catch (_: Exception) {
+            null
+        } ?: return ItunesFetchStatus(hits = null)
+
+        val resultsArray = root.get("results")?.takeIf { it.isJsonArray }?.asJsonArray
+            ?: return ItunesFetchStatus(hits = null)
+
+        val personDisplayName = personQuery.trim()
+            .split(' ')
+            .filter { it.isNotBlank() }
+            .joinToString(" ") { part ->
+                part.replaceFirstChar { ch -> if (ch.isLowerCase()) ch.titlecase() else ch.toString() }
+            }
+            .ifBlank { personQuery.trim() }
+
+        val parsed = ArrayList<GlobalSearchResult>(resultsArray.size())
+        val seenKeys = HashSet<String>()
+
+        for (i in 0 until resultsArray.size()) {
+            val item = resultsArray.get(i)?.takeIf { it.isJsonObject }?.asJsonObject ?: continue
+            val wrapperType = safeString(item, "wrapperType").trim()
+            val kind = safeString(item, "kind").trim()
+            if (!wrapperType.equals("track", ignoreCase = true) || !kind.equals("feature-movie", ignoreCase = true)) {
+                continue
+            }
+
+            // Filter out interviews, featurettes, and trailers under 45 minutes
+            val trackTimeMs = safeLong(item, "trackTimeMillis") ?: 0L
+            if (trackTimeMs < 2_700_000L) continue
+
+            val cleanTitle = safeString(item, "trackName")
+                .ifBlank { safeString(item, "collectionName") }
+                .trim()
+            if (cleanTitle.isBlank()) continue
+
+            val titleNorm = normalizeText(cleanTitle)
+            if (titleNorm.isBlank()) continue
+
+            val rawArt = safeString(item, "artworkUrl100").trim()
+            val posterUrl = if (rawArt.isNotBlank()) rawArt.replace("100x100bb", "600x600bb") else ""
+            if (posterUrl.isBlank()) continue
+
+            val releaseDate = safeString(item, "releaseDate")
+            val year = extractFourDigitYear(releaseDate)
+            val genre = safeString(item, "primaryGenreName").replace("&", "•").trim()
+            val overview = safeString(item, "longDescription").ifBlank { safeString(item, "shortDescription") }.trim()
+            val itunesId = safeLong(item, "trackId") ?: safeLong(item, "collectionId")
+            val dedupeKey = if (itunesId != null && itunesId > 0L) {
+                "actor_movie|id|$itunesId"
+            } else {
+                "actor_movie|title|$titleNorm|$year"
+            }
+            if (!seenKeys.add(dedupeKey)) continue
+
+            val canonicalId = if (itunesId != null && itunesId > 0L) {
+                "itunes_movie_$itunesId"
+            } else {
+                "itunes_movie_${titleNorm.replace(' ', '_')}_$i"
+            }
+
+            val castSubtitle = if (genre.isNotBlank()) {
+                "$personDisplayName • $genre"
+            } else {
+                "$personDisplayName • Movie"
+            }
+            val candidatePosters = listOf(posterUrl)
+            val popularityProxy = (resultsArray.size() - i).coerceAtLeast(0).toDouble()
+            val scoreBreakdown = computeOnlineRelevanceScore(
+                query = intent.rawQuery,
+                title = cleanTitle,
+                originalTitle = cleanTitle,
+                year = year,
+                posterUrl = posterUrl,
+                candidatePosterUrls = candidatePosters,
+                rating = 0.0,
+                popularity = popularityProxy,
+                voteCount = 0,
+                imdbRank = Int.MAX_VALUE,
+                castSubtitle = castSubtitle,
+                intent = intent,
+                genre = genre,
+                mediaType = SearchMediaType.MOVIE,
+                actorMatch = true,
+                actorBonusOverride = 245
+            )
+
+            parsed.add(
+                GlobalSearchResult(
+                    id = canonicalId,
+                    title = cleanTitle,
+                    originalTitle = cleanTitle,
+                    mediaType = SearchMediaType.MOVIE,
+                    isInDrive = false,
+                    year = year,
+                    overview = overview,
+                    rating = 0.0,
+                    posterUrl = posterUrl,
+                    candidatePosterUrls = candidatePosters,
+                    backdropUrl = "",
+                    genre = genre,
+                    castSubtitle = castSubtitle,
+                    imdbId = "",
+                    driveMediaItem = null,
+                    parentSeriesItem = null,
+                    episodeId = null,
+                    seasonNumber = null,
+                    episodeNumber = null,
+                    externalSource = "ITUNES",
+                    externalId = canonicalId,
+                    popularity = popularityProxy,
+                    voteCount = 0,
+                    imdbRank = Int.MAX_VALUE,
+                    titleMatchScore = scoreBreakdown.titleMatchScore,
+                    popularityScore = scoreBreakdown.popularityScore,
+                    relevanceScore = scoreBreakdown.relevanceScore
+                )
+            )
+        }
+
+        return ItunesFetchStatus(hits = parsed)
+    }
+
+    private fun selectBestImdbPersonMatch(
+        matchedPersons: List<ImdbPersonMatch>,
+        coreSubjectQuery: String
+    ): ImdbPersonMatch? {
+        if (matchedPersons.isEmpty()) return null
+        val qNorm = normalizeFranchiseText(coreSubjectQuery)
+        val qTokens = significantQueryTokens(qNorm)
+        if (qTokens.isEmpty()) return matchedPersons.firstOrNull()
+
+        var bestMatch: ImdbPersonMatch? = null
+        var bestScore = Double.NEGATIVE_INFINITY
+        for (person in matchedPersons) {
+            val pNorm = normalizeFranchiseText(person.name)
+            val pTokens = tokenize(pNorm)
+            val tokenMatchScore = when {
+                pNorm == qNorm -> 1000.0
+                qTokens.all { qt -> pTokens.any { pt -> pt == qt || (qt.length >= 4 && pt.startsWith(qt)) } } -> 500.0
+                qTokens.size == 1 && qNorm.length >= 4 && pNorm.contains(qNorm) -> 200.0
+                else -> 0.0
+            }
+            val rankBonus = if (person.rank in 1..1_000_000) {
+                (1_000_000.0 / (person.rank + 10.0))
+            } else {
+                0.0
+            }
+            val total = tokenMatchScore + rankBonus
+            if (total > bestScore) {
+                bestScore = total
+                bestMatch = person
+            }
+        }
+        return bestMatch ?: matchedPersons.firstOrNull()
+    }
+
+    private suspend fun queryWikidataFilmography(
+        personImdbId: String,
+        personDisplayName: String,
+        intent: ParsedSearchIntent
+    ): List<GlobalSearchResult>? {
+        val cleanImdbPersonId = personImdbId.trim()
+        if (!cleanImdbPersonId.matches(Regex("^nm\\d+$"))) return emptyList()
+
+        val sparql = """
+            SELECT DISTINCT ?imdb ?label ?date ?p31 WHERE {
+              ?person wdt:P345 "$cleanImdbPersonId" .
+              ?work wdt:P161 ?person ;
+                    wdt:P345 ?imdb ;
+                    rdfs:label ?label .
+              FILTER(LANG(?label) = "en")
+              FILTER(STRSTARTS(?imdb, "tt"))
+              OPTIONAL { ?work wdt:P577 ?date }
+              OPTIONAL { ?work wdt:P31 ?p31 }
+            } LIMIT 120
+        """.trimIndent()
+
+        val endpoint = "https://query.wikidata.org/sparql?format=json&timeout=2500&query=${URLEncoder.encode(sparql, Charsets.UTF_8.name())}"
+        val jsonText = executeHttpGet(
+            endpoint = endpoint,
+            userAgent = "Clotube-Desktop/1.0 (https://clotube.app; contact@clotube.app)",
+            acceptJson = true,
+            acceptHeader = "application/sparql-results+json"
+        ) ?: return null
+
+        val root = try {
+            JsonParser.parseString(jsonText).takeIf { it.isJsonObject }?.asJsonObject
+        } catch (_: Exception) {
+            null
+        } ?: return null
+
+        val bindings = root.get("results")?.takeIf { it.isJsonObject }?.asJsonObject
+            ?.get("bindings")?.takeIf { it.isJsonArray }?.asJsonArray
+            ?: return emptyList()
+
+        val tvP31Qids = setOf("Q5398426", "Q581714", "Q1259759", "Q21191270")
+
+        class WikidataAccum(
+            val imdbId: String,
+            var title: String,
+            var earliestYear: String,
+            var isTv: Boolean
+        )
+
+        val groupedByImdb = LinkedHashMap<String, WikidataAccum>(bindings.size())
+        val rawQidRegex = Regex("^Q\\d+$")
+
+        for (i in 0 until bindings.size()) {
+            val row = bindings.get(i)?.takeIf { it.isJsonObject }?.asJsonObject ?: continue
+            val imdb = row.get("imdb")?.takeIf { it.isJsonObject }?.asJsonObject
+                ?.let { safeString(it, "value").trim() }.orEmpty()
+            if (!imdb.startsWith("tt")) continue
+
+            val label = row.get("label")?.takeIf { it.isJsonObject }?.asJsonObject
+                ?.let { safeString(it, "value").trim() }.orEmpty()
+            if (label.isBlank() || rawQidRegex.matches(label)) continue
+
+            val rawDate = row.get("date")?.takeIf { it.isJsonObject }?.asJsonObject
+                ?.let { safeString(it, "value").trim() }.orEmpty()
+            val rowYear = rawDate.take(4).takeIf { it.length == 4 && it.all(Char::isDigit) }
+                ?: extractFourDigitYear(rawDate)
+
+            val p31Uri = row.get("p31")?.takeIf { it.isJsonObject }?.asJsonObject
+                ?.let { safeString(it, "value").trim() }.orEmpty()
+            val p31Qid = p31Uri.substringAfterLast('/')
+            val rowIsTv = p31Qid in tvP31Qids
+
+            val existing = groupedByImdb[imdb]
+            if (existing == null) {
+                groupedByImdb[imdb] = WikidataAccum(
+                    imdbId = imdb,
+                    title = label,
+                    earliestYear = rowYear,
+                    isTv = rowIsTv
+                )
+            } else {
+                if (rowIsTv) existing.isTv = true
+                if (rowYear.isNotBlank()) {
+                    val prevY = existing.earliestYear.toIntOrNull()
+                    val currY = rowYear.toIntOrNull()
+                    if (prevY == null || (currY != null && currY < prevY)) {
+                        existing.earliestYear = rowYear
+                    }
+                }
+            }
+        }
+
+        val mapped = ArrayList<GlobalSearchResult>(groupedByImdb.size)
+        for (row in groupedByImdb.values) {
+            val mediaType = if (row.isTv) SearchMediaType.TV_SERIES else SearchMediaType.MOVIE
+            val metahubUrl = "https://images.metahub.space/poster/medium/${row.imdbId}/img"
+            val cinemetaFallbackPoster = "https://v3-cinemeta.strem.io/poster/medium/${row.imdbId}/img"
+            val candidatePosters = listOf(metahubUrl, cinemetaFallbackPoster)
+            val castSubtitle = "$personDisplayName • ${if (row.isTv) "Series" else "Movie"}"
+            val yearInt = row.earliestYear.toIntOrNull()
+            val recencyProxy = when {
+                yearInt == null -> 0.5
+                yearInt >= 2020 -> 14.0
+                yearInt >= 2010 -> 10.0
+                yearInt >= 2000 -> 7.0
+                yearInt >= 1990 -> 4.0
+                else -> 2.0
+            }
+
+            val scoreBreakdown = computeOnlineRelevanceScore(
+                query = intent.rawQuery,
+                title = row.title,
+                originalTitle = row.title,
+                year = row.earliestYear,
+                posterUrl = metahubUrl,
+                candidatePosterUrls = candidatePosters,
+                rating = 0.0,
+                popularity = recencyProxy,
+                voteCount = 0,
+                imdbRank = Int.MAX_VALUE,
+                castSubtitle = castSubtitle,
+                imdbId = row.imdbId,
+                intent = intent,
+                genre = "",
+                mediaType = mediaType,
+                actorMatch = true,
+                actorBonusOverride = 260
+            )
+
+            mapped.add(
+                GlobalSearchResult(
+                    id = row.imdbId,
+                    title = row.title,
+                    originalTitle = row.title,
+                    mediaType = mediaType,
+                    isInDrive = false,
+                    year = row.earliestYear,
+                    overview = "",
+                    rating = 0.0,
+                    posterUrl = metahubUrl,
+                    fallbackPosterUrl = cinemetaFallbackPoster,
+                    candidatePosterUrls = candidatePosters,
+                    backdropUrl = "",
+                    genre = "",
+                    castSubtitle = castSubtitle,
+                    imdbId = row.imdbId,
+                    driveMediaItem = null,
+                    parentSeriesItem = null,
+                    episodeId = null,
+                    seasonNumber = null,
+                    episodeNumber = null,
+                    externalSource = "WIKIDATA",
+                    externalId = row.imdbId,
+                    popularity = recencyProxy,
+                    voteCount = 0,
+                    imdbRank = Int.MAX_VALUE,
+                    titleMatchScore = scoreBreakdown.titleMatchScore,
+                    popularityScore = scoreBreakdown.popularityScore,
+                    relevanceScore = scoreBreakdown.relevanceScore
+                )
+            )
+        }
+
+        return mapped.sortedWith(
+            compareByDescending<GlobalSearchResult> { it.relevanceScore }
+                .thenByDescending { it.year.toIntOrNull() ?: 0 }
+                .thenBy { it.title.lowercase() }
+        )
+    }
+
+    private suspend fun queryWikipediaFilmography(
+        personName: String,
+        intent: ParsedSearchIntent
+    ): List<GlobalSearchResult>? {
+        val trimmedName = personName.trim()
+        if (trimmedName.length < 2) return emptyList()
+
+        val displayPersonName = trimmedName
+            .split(Regex("\\s+"))
+            .filter { it.isNotBlank() }
+            .joinToString(" ") { part ->
+                part.replaceFirstChar { ch -> if (ch.isLowerCase()) ch.titlecase() else ch.toString() }
+            }
+            .ifBlank { trimmedName }
+        val slug = displayPersonName.replace(' ', '_')
+        val ua = "Clotube-Desktop/1.0 (https://clotube.app; contact@clotube.app)"
+
+        suspend fun fetchParseHtml(pageTitle: String): String? {
+            val encodedPage = encodeUrlComponent(pageTitle)
+            val endpoint = "https://en.wikipedia.org/w/api.php?action=parse&page=$encodedPage&prop=text&format=json&formatversion=2&redirects=1"
+            val jsonText = executeHttpGet(
+                endpoint = endpoint,
+                userAgent = ua,
+                acceptJson = true
+            ) ?: return null
+            if (jsonText.contains("\"error\"")) return null
+            val root = try {
+                JsonParser.parseString(jsonText).takeIf { it.isJsonObject }?.asJsonObject
+            } catch (_: Exception) {
+                null
+            } ?: return null
+            val html = root.get("parse")?.takeIf { it.isJsonObject }?.asJsonObject
+                ?.let { safeString(it, "text") }.orEmpty()
+            return html.takeIf { it.contains("<table", ignoreCase = true) }
+        }
+
+        val htmlText = fetchParseHtml("${slug}_filmography")
+            ?: fetchParseHtml(slug)
+            ?: return emptyList()
+
+        fun decodeHtmlEntities(raw: String): String = raw
+            .replace("&amp;", "&")
+            .replace("&#38;", "&")
+            .replace("&#39;", "'")
+            .replace("&apos;", "'")
+            .replace("&quot;", "\"")
+            .replace("&#34;", "\"")
+            .replace("&ndash;", "–")
+            .replace("&mdash;", "—")
+            .replace("&nbsp;", " ")
+            .replace("&#160;", " ")
+
+        val htmlTagRegex = Regex("<[^>]+>")
+        val footnoteRegex = Regex("\\[[a-zA-Z0-9\\s]+]")
+        val whitespaceRegex = Regex("\\s+")
+        val rowspanAttrRegex = Regex("rowspan\\s*=\\s*\"?(\\d+)\"?", RegexOption.IGNORE_CASE)
+        val colspanAttrRegex = Regex("colspan\\s*=\\s*\"?(\\d+)\"?", RegexOption.IGNORE_CASE)
+
+        fun cleanWikiText(htmlFragment: String): String = decodeHtmlEntities(
+            htmlFragment
+                .replace(htmlTagRegex, " ")
+                .replace(footnoteRegex, " ")
+        ).replace(whitespaceRegex, " ").trim()
+
+        val headingRegex = Regex("<h([23])[^>]*>(.*?)</h\\1>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+        val tableRegex = Regex("<table\\b[^>]*class=\"[^\"]*wikitable[^\"]*\"[^>]*>(.*?)</table>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+        val rowRegex = Regex("<tr\\b[^>]*>(.*?)</tr>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+        val cellRegex = Regex("<(t[hd])\\b([^>]*)>(.*?)</\\1>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+        val parenNoteRegex = Regex("\\(([^)]*)\\)")
+
+        open class WikiNode(val startIdx: Int)
+        class WikiHeading(startIdx: Int, val text: String) : WikiNode(startIdx)
+        class WikiTable(startIdx: Int, val body: String) : WikiNode(startIdx)
+
+        val nodes = ArrayList<WikiNode>()
+        for (m in headingRegex.findAll(htmlText)) {
+            val hText = cleanWikiText(m.groupValues[2]).replace("[edit]", "").trim().lowercase()
+            if (hText.isNotBlank()) nodes.add(WikiHeading(m.range.first, hText))
+        }
+        for (m in tableRegex.findAll(htmlText)) {
+            nodes.add(WikiTable(m.range.first, m.groupValues[1]))
+        }
+        nodes.sortBy { it.startIdx }
+
+        var activeMediaType: SearchMediaType? = null
+        var ignoreSection = false
+        val results = ArrayList<GlobalSearchResult>()
+        val seenWikiKeys = HashSet<String>()
+
+        for (node in nodes) {
+            if (node is WikiHeading) {
+                val h = node.text
+                when {
+                    h.contains("music video") ||
+                        h.contains("video game") ||
+                        h.contains("theatre") ||
+                        h.contains("theater") ||
+                        h.contains("stage") ||
+                        h.contains("award") ||
+                        h.contains("discography") ||
+                        h.contains("bibliography") ||
+                        h.contains("radio") ||
+                        h.contains("podcast") -> {
+                        ignoreSection = true
+                    }
+                    h.contains("television") || h.contains("series") || h == "tv" || h.startsWith("tv ") -> {
+                        ignoreSection = false
+                        activeMediaType = SearchMediaType.TV_SERIES
+                    }
+                    h.contains("film") || h.contains("movie") -> {
+                        ignoreSection = false
+                        activeMediaType = if (h.contains("filmography") && activeMediaType == null) null else SearchMediaType.MOVIE
+                    }
+                }
+                continue
+            }
+
+            if (ignoreSection || node !is WikiTable) continue
+
+            val rows = rowRegex.findAll(node.body).map { it.groupValues[1] }.toList()
+            if (rows.size < 2) continue
+
+            val headerCells = cellRegex.findAll(rows.first()).toList()
+            if (headerCells.isEmpty()) continue
+
+            var yearColIdx = -1
+            var titleColIdx = -1
+            var roleColIdx = -1
+            var notesColIdx = -1
+            var tableHasTvHints = false
+            var colCursor = 0
+            for (hc in headerCells) {
+                val hText = cleanWikiText(hc.groupValues[3]).lowercase()
+                val colspan = colspanAttrRegex.find(hc.groupValues[2])?.groupValues?.getOrNull(1)?.toIntOrNull()?.coerceAtLeast(1) ?: 1
+                when {
+                    yearColIdx < 0 && hText.contains("year") -> yearColIdx = colCursor
+                    titleColIdx < 0 && (hText.contains("title") || hText == "film" || hText == "series" || hText == "work" || hText == "program") -> {
+                        titleColIdx = colCursor
+                    }
+                    roleColIdx < 0 && hText.contains("role") -> roleColIdx = colCursor
+                    notesColIdx < 0 && hText.contains("note") -> notesColIdx = colCursor
+                }
+                if (hText.contains("network") || hText.contains("channel") || hText.contains("episode")) {
+                    tableHasTvHints = true
+                }
+                colCursor += colspan
+            }
+            if (yearColIdx < 0 || titleColIdx < 0) continue
+
+            val tableMediaType = activeMediaType ?: if (tableHasTvHints) SearchMediaType.TV_SERIES else SearchMediaType.MOVIE
+
+            var activeYear = ""
+            var yearRowspanRemaining = 0
+
+            for (rowIdx in 1 until rows.size) {
+                val cells = cellRegex.findAll(rows[rowIdx]).toList()
+                if (cells.isEmpty()) continue
+
+                val hasYearCellInRow = yearRowspanRemaining <= 0
+                val rowYear: String
+                val effectiveTitleIdx: Int
+                val effectiveRoleIdx: Int
+                val effectiveNotesIdx: Int
+
+                if (hasYearCellInRow) {
+                    val yearCell = cells.getOrNull(yearColIdx)
+                    val yearText = yearCell?.let { cleanWikiText(it.groupValues[3]) }.orEmpty()
+                    val extractedYear = extractFourDigitYear(yearText)
+                    val rowspan = yearCell?.let { rowspanAttrRegex.find(it.groupValues[2])?.groupValues?.getOrNull(1)?.toIntOrNull() } ?: 1
+                    activeYear = extractedYear
+                    yearRowspanRemaining = (rowspan - 1).coerceAtLeast(0)
+                    rowYear = extractedYear
+                    effectiveTitleIdx = titleColIdx
+                    effectiveRoleIdx = roleColIdx
+                    effectiveNotesIdx = notesColIdx
+                } else {
+                    yearRowspanRemaining--
+                    rowYear = activeYear
+                    effectiveTitleIdx = if (titleColIdx > yearColIdx) titleColIdx - 1 else titleColIdx
+                    effectiveRoleIdx = if (roleColIdx > yearColIdx) roleColIdx - 1 else roleColIdx
+                    effectiveNotesIdx = if (notesColIdx > yearColIdx) notesColIdx - 1 else notesColIdx
+                }
+
+                val titleCell = cells.getOrNull(effectiveTitleIdx) ?: continue
+                var rawTitle = cleanWikiText(titleCell.groupValues[3])
+                if (rawTitle.isBlank()) continue
+
+                val titleNormLower = rawTitle.lowercase()
+                if (titleNormLower == "tba" ||
+                    titleNormLower == "tbd" ||
+                    titleNormLower.startsWith("untitled ") ||
+                    titleNormLower == "untitled"
+                ) {
+                    continue
+                }
+
+                val extractedHints = ArrayList<String>(2)
+                for (pm in parenNoteRegex.findAll(rawTitle)) {
+                    val note = pm.groupValues[1].trim()
+                    if (note.equals("voice", ignoreCase = true) ||
+                        note.equals("cameo", ignoreCase = true) ||
+                        note.equals("uncredited", ignoreCase = true) ||
+                        note.contains("voice", ignoreCase = true) ||
+                        note.contains("cameo", ignoreCase = true)
+                    ) {
+                        extractedHints.add(note)
+                    }
+                }
+                if (extractedHints.isNotEmpty()) {
+                    rawTitle = rawTitle.replace(parenNoteRegex) { m ->
+                        val note = m.groupValues[1].trim()
+                        if (note in extractedHints) "" else m.value
+                    }.replace(whitespaceRegex, " ").trim()
+                }
+                rawTitle = rawTitle.removePrefix("\"").removeSuffix("\"").trim()
+                if (rawTitle.isBlank() || rawTitle.equals("TBA", ignoreCase = true)) continue
+
+                if (extractedHints.isEmpty() && effectiveNotesIdx >= 0) {
+                    val notesText = cells.getOrNull(effectiveNotesIdx)?.let { cleanWikiText(it.groupValues[3]) }.orEmpty()
+                    if (notesText.contains("voice", ignoreCase = true)) extractedHints.add("voice")
+                    else if (notesText.contains("cameo", ignoreCase = true)) extractedHints.add("cameo")
+                }
+                val roleHint = extractedHints.firstOrNull().orEmpty().ifBlank {
+                    if (effectiveRoleIdx >= 0) {
+                        val r = cells.getOrNull(effectiveRoleIdx)?.let { cleanWikiText(it.groupValues[3]) }.orEmpty()
+                        if (r.contains("cameo", ignoreCase = true)) "cameo"
+                        else if (r.contains("voice", ignoreCase = true)) "voice"
+                        else ""
+                    } else ""
+                }
+
+                val mediaLabel = if (tableMediaType == SearchMediaType.MOVIE) "Movie" else "Series"
+                val castSubtitle = if (roleHint.isNotBlank()) {
+                    "$displayPersonName • $mediaLabel ($roleHint)"
+                } else {
+                    "$displayPersonName • $mediaLabel"
+                }
+
+                val dedupeKey = "${normalizeDedupeKey(rawTitle)}|${rowYear}|$tableMediaType"
+                if (dedupeKey.startsWith("|") || !seenWikiKeys.add(dedupeKey)) continue
+
+                val canonicalId = "wiki_${tableMediaType.name.lowercase()}_${normalizeText(rawTitle).replace(' ', '_')}_${rowYear.ifBlank { "na" }}"
+                val yearInt = rowYear.toIntOrNull()
+                val recencyProxy = when {
+                    yearInt == null -> 1.0
+                    yearInt >= 2020 -> 14.0
+                    yearInt >= 2010 -> 10.0
+                    yearInt >= 2000 -> 7.0
+                    yearInt >= 1990 -> 4.0
+                    else -> 2.0
+                }
+
+                val scoreBreakdown = computeOnlineRelevanceScore(
+                    query = intent.rawQuery,
+                    title = rawTitle,
+                    originalTitle = rawTitle,
+                    year = rowYear,
+                    posterUrl = "",
+                    candidatePosterUrls = emptyList(),
+                    rating = 0.0,
+                    popularity = recencyProxy,
+                    voteCount = 0,
+                    imdbRank = Int.MAX_VALUE,
+                    castSubtitle = castSubtitle,
+                    imdbId = "",
+                    intent = intent,
+                    genre = "",
+                    mediaType = tableMediaType,
+                    actorMatch = true,
+                    actorBonusOverride = 255
+                )
+
+                results.add(
+                    GlobalSearchResult(
+                        id = canonicalId,
+                        title = rawTitle,
+                        originalTitle = rawTitle,
+                        mediaType = tableMediaType,
+                        isInDrive = false,
+                        year = rowYear,
+                        overview = "",
+                        rating = 0.0,
+                        posterUrl = "",
+                        fallbackPosterUrl = null,
+                        candidatePosterUrls = emptyList(),
+                        backdropUrl = "",
+                        genre = "",
+                        castSubtitle = castSubtitle,
+                        imdbId = "",
+                        driveMediaItem = null,
+                        parentSeriesItem = null,
+                        episodeId = null,
+                        seasonNumber = null,
+                        episodeNumber = null,
+                        externalSource = "WIKIPEDIA",
+                        externalId = canonicalId,
+                        popularity = recencyProxy,
+                        voteCount = 0,
+                        imdbRank = Int.MAX_VALUE,
+                        titleMatchScore = scoreBreakdown.titleMatchScore,
+                        popularityScore = scoreBreakdown.popularityScore,
+                        relevanceScore = scoreBreakdown.relevanceScore
+                    )
+                )
+            }
+        }
+
+        return results.sortedWith(
+            compareByDescending<GlobalSearchResult> { it.relevanceScore }
+                .thenByDescending { it.year.toIntOrNull() ?: 0 }
+                .thenBy { it.title.lowercase() }
+        )
+    }
+
+    private suspend fun queryImdbPersonPage(
+        personImdbId: String,
+        personName: String,
+        intent: ParsedSearchIntent
+    ): List<GlobalSearchResult>? {
+        val cleanPersonId = personImdbId.trim()
+        if (!cleanPersonId.matches(Regex("^nm\\d+$"))) return emptyList()
+
+        val html = executeHttpGet(
+            endpoint = "https://www.imdb.com/name/$cleanPersonId/",
+            userAgent = USER_AGENT_BROWSER,
+            acceptJson = false,
+            acceptLanguage = "en-US,en;q=0.9"
+        ) ?: return null
+
+        val mappedByTt = LinkedHashMap<String, GlobalSearchResult>()
+        val ttIdRegex = Regex("^tt\\d+$")
+        val ttPathRegex = Regex("/title/(tt\\d+)")
+
+        fun addImdbTitleCandidate(
+            ttId: String,
+            title: String,
+            year: String,
+            mediaType: SearchMediaType,
+            rawImageUrl: String
+        ) {
+            if (!ttIdRegex.matches(ttId) || title.isBlank()) return
+            val existing = mappedByTt[ttId]
+            if (existing != null) {
+                if (existing.mediaType == SearchMediaType.TV_SERIES && mediaType == SearchMediaType.MOVIE) {
+                    mappedByTt[ttId] = existing.copy(
+                        mediaType = SearchMediaType.MOVIE,
+                        castSubtitle = "$personName • Movie"
+                    )
+                }
+                return
+            }
+
+            val imdbUx600 = when {
+                rawImageUrl.isBlank() -> ""
+                rawImageUrl.contains("._V1_") -> rawImageUrl.replace(IMDB_IMAGE_RESIZE_REGEX, "._V1_UX600_.jpg")
+                else -> rawImageUrl
+            }
+            val metahubUrl = "https://images.metahub.space/poster/medium/$ttId/img"
+            val candidatePosters = listOfNotNull(
+                imdbUx600.takeIf { it.isNotBlank() },
+                metahubUrl
+            ).distinct()
+            val primaryPoster = candidatePosters.firstOrNull().orEmpty()
+            val fallbackPoster = candidatePosters.getOrNull(1)
+            val castSubtitle = "$personName • ${if (mediaType == SearchMediaType.MOVIE) "Movie" else "Series"}"
+            val yearInt = year.toIntOrNull()
+            val recencyProxy = when {
+                yearInt == null -> 1.0
+                yearInt >= 2020 -> 14.0
+                yearInt >= 2010 -> 10.0
+                yearInt >= 2000 -> 7.0
+                yearInt >= 1990 -> 4.0
+                else -> 2.0
+            }
+
+            val scoreBreakdown = computeOnlineRelevanceScore(
+                query = intent.rawQuery,
+                title = title,
+                originalTitle = title,
+                year = year,
+                posterUrl = primaryPoster,
+                candidatePosterUrls = candidatePosters,
+                rating = 0.0,
+                popularity = recencyProxy,
+                voteCount = 0,
+                imdbRank = Int.MAX_VALUE,
+                castSubtitle = castSubtitle,
+                imdbId = ttId,
+                intent = intent,
+                genre = "",
+                mediaType = mediaType,
+                actorMatch = true,
+                actorBonusOverride = 255
+            )
+
+            mappedByTt[ttId] = GlobalSearchResult(
+                id = ttId,
+                title = title,
+                originalTitle = title,
+                mediaType = mediaType,
+                isInDrive = false,
+                year = year,
+                overview = "",
+                rating = 0.0,
+                posterUrl = primaryPoster,
+                fallbackPosterUrl = fallbackPoster,
+                candidatePosterUrls = candidatePosters,
+                backdropUrl = "",
+                genre = "",
+                castSubtitle = castSubtitle,
+                imdbId = ttId,
+                driveMediaItem = null,
+                parentSeriesItem = null,
+                episodeId = null,
+                seasonNumber = null,
+                episodeNumber = null,
+                externalSource = "IMDB",
+                externalId = ttId,
+                popularity = recencyProxy,
+                voteCount = 0,
+                imdbRank = Int.MAX_VALUE,
+                titleMatchScore = scoreBreakdown.titleMatchScore,
+                popularityScore = scoreBreakdown.popularityScore,
+                relevanceScore = scoreBreakdown.relevanceScore
+            )
+        }
+
+        fun traverseNextDataJson(el: JsonElement?) {
+            if (el == null || el.isJsonNull) return
+            when {
+                el.isJsonArray -> {
+                    val arr = el.asJsonArray
+                    for (i in 0 until arr.size()) traverseNextDataJson(arr.get(i))
+                }
+                el.isJsonObject -> {
+                    val obj = el.asJsonObject
+                    val id = safeString(obj, "id").trim()
+                    if (ttIdRegex.matches(id)) {
+                        val titleText = obj.get("titleText")?.takeIf { it.isJsonObject }?.asJsonObject
+                            ?.let { safeString(it, "text").trim() }
+                            .orEmpty()
+                            .ifBlank {
+                                obj.get("originalTitleText")?.takeIf { it.isJsonObject }?.asJsonObject
+                                    ?.let { safeString(it, "text").trim() }
+                                    .orEmpty()
+                            }
+                        if (titleText.isNotBlank()) {
+                            val titleTypeId = obj.get("titleType")?.takeIf { it.isJsonObject }?.asJsonObject
+                                ?.let { safeString(it, "id").trim() }
+                                .orEmpty()
+                            val mediaType = when (titleTypeId.lowercase()) {
+                                "tvseries", "tvminiseries", "tvspecial" -> SearchMediaType.TV_SERIES
+                                "movie", "tvmovie", "short", "video", "" -> SearchMediaType.MOVIE
+                                else -> null
+                            }
+                            if (mediaType != null) {
+                                val yearInt = obj.get("releaseYear")?.takeIf { it.isJsonObject }?.asJsonObject
+                                    ?.let { safeLong(it, "year") }
+                                val year = if (yearInt != null && yearInt in 1880L..2100L) yearInt.toString() else ""
+                                val imageUrl = obj.get("primaryImage")?.takeIf { it.isJsonObject }?.asJsonObject
+                                    ?.let { safeString(it, "url").trim() }
+                                    .orEmpty()
+                                addImdbTitleCandidate(
+                                    ttId = id,
+                                    title = titleText,
+                                    year = year,
+                                    mediaType = mediaType,
+                                    rawImageUrl = imageUrl
+                                )
+                            }
+                        }
+                    }
+                    for ((_, child) in obj.entrySet()) {
+                        traverseNextDataJson(child)
+                    }
+                }
+            }
+        }
+
+        val nextDataRegex = Regex(
+            "<script[^>]*id=[\"']__NEXT_DATA__[\"'][^>]*>(.*?)</script>",
+            setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)
+        )
+        val nextDataMatch = nextDataRegex.find(html)
+        if (nextDataMatch != null) {
+            val nextJson = nextDataMatch.groupValues[1].trim()
+            val root = try {
+                JsonParser.parseString(nextJson)
+            } catch (_: Exception) {
+                null
+            }
+            traverseNextDataJson(root)
+        }
+
+        if (mappedByTt.isEmpty()) {
+            val ldJsonRegex = Regex(
+                "<script[^>]*type=[\"']application/ld\\+json[\"'][^>]*>(.*?)</script>",
+                setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)
+            )
+            fun traverseLdJson(el: JsonElement?) {
+                if (el == null || el.isJsonNull) return
+                when {
+                    el.isJsonArray -> {
+                        val arr = el.asJsonArray
+                        for (i in 0 until arr.size()) traverseLdJson(arr.get(i))
+                    }
+                    el.isJsonObject -> {
+                        val obj = el.asJsonObject
+                        val urlVal = safeString(obj, "url").ifBlank { safeString(obj, "@id") }
+                        val ttMatch = ttPathRegex.find(urlVal)?.groupValues?.getOrNull(1).orEmpty()
+                        val nameVal = safeString(obj, "name").trim()
+                        if (ttMatch.isNotBlank() && nameVal.isNotBlank()) {
+                            val typeVal = safeString(obj, "@type").lowercase()
+                            val mediaType = if (typeVal.contains("series")) SearchMediaType.TV_SERIES else SearchMediaType.MOVIE
+                            val imageVal = safeString(obj, "image").trim()
+                            val dateVal = extractFourDigitYear(safeString(obj, "datePublished"))
+                            addImdbTitleCandidate(
+                                ttId = ttMatch,
+                                title = nameVal,
+                                year = dateVal,
+                                mediaType = mediaType,
+                                rawImageUrl = imageVal
+                            )
+                        }
+                        for ((_, child) in obj.entrySet()) traverseLdJson(child)
+                    }
+                }
+            }
+            for (ldMatch in ldJsonRegex.findAll(html)) {
+                val ldRoot = try {
+                    JsonParser.parseString(ldMatch.groupValues[1].trim())
+                } catch (_: Exception) {
+                    null
+                }
+                traverseLdJson(ldRoot)
+            }
+        }
+
+        return mappedByTt.values.sortedWith(
+            compareByDescending<GlobalSearchResult> { it.relevanceScore }
+                .thenByDescending { it.year.toIntOrNull() ?: 0 }
+                .thenBy { it.title.lowercase() }
+        )
+    }
+
+    private suspend fun queryTvMazeActorCredits(
+        personQuery: String,
+        intent: ParsedSearchIntent
+    ): List<GlobalSearchResult>? {
+        val trimmedPerson = personQuery.trim()
+        if (trimmedPerson.length < 2) return emptyList()
+
+        val encoded = URLEncoder.encode(trimmedPerson, Charsets.UTF_8.name())
+        val searchJson = executeHttpGet(
+            endpoint = "https://api.tvmaze.com/search/people?q=$encoded",
+            userAgent = USER_AGENT_DESKTOP,
+            acceptJson = true
+        ) ?: return null
+
+        val searchArray = try {
+            JsonParser.parseString(searchJson).takeIf { it.isJsonArray }?.asJsonArray
+        } catch (_: Exception) {
+            null
+        } ?: return null
+
+        if (searchArray.size() == 0) return emptyList()
+
+        val qNorm = normalizeFranchiseText(trimmedPerson)
+        val qTokens = significantQueryTokens(qNorm)
+        if (qTokens.isEmpty()) return emptyList()
+
+        var bestPersonId = -1L
+        var bestPersonName = ""
+        var bestMatchScore = Double.NEGATIVE_INFINITY
+
+        for (i in 0 until searchArray.size().coerceAtMost(8)) {
+            val entry = searchArray.get(i)?.takeIf { it.isJsonObject }?.asJsonObject ?: continue
+            val personObj = entry.get("person")?.takeIf { it.isJsonObject }?.asJsonObject ?: continue
+            val pid = safeLong(personObj, "id") ?: continue
+            if (pid <= 0L) continue
+            val pName = safeString(personObj, "name").trim()
+            if (pName.isBlank()) continue
+
+            val pNorm = normalizeFranchiseText(pName)
+            val pTokens = tokenize(pNorm)
+            val nameMatches = when {
+                pNorm == qNorm -> true
+                qTokens.all { qt -> pTokens.any { pt -> pt == qt || (qt.length >= 4 && pt.startsWith(qt)) } } -> true
+                qTokens.size == 1 && qNorm.length >= 4 && pNorm.contains(qNorm) -> true
+                else -> false
+            }
+            if (!nameMatches) continue
+
+            val apiScore = safeDouble(entry, "score").coerceAtLeast(0.0)
+            val quality = when {
+                pNorm == qNorm -> 1000.0
+                qTokens.all { it in pTokens } -> 500.0
+                else -> 100.0
+            } + apiScore
+
+            if (quality > bestMatchScore) {
+                bestMatchScore = quality
+                bestPersonId = pid
+                bestPersonName = pName
+            }
+        }
+
+        if (bestPersonId <= 0L || bestPersonName.isBlank()) return emptyList()
+
+        val creditsJson = executeHttpGet(
+            endpoint = "https://api.tvmaze.com/people/$bestPersonId/castcredits?embed=show",
+            userAgent = USER_AGENT_DESKTOP,
+            acceptJson = true
+        ) ?: return null
+
+        val creditsArray = try {
+            JsonParser.parseString(creditsJson).takeIf { it.isJsonArray }?.asJsonArray
+        } catch (_: Exception) {
+            null
+        } ?: return null
+
+        val seenShowKeys = HashSet<String>()
+        val mapped = ArrayList<GlobalSearchResult>(creditsArray.size())
+        val htmlTagRegex = Regex("<[^>]+>")
+        val whitespaceRegex = Regex("\\s+")
+
+        for (i in 0 until creditsArray.size()) {
+            val creditObj = creditsArray.get(i)?.takeIf { it.isJsonObject }?.asJsonObject ?: continue
+            val showObj = creditObj.get("_embedded")?.takeIf { it.isJsonObject }?.asJsonObject
+                ?.get("show")?.takeIf { it.isJsonObject }?.asJsonObject ?: continue
+
+            val showId = safeLong(showObj, "id") ?: continue
+            val title = safeString(showObj, "name").trim()
+            if (title.isBlank()) continue
+
+            val imdbId = showObj.get("externals")?.takeIf { it.isJsonObject }?.asJsonObject
+                ?.let { safeString(it, "imdb").trim() }.orEmpty()
+                .takeIf { it.startsWith("tt") }.orEmpty()
+
+            val dedupeKey = if (imdbId.isNotBlank()) imdbId else "tvmaze_$showId"
+            if (!seenShowKeys.add(dedupeKey)) continue
+
+            val year = extractFourDigitYear(safeString(showObj, "premiered").take(4))
+            val imageObj = showObj.get("image")?.takeIf { it.isJsonObject }?.asJsonObject
+            val originalImage = if (imageObj != null) safeString(imageObj, "original").trim() else ""
+            val mediumImage = if (imageObj != null) safeString(imageObj, "medium").trim() else ""
+            val metahubUrl = if (imdbId.isNotBlank()) "https://images.metahub.space/poster/medium/$imdbId/img" else ""
+            val candidatePosters = listOfNotNull(
+                metahubUrl.takeIf { it.isNotBlank() },
+                originalImage.takeIf { it.isNotBlank() },
+                mediumImage.takeIf { it.isNotBlank() }
+            ).distinct()
+            val primaryPoster = candidatePosters.firstOrNull().orEmpty()
+            val fallbackPoster = candidatePosters.getOrNull(1)
+
+            val genre = extractStringArrayGenres(showObj)
+            val rating = showObj.get("rating")?.takeIf { it.isJsonObject }?.asJsonObject
+                ?.let { safeDouble(it, "average") } ?: 0.0
+            val overview = safeString(showObj, "summary")
+                .replace(htmlTagRegex, " ")
+                .replace(whitespaceRegex, " ")
+                .trim()
+            val canonicalId = imdbId.ifBlank { "tvmaze_show_$showId" }
+            val castSubtitle = "$bestPersonName • TV Series"
+
+            val scoreBreakdown = computeOnlineRelevanceScore(
+                query = intent.rawQuery,
+                title = title,
+                originalTitle = title,
+                year = year,
+                posterUrl = primaryPoster,
+                candidatePosterUrls = candidatePosters,
+                rating = rating,
+                popularity = if (rating > 0.0) rating * 2.0 else 4.0,
+                voteCount = 0,
+                imdbRank = Int.MAX_VALUE,
+                castSubtitle = castSubtitle,
+                imdbId = imdbId,
+                intent = intent,
+                genre = genre,
+                mediaType = SearchMediaType.TV_SERIES,
+                actorMatch = true,
+                actorBonusOverride = 240
+            )
+
+            mapped.add(
+                GlobalSearchResult(
+                    id = canonicalId,
+                    title = title,
+                    originalTitle = title,
+                    mediaType = SearchMediaType.TV_SERIES,
+                    isInDrive = false,
+                    year = year,
+                    overview = overview,
+                    rating = rating,
+                    posterUrl = primaryPoster,
+                    fallbackPosterUrl = fallbackPoster,
+                    candidatePosterUrls = candidatePosters,
+                    backdropUrl = originalImage,
+                    genre = genre,
+                    castSubtitle = castSubtitle,
+                    imdbId = imdbId,
+                    driveMediaItem = null,
+                    parentSeriesItem = null,
+                    episodeId = null,
+                    seasonNumber = null,
+                    episodeNumber = null,
+                    externalSource = "TVMAZE",
+                    externalId = canonicalId,
+                    popularity = if (rating > 0.0) rating * 2.0 else 4.0,
+                    voteCount = 0,
+                    imdbRank = Int.MAX_VALUE,
+                    titleMatchScore = scoreBreakdown.titleMatchScore,
+                    popularityScore = scoreBreakdown.popularityScore,
+                    relevanceScore = scoreBreakdown.relevanceScore
+                )
+            )
+        }
+
+        return mapped.sortedWith(
+            compareByDescending<GlobalSearchResult> { it.relevanceScore }
+                .thenByDescending { it.rating }
+                .thenBy { it.title.lowercase() }
+        )
+    }
+
+    private suspend fun hydrateActorResultsWithCinemetaMeta(
+        merged: List<GlobalSearchResult>,
+        intent: ParsedSearchIntent
+    ): List<GlobalSearchResult> = supervisorScope {
+        val targetIndices = merged.indices.filter { idx ->
+            val item = merged[idx]
+            item.imdbId.startsWith("tt") && (item.rating <= 0.0 || item.genre.isBlank() || item.posterUrl.isBlank())
+        }.take(25)
+
+        if (targetIndices.isEmpty()) return@supervisorScope merged
+
+        val hydratedByIndex = targetIndices.map { idx ->
+            idx to async(Dispatchers.IO) {
+                val item = merged[idx]
+                withTimeoutOrNull(3000L) {
+                    val catalogType = if (item.mediaType == SearchMediaType.TV_SERIES) "series" else "movie"
+                    val jsonText = executeHttpGet(
+                        endpoint = "https://v3-cinemeta.strem.io/meta/$catalogType/${item.imdbId}.json",
+                        userAgent = USER_AGENT_DESKTOP,
+                        acceptJson = true
+                    ) ?: return@withTimeoutOrNull null
+
+                    val meta = try {
+                        JsonParser.parseString(jsonText).takeIf { it.isJsonObject }?.asJsonObject
+                            ?.get("meta")?.takeIf { it.isJsonObject }?.asJsonObject
+                    } catch (_: Exception) {
+                        null
+                    } ?: return@withTimeoutOrNull null
+
+                    val metaRating = safeDouble(meta, "imdbRating")
+                    val resolvedRating = if (item.rating > 0.0) item.rating else metaRating
+                    val metaGenre = extractStringArrayGenres(meta)
+                    val resolvedGenre = item.genre.ifBlank { metaGenre }
+                    val metaPoster = safeString(meta, "poster").trim()
+                    val metaBackdrop = safeString(meta, "background").trim()
+                    val metaOverview = safeString(meta, "description").trim()
+                    val metaYear = extractFourDigitYear(
+                        safeString(meta, "releaseInfo").ifBlank { safeString(meta, "year") }
+                    )
+                    val resolvedYear = item.year.ifBlank { metaYear }
+
+                    val updatedPosters = buildList {
+                        if (metaPoster.isNotBlank() && item.posterUrl.contains("images.metahub.space", ignoreCase = true)) {
+                            add(item.posterUrl)
+                            add(metaPoster)
+                        } else {
+                            if (metaPoster.isNotBlank()) add(metaPoster)
+                            if (item.posterUrl.isNotBlank()) add(item.posterUrl)
+                        }
+                        for (p in item.candidatePosterUrls) {
+                            if (p.isNotBlank()) add(p)
+                        }
+                    }.distinct()
+                    val primaryPoster = updatedPosters.firstOrNull().orEmpty()
+                    val fallbackPoster = updatedPosters.getOrNull(1)
+
+                    val wasActorHit = (intent.coreSubjectQuery.length >= 2 &&
+                        item.castSubtitle.isNotBlank() &&
+                        matchesSubjectInCast(intent.coreSubjectQuery, item.castSubtitle)) ||
+                        item.castSubtitle.contains(" • ")
+                    val bonusOverride = when {
+                        item.externalSource.equals("WIKIDATA", ignoreCase = true) -> 260
+                        item.externalSource.equals("WIKIPEDIA", ignoreCase = true) -> 255
+                        item.externalSource.equals("IMDB", ignoreCase = true) -> 255
+                        item.externalSource.equals("ITUNES", ignoreCase = true) -> 245
+                        else -> 240
+                    }
+                    val scoreBreakdown = computeOnlineRelevanceScore(
+                        query = intent.rawQuery,
+                        title = item.title,
+                        originalTitle = item.originalTitle,
+                        year = resolvedYear,
+                        posterUrl = primaryPoster,
+                        candidatePosterUrls = updatedPosters,
+                        rating = resolvedRating,
+                        popularity = item.popularity,
+                        voteCount = item.voteCount,
+                        imdbRank = item.imdbRank,
+                        castSubtitle = item.castSubtitle,
+                        imdbId = item.imdbId,
+                        intent = intent,
+                        genre = resolvedGenre,
+                        mediaType = item.mediaType,
+                        actorMatch = wasActorHit,
+                        actorBonusOverride = bonusOverride
+                    )
+
+                    item.copy(
+                        year = resolvedYear,
+                        overview = item.overview.ifBlank { metaOverview },
+                        rating = resolvedRating,
+                        posterUrl = primaryPoster,
+                        fallbackPosterUrl = fallbackPoster,
+                        candidatePosterUrls = updatedPosters,
+                        backdropUrl = item.backdropUrl.ifBlank { metaBackdrop },
+                        genre = resolvedGenre,
+                        titleMatchScore = scoreBreakdown.titleMatchScore,
+                        popularityScore = scoreBreakdown.popularityScore,
+                        relevanceScore = scoreBreakdown.relevanceScore
+                    )
+                }
+            }
+        }.associate { (idx, deferred) ->
+            idx to runCatching { deferred.await() }.getOrNull()
+        }
+
+        merged.mapIndexed { idx, item ->
+            hydratedByIndex[idx] ?: item
+        }.sortedWith(
+            compareByDescending<GlobalSearchResult> { it.relevanceScore }
+                .thenByDescending { it.voteCount }
+                .thenByDescending { it.popularity }
+                .thenByDescending { it.rating }
+                .thenBy { it.title.lowercase() }
+        )
+    }
+
     private fun collectProviderIds(res: GlobalSearchResult): LinkedHashSet<String> {
         val ids = LinkedHashSet<String>()
         if (res.externalSource.equals("ITUNES_SEASON", ignoreCase = true)) {
@@ -2698,6 +4835,9 @@ object DesktopGlobalSearchEngine {
         tmdbHits: List<GlobalSearchResult>,
         cinemetaHits: List<GlobalSearchResult>,
         itunesHits: List<GlobalSearchResult>,
+        wikidataHits: List<GlobalSearchResult> = emptyList(),
+        wikipediaHits: List<GlobalSearchResult> = emptyList(),
+        tvMazeHits: List<GlobalSearchResult> = emptyList(),
         intent: ParsedSearchIntent? = null
     ): List<GlobalSearchResult> {
         fun isActorHit(item: GlobalSearchResult): Boolean {
@@ -2706,7 +4846,22 @@ object DesktopGlobalSearchEngine {
                     return true
                 }
             }
-            return item.castSubtitle.contains(" • as ") || item.castSubtitle.contains(" • Director")
+            return item.castSubtitle.contains(" • as ") ||
+                item.castSubtitle.contains(" • Director") ||
+                item.castSubtitle.contains(" • Movie") ||
+                item.castSubtitle.contains(" • Series") ||
+                item.castSubtitle.contains(" • TV Series") ||
+                item.externalSource.equals("WIKIDATA", ignoreCase = true) ||
+                item.externalSource.equals("WIKIPEDIA", ignoreCase = true) ||
+                item.externalSource.equals("TVMAZE", ignoreCase = true)
+        }
+
+        fun actorBonusFor(item: GlobalSearchResult): Int = when {
+            item.externalSource.equals("WIKIDATA", ignoreCase = true) -> 260
+            item.externalSource.equals("WIKIPEDIA", ignoreCase = true) -> 255
+            item.externalSource.equals("IMDB", ignoreCase = true) && isActorHit(item) -> 255
+            item.externalSource.equals("ITUNES", ignoreCase = true) && isActorHit(item) -> 245
+            else -> 240
         }
 
         data class MergedBucket(
@@ -2720,7 +4875,8 @@ object DesktopGlobalSearchEngine {
             var itunesPosterUrl: String = "",
             val otherPosterUrls: LinkedHashSet<String> = linkedSetOf(),
             val providerIds: LinkedHashSet<String> = collectProviderIds(primary),
-            var actorMatch: Boolean = isActorHit(primary)
+            var actorMatch: Boolean = isActorHit(primary),
+            var actorBonus: Int = if (isActorHit(primary)) actorBonusFor(primary) else 240
         )
 
         fun captureCandidatePosters(bucket: MergedBucket, candidate: GlobalSearchResult) {
@@ -2835,7 +4991,7 @@ object DesktopGlobalSearchEngine {
         fun providerTitlePriority(source: String): Int = when (source.uppercase()) {
             "IMDB" -> 4
             "TMDB" -> 3
-            "CINEMETA" -> 2
+            "CINEMETA", "WIKIDATA", "WIKIPEDIA", "TVMAZE" -> 2
             "ITUNES" -> 1
             else -> 0
         }
@@ -2892,6 +5048,7 @@ object DesktopGlobalSearchEngine {
 
             if (isActorHit(candidate)) {
                 bucket.actorMatch = true
+                bucket.actorBonus = maxOf(bucket.actorBonus, actorBonusFor(candidate))
             }
             val resolvedCastSubtitle = when {
                 base.castSubtitle.isBlank() -> candidate.castSubtitle
@@ -2899,9 +5056,20 @@ object DesktopGlobalSearchEngine {
                 else -> base.castSubtitle
             }
 
+            val resolvedMediaType = when {
+                base.mediaType == SearchMediaType.MOVIE -> SearchMediaType.MOVIE
+                candidate.mediaType == SearchMediaType.MOVIE &&
+                    base.imdbId.startsWith("tt") &&
+                    base.imdbId.equals(candidate.imdbId, ignoreCase = true) &&
+                    !base.externalSource.equals("IMDB", ignoreCase = true) &&
+                    !base.externalSource.equals("TMDB", ignoreCase = true) -> SearchMediaType.MOVIE
+                else -> base.mediaType
+            }
+
             bucket.primary = base.copy(
                 title = resolvedTitle,
                 originalTitle = resolvedOriginalTitle,
+                mediaType = resolvedMediaType,
                 year = resolvedYear,
                 overview = base.overview.ifBlank { candidate.overview },
                 rating = resolvedRating,
@@ -2921,13 +5089,17 @@ object DesktopGlobalSearchEngine {
             candidate: GlobalSearchResult,
             batchTitleYearCounts: Map<Triple<String, String, SearchMediaType>, Int>
         ): MergedBucket? {
-            // Rule A: Exact imdbId + mediaType
+            // Rule A: Exact imdbId (never split the same tt... entry across providers due to Movie vs Series disagreement)
             if (candidate.imdbId.startsWith("tt")) {
-                val idMatch = buckets.firstOrNull {
+                val exactIdAndType = buckets.firstOrNull {
                     it.primary.mediaType == candidate.mediaType &&
                         it.primary.imdbId.equals(candidate.imdbId, ignoreCase = true)
                 }
-                if (idMatch != null) return idMatch
+                if (exactIdAndType != null) return exactIdAndType
+                val idOnlyMatch = buckets.firstOrNull {
+                    it.primary.imdbId.equals(candidate.imdbId, ignoreCase = true)
+                }
+                if (idOnlyMatch != null) return idOnlyMatch
             }
             // Rule B: Exact tmdbId + mediaType
             if (candidate.externalSource.equals("TMDB", ignoreCase = true) && candidate.externalId.isNotBlank()) {
@@ -2976,13 +5148,22 @@ object DesktopGlobalSearchEngine {
         // 1. Seed with IMDb (tt... ID, castSubtitle, imdbRank, IMDb posters)
         mergeBatch(imdbHits, allowNewBuckets = true)
 
-        // 2. Merge TMDB (Movie p1+p2, TV, Collection parts)
+        // 2. Merge TMDB (Movie p1+p2, TV, Collection parts, combined_credits)
         mergeBatch(tmdbHits, allowNewBuckets = true)
 
-        // 3. Merge Cinemeta (Movie + Series catalogs up to 40 each)
+        // 3. Merge Wikidata SPARQL filmography (by IMDb nm... ID)
+        mergeBatch(wikidataHits, allowNewBuckets = true)
+
+        // 4. Merge Wikipedia official filmography tables
+        mergeBatch(wikipediaHits, allowNewBuckets = true)
+
+        // 5. Merge Cinemeta (Movie + Series catalogs up to 40 each)
         mergeBatch(cinemetaHits, allowNewBuckets = true)
 
-        // 4. Merge iTunes Movie catalog
+        // 6. Merge TVMaze actor cast credits (TV Series)
+        mergeBatch(tvMazeHits, allowNewBuckets = true)
+
+        // 7. Merge iTunes Movie catalog (title + actorTerm)
         val eligibleItunesHits = if (buckets.isEmpty()) {
             itunesHits
         } else {
@@ -3032,7 +5213,8 @@ object DesktopGlobalSearchEngine {
                 intent = intent,
                 genre = base.genre,
                 mediaType = base.mediaType,
-                actorMatch = bucket.actorMatch
+                actorMatch = bucket.actorMatch,
+                actorBonusOverride = bucket.actorBonus
             )
 
             base.copy(
@@ -3075,7 +5257,8 @@ object DesktopGlobalSearchEngine {
         intent: ParsedSearchIntent? = null,
         genre: String = "",
         mediaType: SearchMediaType? = null,
-        actorMatch: Boolean = false
+        actorMatch: Boolean = false,
+        actorBonusOverride: Int = 240
     ): OnlineScoreBreakdown {
         val effectiveQuery = if (intent != null && !intent.isPureGenreQuery && intent.cleanedEntityQuery.isNotBlank()) {
             intent.cleanedEntityQuery
@@ -3126,7 +5309,7 @@ object DesktopGlobalSearchEngine {
                 matchesSubjectInCast(intent.coreSubjectQuery, castSubtitle)
             )
         val castBonus = when {
-            isActorMatched -> 240
+            isActorMatched -> actorBonusOverride.coerceIn(240, 260)
             titleScore == 0 && origTitleScore == 0 && castSubtitle.isNotBlank() &&
                 matchesCastTokens(qSigTokens, qNorm, castSubtitle) -> 90
             else -> 0
@@ -3433,13 +5616,17 @@ object DesktopGlobalSearchEngine {
     private suspend fun executeHttpGet(
         endpoint: String,
         userAgent: String,
-        acceptJson: Boolean
-    ): String? = executeHttpGetWithStatus(endpoint, userAgent, acceptJson).body
+        acceptJson: Boolean,
+        acceptHeader: String? = null,
+        acceptLanguage: String? = null
+    ): String? = executeHttpGetWithStatus(endpoint, userAgent, acceptJson, acceptHeader, acceptLanguage).body
 
     private suspend fun executeHttpGetWithStatus(
         endpoint: String,
         userAgent: String,
-        acceptJson: Boolean
+        acceptJson: Boolean,
+        acceptHeader: String? = null,
+        acceptLanguage: String? = null
     ): HttpGetResponse = suspendCancellableCoroutine { cont ->
         val connRef = AtomicReference<HttpURLConnection?>(null)
         val taskRef = AtomicReference<FutureTask<Unit>?>(null)
@@ -3453,8 +5640,13 @@ object DesktopGlobalSearchEngine {
                     readTimeout = HTTP_READ_TIMEOUT_MS
                     instanceFollowRedirects = true
                     setRequestProperty("User-Agent", userAgent)
-                    if (acceptJson) {
+                    if (acceptHeader != null) {
+                        setRequestProperty("Accept", acceptHeader)
+                    } else if (acceptJson) {
                         setRequestProperty("Accept", "application/json")
+                    }
+                    if (!acceptLanguage.isNullOrBlank()) {
+                        setRequestProperty("Accept-Language", acceptLanguage)
                     }
                 }
                 connRef.set(connection)

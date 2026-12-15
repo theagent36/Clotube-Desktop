@@ -2,6 +2,8 @@ package com.clotube.desktop.ui.screens
 
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.VisibilityThreshold
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -28,15 +30,20 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowLeft
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
-import androidx.compose.material.icons.rounded.Explore
 import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.LiveTv
 import androidx.compose.material.icons.rounded.LocalFireDepartment
@@ -50,10 +57,13 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -64,10 +74,14 @@ import androidx.compose.ui.input.pointer.PointerIcon
 import androidx.compose.ui.input.pointer.pointerHoverIcon
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.clotube.desktop.data.DesktopDriveCatalogMatcher
 import com.clotube.desktop.data.DesktopGlobalSearchEngine
+import com.clotube.desktop.data.DesktopWatchHistoryManager
+import com.clotube.desktop.data.DesktopWatchlistManager
+import com.clotube.desktop.data.WatchlistStatus
 import com.clotube.desktop.model.DesktopMediaItem
 import com.clotube.desktop.model.GlobalSearchResult
 import com.clotube.desktop.model.SearchMediaType
@@ -94,6 +108,11 @@ private val DiscoverGenres = listOf(
     "Documentary"
 )
 
+private enum class DiscoverSubPage(val title: String) {
+    TRENDING_MOVIES("Trending Movies"),
+    POPULAR_SERIES("Popular Series")
+}
+
 @Composable
 fun DesktopDiscoverScreen(
     searchQuery: String,
@@ -106,30 +125,54 @@ fun DesktopDiscoverScreen(
     onOpenDriveSeries: (DesktopMediaItem, String?) -> Unit,
     onTrailerFullscreenChanged: (Boolean) -> Unit = {},
     onDetailOrTrailerActiveChanged: (Boolean) -> Unit = {},
+    selectedDetailResult: GlobalSearchResult? = null,
+    onOpenDetail: ((GlobalSearchResult) -> Unit)? = null,
+    onCloseDetail: (() -> Unit)? = null,
+    onNavigateToWatchlist: (WatchlistScrollTarget) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val cleanQuery = searchQuery.trim()
     val isSearchMode = cleanQuery.length >= 2
 
+    val watchlistRevision = DesktopWatchlistManager.watchlistRevision.intValue
+    val historyRevision = DesktopWatchHistoryManager.historyRevision.intValue
     val isOnline by DesktopNetworkMonitor.isOnline.collectAsState()
 
     var selectedGenre by remember { mutableStateOf("All") }
-    var selectedDetailResult by remember { mutableStateOf<GlobalSearchResult?>(null) }
-    var retainedDetailResult by remember { mutableStateOf<GlobalSearchResult?>(null) }
+    var activeSubPage by remember(userEmail) { mutableStateOf<DiscoverSubPage?>(null) }
+    var internalDetailResult by remember { mutableStateOf<GlobalSearchResult?>(null) }
+    val activeDetailResult = if (onOpenDetail != null) selectedDetailResult else internalDetailResult
+    val openDetail: (GlobalSearchResult) -> Unit = { item ->
+        if (onOpenDetail != null) onOpenDetail(item) else internalDetailResult = item
+    }
+    val closeDetail: () -> Unit = {
+        if (onCloseDetail != null) onCloseDetail() else internalDetailResult = null
+    }
+    var retainedDetailResult by remember { mutableStateOf(activeDetailResult) }
     var isTrailerFullscreen by remember { mutableStateOf(false) }
     val posterTransitionState = LocalPosterTransitionState.current
 
-    LaunchedEffect(cleanQuery) {
-        selectedDetailResult = null
+    LaunchedEffect(isSearchMode) {
+        if (isSearchMode) {
+            activeSubPage = null
+        }
     }
 
-    LaunchedEffect(selectedDetailResult) {
-        if (selectedDetailResult != null) {
-            retainedDetailResult = selectedDetailResult
+    var previousCleanQuery by remember { mutableStateOf(cleanQuery) }
+    LaunchedEffect(cleanQuery) {
+        if (cleanQuery != previousCleanQuery) {
+            previousCleanQuery = cleanQuery
+            closeDetail()
+        }
+    }
+
+    LaunchedEffect(activeDetailResult) {
+        if (activeDetailResult != null) {
+            retainedDetailResult = activeDetailResult
         } else {
             isTrailerFullscreen = false
         }
-        onDetailOrTrailerActiveChanged(selectedDetailResult != null)
+        onDetailOrTrailerActiveChanged(activeDetailResult != null)
     }
 
     LaunchedEffect(isTrailerFullscreen) {
@@ -143,12 +186,26 @@ fun DesktopDiscoverScreen(
         }
     }
 
-    // Build local Drive browse models once per library/profile change
-    val driveBrowseItems = remember(userEmail, movies, series) {
+    // Build local Drive browse models once per library/profile/watchlist/history change
+    val allDriveBrowseItems = remember(userEmail, movies, series) {
         DesktopGlobalSearchEngine.buildDriveBrowseResults(
             userEmail = userEmail,
             movies = movies,
             series = series
+        )
+    }
+
+    val browseMovies = remember(userEmail, movies, watchlistRevision, historyRevision) {
+        movies.filter { !isMediaItemInActiveWatchlist(userEmail, it) }
+    }
+    val browseSeries = remember(userEmail, series, watchlistRevision, historyRevision) {
+        series.filter { !isMediaItemInActiveWatchlist(userEmail, it) }
+    }
+    val driveBrowseItems = remember(userEmail, browseMovies, browseSeries) {
+        DesktopGlobalSearchEngine.buildDriveBrowseResults(
+            userEmail = userEmail,
+            movies = browseMovies,
+            series = browseSeries
         )
     }
 
@@ -177,12 +234,13 @@ fun DesktopDiscoverScreen(
         }
     }
 
-    val driveFilteredByGenre = remember(driveBrowseItems, selectedGenre) {
-        if (selectedGenre == "All") {
+    val driveFilteredByGenre = remember(driveBrowseItems, selectedGenre, userEmail, watchlistRevision, historyRevision) {
+        val genreFiltered = if (selectedGenre == "All") {
             driveBrowseItems
         } else {
             driveBrowseItems.filter { it.genre.contains(selectedGenre, ignoreCase = true) }
         }
+        genreFiltered.filter { !isSearchResultInActiveWatchlist(userEmail, it) }
     }
 
     val driveMoviesFallback = remember(driveFilteredByGenre) {
@@ -195,12 +253,19 @@ fun DesktopDiscoverScreen(
     }
 
     // Merge & enrich online Trending Now with local Drive matches via DesktopDriveCatalogMatcher
-    val trendingNowItems = remember(discoverFeeds.trendingNow, driveBrowseItems, driveMoviesFallback) {
+    val trendingNowItems = remember(
+        discoverFeeds.trendingNow,
+        allDriveBrowseItems,
+        driveMoviesFallback,
+        userEmail,
+        watchlistRevision,
+        historyRevision
+    ) {
         val online = discoverFeeds.trendingNow
-        if (online.isEmpty()) {
+        val merged = if (online.isEmpty()) {
             driveMoviesFallback
         } else {
-            val matchedLocal = driveBrowseItems.filter { local ->
+            val matchedLocal = allDriveBrowseItems.filter { local ->
                 online.any { candidate -> DesktopDriveCatalogMatcher.matchesDriveItem(local, candidate) }
             }
             DesktopDriveCatalogMatcher.mergeAndDeduplicate(
@@ -208,15 +273,23 @@ fun DesktopDiscoverScreen(
                 onlineResults = online
             )
         }
+        merged.filter { !isSearchResultInActiveWatchlist(userEmail, it) }
     }
 
     // Merge & enrich online Popular Series with local Drive series via DesktopDriveCatalogMatcher
-    val popularSeriesItems = remember(discoverFeeds.popularSeries, driveBrowseItems, driveSeriesFallback) {
+    val popularSeriesItems = remember(
+        discoverFeeds.popularSeries,
+        allDriveBrowseItems,
+        driveSeriesFallback,
+        userEmail,
+        watchlistRevision,
+        historyRevision
+    ) {
         val online = discoverFeeds.popularSeries
-        if (online.isEmpty()) {
+        val merged = if (online.isEmpty()) {
             driveSeriesFallback
         } else {
-            val driveSeriesOnly = driveBrowseItems.filter { it.isSeries }
+            val driveSeriesOnly = allDriveBrowseItems.filter { it.isSeries }
             val matchedLocal = driveSeriesOnly.filter { local ->
                 online.any { candidate -> DesktopDriveCatalogMatcher.matchesDriveItem(local, candidate) }
             }
@@ -225,11 +298,18 @@ fun DesktopDiscoverScreen(
                 onlineResults = online
             )
         }
+        merged.filter { !isSearchResultInActiveWatchlist(userEmail, it) }
     }
 
     // Enrich "In Your Drive" items with matched online metadata/posters/ratings when available
-    val inYourDriveItems = remember(driveFilteredByGenre, discoverFeeds) {
-        if (driveFilteredByGenre.isEmpty()) {
+    val inYourDriveItems = remember(
+        driveFilteredByGenre,
+        discoverFeeds,
+        userEmail,
+        watchlistRevision,
+        historyRevision
+    ) {
+        val merged = if (driveFilteredByGenre.isEmpty()) {
             emptyList()
         } else {
             val onlinePool = discoverFeeds.trendingNow + discoverFeeds.popularSeries
@@ -242,6 +322,7 @@ fun DesktopDiscoverScreen(
                 ).filter { it.isInDrive }
             }
         }
+        merged.filter { !isSearchResultInActiveWatchlist(userEmail, it) }
     }
 
     Box(
@@ -258,9 +339,28 @@ fun DesktopDiscoverScreen(
                 movies = movies,
                 series = series,
                 onOpenDriveSeries = onOpenDriveSeries,
-                onSelectResultForDetail = { item -> selectedDetailResult = item },
+                onSelectResultForDetail = { item -> openDetail(item) },
                 onDismiss = onClearSearch,
                 modifier = Modifier.fillMaxSize()
+            )
+        } else if (activeSubPage != null) {
+            val currentSubPage = activeSubPage!!
+            DiscoverExpandedSubPageView(
+                subPage = currentSubPage,
+                selectedGenre = selectedGenre,
+                onSelectGenre = { selectedGenre = it },
+                allDriveBrowseItems = allDriveBrowseItems,
+                driveFallbackItems = when (currentSubPage) {
+                    DiscoverSubPage.TRENDING_MOVIES -> driveMoviesFallback
+                    DiscoverSubPage.POPULAR_SERIES -> driveSeriesFallback
+                },
+                isOnline = isOnline,
+                userEmail = userEmail,
+                accessToken = accessToken,
+                watchlistRevision = watchlistRevision,
+                historyRevision = historyRevision,
+                onBackToDiscover = { activeSubPage = null },
+                onCardClick = { item -> openDetail(item) }
             )
         } else {
             // Browse Mode: Recent Searches chips + Genre capsules + 2:3 Portrait Shelves & Grid
@@ -368,84 +468,57 @@ fun DesktopDiscoverScreen(
                     }
 
                     // Shelf 1: Trending Now
-                    item(key = "discover_trending_shelf") {
-                        DiscoverPosterShelfSection(
-                            title = "Trending Now",
-                            icon = Icons.Rounded.LocalFireDepartment,
-                            iconTint = ClotubeStudioTokens.CinemaCobalt,
-                            items = trendingNowItems,
-                            isLoading = isFetchingFeeds && discoverFeeds.trendingNow.isEmpty(),
-                            emptyMessage = "No trending titles found for $selectedGenre",
-                            userEmail = userEmail,
-                            accessToken = accessToken,
-                            onCardClick = { item ->
-                                selectedDetailResult = item
-                            }
-                        )
+                    if (trendingNowItems.isNotEmpty() || (isFetchingFeeds && discoverFeeds.trendingNow.isEmpty())) {
+                        item(key = "discover_trending_shelf") {
+                            DiscoverPosterShelfSection(
+                                title = "Trending Now",
+                                icon = Icons.Rounded.LocalFireDepartment,
+                                iconTint = ClotubeStudioTokens.CinemaCobalt,
+                                items = trendingNowItems,
+                                isLoading = isFetchingFeeds && discoverFeeds.trendingNow.isEmpty(),
+                                emptyMessage = "No trending titles found for $selectedGenre",
+                                userEmail = userEmail,
+                                accessToken = accessToken,
+                                onHeaderClick = { activeSubPage = DiscoverSubPage.TRENDING_MOVIES },
+                                onCardClick = { item ->
+                                    openDetail(item)
+                                }
+                            )
+                        }
                     }
 
                     // Shelf 2: Popular Series
-                    item(key = "discover_popular_series_shelf") {
-                        DiscoverPosterShelfSection(
-                            title = "Popular Series",
-                            icon = Icons.Rounded.LiveTv,
-                            iconTint = ClotubeStudioTokens.SoftIce,
-                            items = popularSeriesItems,
-                            isLoading = isFetchingFeeds && discoverFeeds.popularSeries.isEmpty(),
-                            emptyMessage = "No popular series found for $selectedGenre",
-                            userEmail = userEmail,
-                            accessToken = accessToken,
-                            onCardClick = { item ->
-                                selectedDetailResult = item
-                            }
-                        )
+                    if (popularSeriesItems.isNotEmpty() || (isFetchingFeeds && discoverFeeds.popularSeries.isEmpty())) {
+                        item(key = "discover_popular_series_shelf") {
+                            DiscoverPosterShelfSection(
+                                title = "Popular Series",
+                                icon = Icons.Rounded.LiveTv,
+                                iconTint = ClotubeStudioTokens.SoftIce,
+                                items = popularSeriesItems,
+                                isLoading = isFetchingFeeds && discoverFeeds.popularSeries.isEmpty(),
+                                emptyMessage = "No popular series found for $selectedGenre",
+                                userEmail = userEmail,
+                                accessToken = accessToken,
+                                onHeaderClick = { activeSubPage = DiscoverSubPage.POPULAR_SERIES },
+                                onCardClick = { item ->
+                                    openDetail(item)
+                                }
+                            )
+                        }
                     }
 
                     // Shelf/Grid 3: In Your Drive
-                    item(key = "discover_drive_header") {
-                        DiscoverSectionTitleRow(
-                            title = "In Your Drive",
-                            icon = Icons.Rounded.Folder,
-                            iconTint = Color(0xFF34D399),
-                            count = inYourDriveItems.size,
-                            isLoading = false
-                        )
-                    }
-
-                    if (inYourDriveItems.isEmpty()) {
-                        item(key = "discover_drive_empty") {
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clip(RoundedCornerShape(12.dp))
-                                    .background(ClotubeStudioTokens.ElevatedSurface)
-                                    .padding(horizontal = 24.dp, vertical = 28.dp),
-                                contentAlignment = Alignment.CenterStart
-                            ) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(12.dp)
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.Explore,
-                                        contentDescription = null,
-                                        tint = ClotubeStudioTokens.TextMuted,
-                                        modifier = Modifier.size(20.dp)
-                                    )
-                                    Text(
-                                        text = if (selectedGenre == "All") {
-                                            "No movies or series found in your Google Drive yet."
-                                        } else {
-                                            "No $selectedGenre titles found in your Google Drive."
-                                        },
-                                        color = ClotubeStudioTokens.TextSecondary,
-                                        fontSize = 13.sp,
-                                        fontWeight = FontWeight.Medium
-                                    )
-                                }
-                            }
+                    if (inYourDriveItems.isNotEmpty()) {
+                        item(key = "discover_drive_header") {
+                            DiscoverSectionTitleRow(
+                                title = "In Your Drive",
+                                icon = Icons.Rounded.Folder,
+                                iconTint = Color(0xFF34D399),
+                                count = inYourDriveItems.size,
+                                isLoading = false
+                            )
                         }
-                    } else {
+
                         items(
                             items = driveGridRows,
                             key = { row -> "drive_row_${row.first().id}_${row.size}" }
@@ -462,7 +535,7 @@ fun DesktopDiscoverScreen(
                                             accessToken = accessToken,
                                             searchQuery = "",
                                             onCardClick = {
-                                                selectedDetailResult = item
+                                                openDetail(item)
                                             }
                                         )
                                     }
@@ -483,7 +556,7 @@ fun DesktopDiscoverScreen(
         ) ?: (0.90f to TransformOrigin.Center)
 
         AnimatedVisibility(
-            visible = selectedDetailResult != null,
+            visible = activeDetailResult != null,
             enter = scaleIn(
                 initialScale = originScale,
                 transformOrigin = originPivot,
@@ -503,7 +576,7 @@ fun DesktopDiscoverScreen(
             retainedDetailResult?.let { detailItem ->
                 DisposableEffect(Unit) {
                     onDispose {
-                        if (selectedDetailResult == null) {
+                        if (activeDetailResult == null) {
                             retainedDetailResult = null
                         }
                     }
@@ -520,28 +593,35 @@ fun DesktopDiscoverScreen(
                         accessToken = accessToken,
                         onCloseDetail = {
                             isTrailerFullscreen = false
-                            selectedDetailResult = null
+                            closeDetail()
                         },
                         onPlayMovie = { mediaItem ->
                             isTrailerFullscreen = false
-                            selectedDetailResult = null
+                            if (onOpenDetail == null) {
+                                internalDetailResult = null
+                            }
                             onOpenDriveMovie(mediaItem)
                         },
                         onOpenSeries = { seriesItem ->
                             isTrailerFullscreen = false
-                            selectedDetailResult = null
+                            if (onOpenDetail == null) {
+                                internalDetailResult = null
+                            }
                             onOpenDriveSeries(seriesItem, null)
                         },
                         onSelectRelatedTitle = { related ->
                             isTrailerFullscreen = false
-                            selectedDetailResult = resolveRelatedTitleToGlobalSearchResult(
-                                related = related,
-                                userEmail = userEmail,
-                                movies = movies,
-                                series = series
+                            openDetail(
+                                resolveRelatedTitleToGlobalSearchResult(
+                                    related = related,
+                                    userEmail = userEmail,
+                                    movies = movies,
+                                    series = series
+                                )
                             )
                         },
-                        onTrailerFullscreenChanged = { isTrailerFullscreen = it }
+                        onTrailerFullscreenChanged = { isTrailerFullscreen = it },
+                        onNavigateToWatchlist = onNavigateToWatchlist
                     )
                 }
             }
@@ -601,22 +681,582 @@ private fun DiscoverGenreCapsule(
 }
 
 @Composable
+private fun DiscoverExpandedSubPageView(
+    subPage: DiscoverSubPage,
+    selectedGenre: String,
+    onSelectGenre: (String) -> Unit,
+    allDriveBrowseItems: List<GlobalSearchResult>,
+    driveFallbackItems: List<GlobalSearchResult>,
+    isOnline: Boolean,
+    userEmail: String,
+    accessToken: String,
+    watchlistRevision: Int,
+    historyRevision: Int,
+    onBackToDiscover: () -> Unit,
+    onCardClick: (GlobalSearchResult) -> Unit
+) {
+    var accumulatedRawItems by remember(subPage, selectedGenre) {
+        mutableStateOf<List<GlobalSearchResult>>(emptyList())
+    }
+    var currentPage by remember(subPage, selectedGenre) { mutableIntStateOf(1) }
+    var lastLoadedPage by remember(subPage, selectedGenre) { mutableIntStateOf(0) }
+    var isLoadingPage by remember(subPage, selectedGenre) { mutableStateOf(isOnline) }
+    var hasMorePages by remember(subPage, selectedGenre) { mutableStateOf(isOnline) }
+    val gridState = key(subPage, selectedGenre) { rememberLazyGridState() }
+
+    LaunchedEffect(subPage, selectedGenre, currentPage, isOnline) {
+        if (!isOnline) {
+            isLoadingPage = false
+            hasMorePages = false
+            return@LaunchedEffect
+        }
+
+        isLoadingPage = true
+        var autoSkipToNext = false
+        try {
+            val response = when (subPage) {
+                DiscoverSubPage.TRENDING_MOVIES ->
+                    DesktopGlobalSearchEngine.fetchTrendingMoviesPage(currentPage, selectedGenre)
+                DiscoverSubPage.POPULAR_SERIES ->
+                    DesktopGlobalSearchEngine.fetchPopularSeriesPage(currentPage, selectedGenre)
+            }
+            val newUniqueItems = filterNewUniqueDiscoveryItems(
+                existing = accumulatedRawItems,
+                incoming = response.items
+            )
+            if (newUniqueItems.isNotEmpty()) {
+                accumulatedRawItems = accumulatedRawItems + newUniqueItems
+            }
+            hasMorePages = response.hasMore
+            lastLoadedPage = currentPage
+            if (newUniqueItems.isEmpty() && response.hasMore && currentPage < 20) {
+                autoSkipToNext = true
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            hasMorePages = false
+            lastLoadedPage = currentPage
+        } finally {
+            isLoadingPage = false
+        }
+        if (autoSkipToNext) {
+            currentPage++
+        }
+    }
+
+    val visibleSubPageItems = remember(
+        subPage,
+        accumulatedRawItems,
+        allDriveBrowseItems,
+        driveFallbackItems,
+        isOnline,
+        isLoadingPage,
+        lastLoadedPage,
+        userEmail,
+        watchlistRevision,
+        historyRevision
+    ) {
+        val merged = mergeSubPageWithDriveCatalog(
+            subPage = subPage,
+            accumulatedRawItems = accumulatedRawItems,
+            allDriveBrowseItems = allDriveBrowseItems,
+            driveFallbackItems = driveFallbackItems,
+            isOnline = isOnline,
+            isLoadingFirstPage = isLoadingPage && lastLoadedPage == 0
+        )
+        merged.filter { !isSearchResultInActiveWatchlist(userEmail, it) }
+    }
+
+    // Viewport Underflow Auto-Fill (also covers Watchlist-filtered empty page 1 before grid mounts)
+    LaunchedEffect(
+        subPage,
+        selectedGenre,
+        isLoadingPage,
+        hasMorePages,
+        visibleSubPageItems.size,
+        currentPage,
+        lastLoadedPage,
+        isOnline
+    ) {
+        if (isOnline &&
+            !isLoadingPage &&
+            hasMorePages &&
+            lastLoadedPage >= currentPage &&
+            visibleSubPageItems.size < 18 &&
+            currentPage < 5
+        ) {
+            currentPage++
+        }
+    }
+
+    // Reliable Infinite Scroll Trigger (Both Near-Bottom & Short-Viewport)
+    LaunchedEffect(gridState, subPage, selectedGenre, hasMorePages, isLoadingPage, lastLoadedPage, currentPage, isOnline) {
+        if (!isOnline) return@LaunchedEffect
+        snapshotFlow {
+            val info = gridState.layoutInfo
+            val total = info.totalItemsCount
+            val lastVisible = info.visibleItemsInfo.lastOrNull()?.index ?: 0
+            val nearBottom = total > 0 && lastVisible >= (total - 8).coerceAtLeast(0)
+            val cannotScrollYet = total > 0 && !gridState.canScrollForward
+            nearBottom || cannotScrollYet
+        }.collect { shouldLoad ->
+            if (shouldLoad && hasMorePages && !isLoadingPage && lastLoadedPage >= currentPage) {
+                currentPage++
+            }
+        }
+    }
+
+    val backInteraction = remember { MutableInteractionSource() }
+    val backHovered by backInteraction.collectIsHoveredAsState()
+    val backContentColor by animateColorAsState(
+        targetValue = if (backHovered) Color.White else ClotubeStudioTokens.TextSecondary,
+        animationSpec = tween(140),
+        label = "DiscoverBackColor"
+    )
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(horizontal = 28.dp)
+            .padding(top = 12.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                modifier = Modifier
+                    .clip(RoundedCornerShape(8.dp))
+                    .clickable(
+                        interactionSource = backInteraction,
+                        indication = null,
+                        onClick = onBackToDiscover
+                    )
+                    .pointerHoverIcon(PointerIcon.Hand)
+                    .padding(horizontal = 6.dp, vertical = 4.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                    contentDescription = "Back to Discover",
+                    tint = backContentColor,
+                    modifier = Modifier.size(16.dp)
+                )
+                Text(
+                    text = "Back to Discover",
+                    color = backContentColor,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Medium
+                )
+            }
+
+            if (!isOnline) {
+                Surface(
+                    shape = RoundedCornerShape(18.dp),
+                    color = ClotubeStudioTokens.ElevatedSurface
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.WifiOff,
+                            contentDescription = "Offline",
+                            tint = Color(0xFFF87171),
+                            modifier = Modifier.size(13.dp)
+                        )
+                        Text(
+                            text = "Offline • Showing Drive catalog",
+                            color = ClotubeStudioTokens.TextSecondary,
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.Medium
+                        )
+                    }
+                }
+            }
+        }
+
+        Spacer(modifier = Modifier.height(10.dp))
+
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Text(
+                text = subPage.title,
+                color = Color.White,
+                fontSize = 27.sp,
+                fontWeight = FontWeight.Bold,
+                letterSpacing = (-0.5).sp
+            )
+
+            if (isLoadingPage) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(16.dp),
+                    strokeWidth = 2.dp,
+                    color = ClotubeStudioTokens.CinemaCobalt
+                )
+            }
+
+            if (!isLoadingPage || visibleSubPageItems.isNotEmpty()) {
+                Text(
+                    text = "${visibleSubPageItems.size}",
+                    color = ClotubeStudioTokens.TextMuted,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    style = ClotubeStudioTokens.TabularNumericStyle
+                )
+            }
+        }
+
+        Spacer(modifier = Modifier.height(16.dp))
+
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            DiscoverGenres.forEach { genre ->
+                DiscoverGenreCapsule(
+                    label = genre,
+                    selected = selectedGenre == genre,
+                    onClick = { onSelectGenre(genre) }
+                )
+            }
+        }
+
+        Spacer(modifier = Modifier.height(8.dp))
+
+        when {
+            visibleSubPageItems.isEmpty() && isLoadingPage -> {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(bottom = 48.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(22.dp),
+                            strokeWidth = 2.dp,
+                            color = ClotubeStudioTokens.CinemaCobalt
+                        )
+                        Text(
+                            text = "Loading ${subPage.title.lowercase()}...",
+                            color = ClotubeStudioTokens.TextSecondary,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Medium
+                        )
+                    }
+                }
+            }
+            visibleSubPageItems.isEmpty() -> {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 12.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(ClotubeStudioTokens.ElevatedSurface)
+                        .padding(horizontal = 22.dp, vertical = 26.dp)
+                ) {
+                    Text(
+                        text = "No ${subPage.title.lowercase()} found for $selectedGenre",
+                        color = ClotubeStudioTokens.TextSecondary,
+                        fontSize = 13.5.sp,
+                        fontWeight = FontWeight.Medium
+                    )
+                }
+            }
+            else -> {
+                LazyVerticalGrid(
+                    state = gridState,
+                    columns = GridCells.Adaptive(minSize = 185.dp),
+                    horizontalArrangement = Arrangement.spacedBy(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(18.dp),
+                    contentPadding = PaddingValues(top = 12.dp, bottom = 36.dp),
+                    modifier = Modifier.fillMaxSize()
+                ) {
+                    items(
+                        items = visibleSubPageItems,
+                        key = { "subpage_${subPage.name}_${it.id}" }
+                    ) { item ->
+                        Box(
+                            modifier = Modifier.animateItem(
+                                fadeInSpec = tween(
+                                    durationMillis = 220,
+                                    easing = FluidMotionKit.CinemaDecel
+                                ),
+                                placementSpec = spring(
+                                    dampingRatio = 0.82f,
+                                    stiffness = 360f,
+                                    visibilityThreshold = IntOffset.VisibilityThreshold
+                                ),
+                                fadeOutSpec = tween(
+                                    durationMillis = 180,
+                                    easing = FluidMotionKit.CinemaDecel
+                                )
+                            )
+                        ) {
+                            SearchPortraitMediaCard(
+                                result = item,
+                                userEmail = userEmail,
+                                accessToken = accessToken,
+                                searchQuery = "",
+                                onCardClick = { onCardClick(item) }
+                            )
+                        }
+                    }
+
+                    if (isLoadingPage && visibleSubPageItems.isNotEmpty()) {
+                        item(
+                            key = "subpage_${subPage.name}_loading_footer",
+                            span = { GridItemSpan(maxLineSpan) }
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = 18.dp),
+                                horizontalArrangement = Arrangement.Center,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(22.dp),
+                                    strokeWidth = 2.dp,
+                                    color = ClotubeStudioTokens.CinemaCobalt
+                                )
+                                Spacer(modifier = Modifier.width(10.dp))
+                                Text(
+                                    text = "Loading more titles...",
+                                    color = ClotubeStudioTokens.TextMuted,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Medium
+                                )
+                            }
+                        }
+                    } else if (!hasMorePages && !isLoadingPage && visibleSubPageItems.isNotEmpty()) {
+                        item(
+                            key = "subpage_${subPage.name}_end_footer",
+                            span = { GridItemSpan(maxLineSpan) }
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = 14.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = "All available titles loaded",
+                                    color = ClotubeStudioTokens.TextMuted,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Medium
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+private val DISCOVERY_TITLE_NON_ALNUM_REGEX = Regex("[^a-z0-9]+")
+
+private fun normalizeDiscoveryTitle(raw: String): String {
+    return raw.trim()
+        .lowercase()
+        .replace(DISCOVERY_TITLE_NON_ALNUM_REGEX, " ")
+        .trim()
+}
+
+private fun filterNewUniqueDiscoveryItems(
+    existing: List<GlobalSearchResult>,
+    incoming: List<GlobalSearchResult>
+): List<GlobalSearchResult> {
+    if (incoming.isEmpty()) return emptyList()
+
+    val seenIds = HashSet<String>(existing.size + incoming.size)
+    val seenImdbIds = HashSet<String>(existing.size + incoming.size)
+    val seenTmdbIds = HashSet<String>(existing.size + incoming.size)
+    val seenTitleYears = HashSet<String>(existing.size + incoming.size)
+
+    fun extractPositiveTmdbId(item: GlobalSearchResult): String? {
+        if (!item.externalSource.equals("TMDB", ignoreCase = true)) return null
+        val trimmed = item.externalId.trim()
+        val numeric = trimmed.toLongOrNull() ?: return null
+        return if (numeric > 0L) "${item.mediaType.name}|$trimmed" else null
+    }
+
+    fun registerKeys(item: GlobalSearchResult) {
+        item.id.trim().takeIf { it.isNotBlank() }?.let { seenIds.add(it) }
+        item.imdbId.trim().lowercase().takeIf { it.startsWith("tt") }?.let { seenImdbIds.add(it) }
+        extractPositiveTmdbId(item)?.let { seenTmdbIds.add(it) }
+        val normTitle = normalizeDiscoveryTitle(item.title)
+        if (normTitle.isNotBlank()) {
+            seenTitleYears.add("$normTitle|${item.year.trim()}")
+        }
+    }
+
+    for (item in existing) {
+        registerKeys(item)
+    }
+
+    val uniqueIncoming = ArrayList<GlobalSearchResult>(incoming.size)
+    for (candidate in incoming) {
+        val idKey = candidate.id.trim()
+        val imdbKey = candidate.imdbId.trim().lowercase().takeIf { it.startsWith("tt") }
+        val tmdbKey = extractPositiveTmdbId(candidate)
+        val normTitle = normalizeDiscoveryTitle(candidate.title)
+        val titleYearKey = if (normTitle.isNotBlank()) "$normTitle|${candidate.year.trim()}" else null
+
+        val isDuplicate = (idKey.isNotBlank() && idKey in seenIds) ||
+            (imdbKey != null && imdbKey in seenImdbIds) ||
+            (tmdbKey != null && tmdbKey in seenTmdbIds) ||
+            (titleYearKey != null && titleYearKey in seenTitleYears)
+
+        if (!isDuplicate) {
+            uniqueIncoming.add(candidate)
+            registerKeys(candidate)
+        }
+    }
+
+    return uniqueIncoming
+}
+
+private fun mergeSubPageWithDriveCatalog(
+    subPage: DiscoverSubPage,
+    accumulatedRawItems: List<GlobalSearchResult>,
+    allDriveBrowseItems: List<GlobalSearchResult>,
+    driveFallbackItems: List<GlobalSearchResult>,
+    isOnline: Boolean,
+    isLoadingFirstPage: Boolean
+): List<GlobalSearchResult> {
+    if (accumulatedRawItems.isEmpty()) {
+        return if (!isOnline || !isLoadingFirstPage) driveFallbackItems else emptyList()
+    }
+
+    val localCandidates = when (subPage) {
+        DiscoverSubPage.TRENDING_MOVIES -> allDriveBrowseItems.filter { it.mediaType == SearchMediaType.MOVIE }
+        DiscoverSubPage.POPULAR_SERIES -> allDriveBrowseItems.filter { it.isSeries }
+    }
+    val matchedLocal = localCandidates.filter { local ->
+        accumulatedRawItems.any { candidate ->
+            DesktopDriveCatalogMatcher.matchesDriveItem(local, candidate)
+        }
+    }
+    val merged = DesktopDriveCatalogMatcher.mergeAndDeduplicate(
+        localResults = matchedLocal,
+        onlineResults = accumulatedRawItems
+    )
+
+    val positionById = HashMap<String, Int>(accumulatedRawItems.size)
+    val positionByImdb = HashMap<String, Int>(accumulatedRawItems.size)
+    val positionByTmdb = HashMap<String, Int>(accumulatedRawItems.size)
+    val positionByTitleYear = HashMap<String, Int>(accumulatedRawItems.size)
+
+    accumulatedRawItems.forEachIndexed { index, raw ->
+        raw.id.trim().takeIf { it.isNotBlank() }?.let { positionById.putIfAbsent(it, index) }
+        raw.imdbId.trim().lowercase().takeIf { it.startsWith("tt") }?.let {
+            positionByImdb.putIfAbsent(it, index)
+        }
+        if (raw.externalSource.equals("TMDB", ignoreCase = true)) {
+            val ext = raw.externalId.trim()
+            if ((ext.toLongOrNull() ?: 0L) > 0L) {
+                positionByTmdb.putIfAbsent("${raw.mediaType.name}|$ext", index)
+            }
+        }
+        val normTitle = normalizeDiscoveryTitle(raw.title)
+        if (normTitle.isNotBlank()) {
+            positionByTitleYear.putIfAbsent("$normTitle|${raw.year.trim()}", index)
+        }
+    }
+
+    fun originalOrderFor(item: GlobalSearchResult): Int {
+        positionById[item.id.trim()]?.let { return it }
+        item.imdbId.trim().lowercase().takeIf { it.startsWith("tt") }?.let { imdb ->
+            positionByImdb[imdb]?.let { return it }
+        }
+        val ext = item.externalId.trim()
+        if (ext.isNotBlank()) {
+            positionByTmdb["${item.mediaType.name}|$ext"]?.let { return it }
+        }
+        val normTitle = normalizeDiscoveryTitle(item.title)
+        if (normTitle.isNotBlank()) {
+            positionByTitleYear["$normTitle|${item.year.trim()}"]?.let { return it }
+        }
+        if (item.isInDrive) {
+            val matchedIdx = accumulatedRawItems.indexOfFirst { raw ->
+                DesktopDriveCatalogMatcher.matchesDriveItem(item, raw)
+            }
+            if (matchedIdx >= 0) return matchedIdx
+        }
+        return Int.MAX_VALUE
+    }
+
+    return merged
+        .sortedBy { originalOrderFor(it) }
+        .distinctBy { it.id }
+}
+
+@Composable
 private fun DiscoverSectionTitleRow(
     title: String,
     icon: ImageVector,
     iconTint: Color,
     count: Int,
     isLoading: Boolean,
+    onHeaderClick: (() -> Unit)? = null,
     trailingAction: (@Composable () -> Unit)? = null
 ) {
+    val headerInteraction = remember { MutableInteractionSource() }
+    val headerHovered by headerInteraction.collectIsHoveredAsState()
+    val headerBg by animateColorAsState(
+        targetValue = if (onHeaderClick != null && headerHovered) {
+            ClotubeStudioTokens.ElevatedHover.copy(alpha = 0.7f)
+        } else {
+            Color.Transparent
+        },
+        animationSpec = tween(140),
+        label = "DiscoverHeaderBg"
+    )
+    val viewAllColor by animateColorAsState(
+        targetValue = if (headerHovered) Color.White else ClotubeStudioTokens.TextSecondary,
+        animationSpec = tween(140),
+        label = "DiscoverViewAllColor"
+    )
+
     Row(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically
     ) {
+        val headerModifier = if (onHeaderClick != null) {
+            Modifier
+                .clip(RoundedCornerShape(8.dp))
+                .background(headerBg)
+                .clickable(
+                    interactionSource = headerInteraction,
+                    indication = null,
+                    onClick = onHeaderClick
+                )
+                .pointerHoverIcon(PointerIcon.Hand)
+                .padding(horizontal = 6.dp, vertical = 4.dp)
+        } else {
+            Modifier
+        }
+
         Row(
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp)
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            modifier = headerModifier
         ) {
             Icon(
                 imageVector = icon,
@@ -646,6 +1286,25 @@ private fun DiscoverSectionTitleRow(
                     style = ClotubeStudioTokens.TabularNumericStyle
                 )
             }
+            if (onHeaderClick != null) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    Text(
+                        text = "View all",
+                        color = viewAllColor,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium
+                    )
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                        contentDescription = "Open $title",
+                        tint = viewAllColor,
+                        modifier = Modifier.size(16.dp)
+                    )
+                }
+            }
         }
 
         trailingAction?.invoke()
@@ -663,6 +1322,7 @@ private fun DiscoverPosterShelfSection(
     userEmail: String,
     accessToken: String,
     onCardClick: (GlobalSearchResult) -> Unit,
+    onHeaderClick: (() -> Unit)? = null,
     cardWidth: Dp = 176.dp
 ) {
     val listState = rememberLazyListState()
@@ -678,6 +1338,7 @@ private fun DiscoverPosterShelfSection(
             iconTint = iconTint,
             count = items.size,
             isLoading = isLoading,
+            onHeaderClick = onHeaderClick,
             trailingAction = if (items.size > 4) {
                 {
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -750,9 +1411,27 @@ private fun DiscoverPosterShelfSection(
                 ) {
                     items(
                         items = items,
-                        key = { item -> "${title}_${item.id}_${item.isInDrive}_${item.mediaType.name}" }
+                        key = { item -> "shelf_${title}_${item.id}" }
                     ) { item ->
-                        Box(modifier = Modifier.width(cardWidth)) {
+                        Box(
+                            modifier = Modifier
+                                .width(cardWidth)
+                                .animateItem(
+                                    fadeInSpec = tween(
+                                        durationMillis = 220,
+                                        easing = FluidMotionKit.CinemaDecel
+                                    ),
+                                    placementSpec = spring(
+                                        dampingRatio = 0.82f,
+                                        stiffness = 360f,
+                                        visibilityThreshold = IntOffset.VisibilityThreshold
+                                    ),
+                                    fadeOutSpec = tween(
+                                        durationMillis = 180,
+                                        easing = FluidMotionKit.CinemaDecel
+                                    )
+                                )
+                        ) {
                             SearchPortraitMediaCard(
                                 result = item,
                                 userEmail = userEmail,
@@ -805,4 +1484,47 @@ private fun ShelfScrollButton(
             modifier = Modifier.size(16.dp)
         )
     }
+}
+
+private fun isSearchResultInActiveWatchlist(
+    userEmail: String,
+    result: GlobalSearchResult
+): Boolean {
+    if (userEmail.isBlank()) return false
+    val status = DesktopWatchlistManager.getStatusForSearchResult(userEmail, result)
+    if (status == WatchlistStatus.WATCHED ||
+        status == WatchlistStatus.WATCH_LATER ||
+        status == WatchlistStatus.REWATCH
+    ) {
+        return true
+    }
+    if (result.isInDrive &&
+        result.mediaType == SearchMediaType.MOVIE &&
+        !DesktopWatchlistManager.isExplicitlyRemovedFromWatchlist(userEmail, result.title, result.id) &&
+        DesktopWatchHistoryManager.isEpisodeWatched(userEmail, result.id)
+    ) {
+        return true
+    }
+    return false
+}
+
+private fun isMediaItemInActiveWatchlist(
+    userEmail: String,
+    item: DesktopMediaItem
+): Boolean {
+    if (userEmail.isBlank()) return false
+    val status = DesktopWatchlistManager.getStatusForMedia(userEmail, item.title, item.id)
+    if (status == WatchlistStatus.WATCHED ||
+        status == WatchlistStatus.WATCH_LATER ||
+        status == WatchlistStatus.REWATCH
+    ) {
+        return true
+    }
+    if (!item.isSeries &&
+        !DesktopWatchlistManager.isExplicitlyRemovedFromWatchlist(userEmail, item.title, item.id) &&
+        DesktopWatchHistoryManager.isEpisodeWatched(userEmail, item.id)
+    ) {
+        return true
+    }
+    return false
 }

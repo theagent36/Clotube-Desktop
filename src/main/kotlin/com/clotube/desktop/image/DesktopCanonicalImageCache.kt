@@ -190,7 +190,8 @@ object DesktopCanonicalImageCache {
         canonicalKey: String,
         candidateUrl: String,
         accessToken: String? = null,
-        fallbackUrl: String? = null
+        fallbackUrl: String? = null,
+        allowNetwork: Boolean = true
     ): ImageBitmap? {
         if (canonicalKey.isBlank()) return null
 
@@ -201,7 +202,7 @@ object DesktopCanonicalImageCache {
         if (current != null && incomingProv.rank < current.provenance.rank) {
             if (current.bitmap != null) return current.bitmap
             if (current.sourceUrl.isNotBlank()) {
-                return loadOrGet(canonicalKey, current.sourceUrl, accessToken, fallbackUrl)
+                return loadOrGet(canonicalKey, current.sourceUrl, accessToken, fallbackUrl, allowNetwork)
             }
         }
 
@@ -253,7 +254,7 @@ object DesktopCanonicalImageCache {
                 }
 
                 // 4. Network fetch (only when missing from RAM/disk or upgrading provenance)
-                if (effectiveUrl.isNotBlank() && effectiveProv != ArtworkProvenance.NONE) {
+                if (allowNetwork && effectiveUrl.isNotBlank() && effectiveProv != ArtworkProvenance.NONE) {
                     val downloadedBytes = fetchImageBytes(effectiveUrl, accessToken)
                     if (downloadedBytes != null && downloadedBytes.isNotEmpty()) {
                         val decoded = decodeBytesSafely(downloadedBytes, maxDim)
@@ -277,7 +278,8 @@ object DesktopCanonicalImageCache {
 
                 // 5. Optional fallback ONLY when no official artwork exists yet on disk or in RAM
                 val safeFallback = fallbackUrl?.trim().orEmpty()
-                if (safeFallback.isNotBlank() &&
+                if (allowNetwork &&
+                    safeFallback.isNotBlank() &&
                     safeFallback != effectiveUrl &&
                     diskProv == ArtworkProvenance.NONE &&
                     rechecked?.bitmap == null &&
@@ -305,6 +307,32 @@ object DesktopCanonicalImageCache {
                 }
 
                 rechecked?.bitmap
+            }
+        }
+    }
+
+    suspend fun warmDiskCachedArtworks(canonicalKeys: List<String>, maxCount: Int = 25) {
+        if (canonicalKeys.isEmpty() || maxCount <= 0) return
+        withContext(Dispatchers.IO) {
+            var warmed = 0
+            for (key in canonicalKeys) {
+                if (warmed >= maxCount) break
+                if (key.isBlank()) continue
+                if (entries[key]?.bitmap != null) {
+                    warmed++
+                    continue
+                }
+                val diskFile = getDiskCacheFile(key)
+                if (!diskFile.exists() || diskFile.length() <= 0L) continue
+                val existing = entries[key]
+                val diskProv = readDiskProvenance(getDiskMetaFile(key))
+                if (existing != null && diskProv.rank < existing.provenance.rank) continue
+                loadOrGet(
+                    canonicalKey = key,
+                    candidateUrl = "",
+                    allowNetwork = false
+                )
+                warmed++
             }
         }
     }
@@ -491,16 +519,23 @@ fun rememberCanonicalArtwork(
     candidateUrl: String,
     accessToken: String? = null,
     fallbackUrl: String? = null,
-    fallbackCanonicalKey: String? = null
+    fallbackCanonicalKey: String? = null,
+    deferLoad: Boolean = false
 ): ImageBitmap? {
     var bitmap by remember(canonicalKey, fallbackCanonicalKey) {
         mutableStateOf(
-            DesktopCanonicalImageCache.getCachedOrDiskBitmapSync(canonicalKey, candidateUrl)
-                ?: DesktopCanonicalImageCache.getBestAvailableBitmap(canonicalKey, fallbackCanonicalKey)
+            if (deferLoad) {
+                DesktopCanonicalImageCache.getCachedBitmap(canonicalKey)
+                    ?: fallbackCanonicalKey?.let { DesktopCanonicalImageCache.getCachedBitmap(it) }
+            } else {
+                DesktopCanonicalImageCache.getCachedOrDiskBitmapSync(canonicalKey, candidateUrl)
+                    ?: DesktopCanonicalImageCache.getBestAvailableBitmap(canonicalKey, fallbackCanonicalKey)
+            }
         )
     }
 
-    LaunchedEffect(canonicalKey, candidateUrl, fallbackUrl, fallbackCanonicalKey, accessToken) {
+    LaunchedEffect(canonicalKey, candidateUrl, fallbackUrl, fallbackCanonicalKey, accessToken, deferLoad) {
+        if (deferLoad) return@LaunchedEffect
         val secondaryUrl = fallbackCanonicalKey?.let { DesktopCanonicalImageCache.getCanonicalUrl(it) }
         val effectiveUrl = candidateUrl.ifBlank { secondaryUrl.orEmpty() }
         val effectiveFallback = fallbackUrl ?: secondaryUrl
