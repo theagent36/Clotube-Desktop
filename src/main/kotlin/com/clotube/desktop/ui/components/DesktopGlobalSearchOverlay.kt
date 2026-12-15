@@ -2716,6 +2716,7 @@ fun ImdbStyleTitleDetailScreen(
                 ) {
                     val backInteraction = remember { MutableInteractionSource() }
                     val backHovered by backInteraction.collectIsHoveredAsState()
+                    val backLabel = if (searchQuery.isBlank()) "Back" else "Back to Search"
                     Row(
                         modifier = Modifier
                             .clip(RoundedCornerShape(6.dp))
@@ -2732,12 +2733,12 @@ fun ImdbStyleTitleDetailScreen(
                     ) {
                         Icon(
                             imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
-                            contentDescription = "Back to Search",
+                            contentDescription = backLabel,
                             tint = if (backHovered) TextPrimary else Color(0xFF94A3B8),
                             modifier = Modifier.size(16.dp)
                         )
                         Text(
-                            text = "Back to Search",
+                            text = backLabel,
                             color = if (backHovered) TextPrimary else Color(0xFF94A3B8),
                             fontSize = 13.sp,
                             fontWeight = FontWeight.Medium

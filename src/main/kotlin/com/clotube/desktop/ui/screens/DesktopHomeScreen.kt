@@ -116,7 +116,9 @@ import com.clotube.desktop.model.GlobalSearchResult
 import com.clotube.desktop.ui.components.ExternalTitlePreviewModal
 import com.clotube.desktop.ui.components.HeroCarouselEntry
 import com.clotube.desktop.ui.components.HeroStackedCarousel
+import com.clotube.desktop.ui.components.ImdbStyleTitleDetailScreen
 import com.clotube.desktop.ui.components.YouTubeAmbientWorkspaceOverlay
+import com.clotube.desktop.ui.components.resolveRelatedTitleToGlobalSearchResult
 import com.clotube.desktop.ui.state.HeroSlotState
 import com.clotube.desktop.ui.state.HeroSlotStateMachine
 import com.clotube.desktop.ui.components.DesktopFramePacer
@@ -368,7 +370,8 @@ fun DesktopHomeScreen(
     }
 
     fun openTitleDetailWithHistory(result: GlobalSearchResult) {
-        val target = currentHistoryEntry().copy(
+        val snapshot = currentHistoryEntry()
+        val target = snapshot.copy(
             isSearchOverlayOpen = true,
             titleDetailResult = result
         )
@@ -378,6 +381,7 @@ fun DesktopHomeScreen(
     fun closeTitleDetailWithHistory() {
         if (activeTitleDetailResult == null) return
         val target = currentHistoryEntry().copy(
+            isSearchOverlayOpen = if (searchQuery.isBlank()) false else isSearchOverlayOpen,
             titleDetailResult = null
         )
         navigateWithHistory(target)
@@ -780,7 +784,8 @@ fun DesktopHomeScreen(
                         }
                     }
                     is DesktopActiveView.Library -> {
-                        when (viewState.section) {
+                        Box(modifier = Modifier.fillMaxSize()) {
+                            when (viewState.section) {
                             DesktopNavSection.HOME -> {
                                 FigmaHomeContent(
                                     featuredItem = featuredItem,
@@ -982,7 +987,8 @@ fun DesktopHomeScreen(
                                                 seriesDetail = seriesItem
                                             )
                                         )
-                                    }
+                                    },
+                                    onOpenTitleDetail = ::openTitleDetailWithHistory
                                 )
                             }
                             DesktopNavSection.RECENTS -> {
@@ -1028,6 +1034,75 @@ fun DesktopHomeScreen(
                                         watchHistoryRevision++
                                     }
                                 )
+                            }
+                        }
+
+                            if (viewState.section != DesktopNavSection.DISCOVER) {
+                                activeTitleDetailResult?.let { detailItem ->
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxSize()
+                                            .background(Color(0xFF07090E))
+                                    ) {
+                                        ImdbStyleTitleDetailScreen(
+                                            result = detailItem,
+                                            searchQuery = "",
+                                            userEmail = userEmail,
+                                            accessToken = accessToken,
+                                            onCloseDetail = {
+                                                isTrailerFullscreen = false
+                                                closeTitleDetailWithHistory()
+                                            },
+                                            onPlayMovie = { mediaItem ->
+                                                isTrailerFullscreen = false
+                                                isSearchDetailOpen = false
+                                                targetedEpisodeId = null
+                                                navigateWithHistory(
+                                                    NavHistoryEntry(
+                                                        section = currentSection,
+                                                        moviePlayer = mediaItem
+                                                    )
+                                                )
+                                                onMediaClick(mediaItem)
+                                            },
+                                            onOpenSeries = { seriesItem ->
+                                                isTrailerFullscreen = false
+                                                isSearchDetailOpen = false
+                                                targetedEpisodeId = null
+                                                navigateWithHistory(
+                                                    NavHistoryEntry(
+                                                        section = currentSection,
+                                                        seriesDetail = seriesItem
+                                                    )
+                                                )
+                                            },
+                                            onSelectRelatedTitle = { related ->
+                                                isTrailerFullscreen = false
+                                                openTitleDetailWithHistory(
+                                                    resolveRelatedTitleToGlobalSearchResult(
+                                                        related = related,
+                                                        userEmail = userEmail,
+                                                        movies = movies,
+                                                        series = series
+                                                    )
+                                                )
+                                            },
+                                            onTrailerFullscreenChanged = { fs ->
+                                                isTrailerFullscreen = fs
+                                                if (fs != effectiveFullscreen) {
+                                                    onFullscreenToggle(fs)
+                                                }
+                                            },
+                                            onNavigateToWatchlist = { target ->
+                                                isTrailerFullscreen = false
+                                                isSearchDetailOpen = false
+                                                watchlistScrollTarget = target
+                                                navigateTo(DesktopNavSection.WATCHLIST)
+                                            },
+                                            modifier = Modifier.fillMaxSize()
+                                        )
+                                    }
+                                }
                             }
                         }
                     }

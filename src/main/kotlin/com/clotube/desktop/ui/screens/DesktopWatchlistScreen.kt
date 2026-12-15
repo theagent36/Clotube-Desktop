@@ -77,6 +77,8 @@ import com.clotube.desktop.data.*
 import com.clotube.desktop.image.DesktopCanonicalImageCache
 import com.clotube.desktop.image.rememberCanonicalArtwork
 import com.clotube.desktop.model.DesktopMediaItem
+import com.clotube.desktop.model.GlobalSearchResult
+import com.clotube.desktop.model.SearchMediaType
 import com.clotube.desktop.network.DesktopNetworkMonitor
 import com.clotube.desktop.ui.motion.FluidMotionKit
 import com.clotube.desktop.ui.theme.ClotubeStudioTokens
@@ -121,6 +123,7 @@ fun FigmaWatchlistContent(
     series: List<DesktopMediaItem>,
     onMovieClick: (DesktopMediaItem) -> Unit,
     onSeriesClick: (DesktopMediaItem) -> Unit,
+    onOpenTitleDetail: (GlobalSearchResult) -> Unit = {},
     initialScrollTarget: WatchlistScrollTarget? = null,
     onConsumeScrollTarget: () -> Unit = {}
 ) {
@@ -705,6 +708,7 @@ fun FigmaWatchlistContent(
                     onOpenCustomDialog = { showCustomSequenceDialog = true },
                     onMovieClick = onMovieClick,
                     onSeriesClick = onSeriesClick,
+                    onOpenTitleDetail = onOpenTitleDetail,
                     coroutineScope = coroutineScope
                 )
             } else {
@@ -915,6 +919,7 @@ fun FigmaWatchlistContent(
                         highlightedEntryId = highlightedEntryId,
                         onMovieClick = onMovieClick,
                         onSeriesClick = onSeriesClick,
+                        onOpenTitleDetail = onOpenTitleDetail,
                         onEditEntry = { editingEntry = it }
                     )
                 }
@@ -940,6 +945,7 @@ fun FigmaWatchlistContent(
                         highlightedEntryId = highlightedEntryId,
                         onMovieClick = onMovieClick,
                         onSeriesClick = onSeriesClick,
+                        onOpenTitleDetail = onOpenTitleDetail,
                         onEditEntry = { editingEntry = it }
                     )
                 }
@@ -965,6 +971,7 @@ fun FigmaWatchlistContent(
                         highlightedEntryId = highlightedEntryId,
                         onMovieClick = onMovieClick,
                         onSeriesClick = onSeriesClick,
+                        onOpenTitleDetail = onOpenTitleDetail,
                         onEditEntry = { editingEntry = it }
                     )
                 }
@@ -1105,6 +1112,7 @@ private fun LazyListScope.watchlistCategorySection(
     highlightedEntryId: String? = null,
     onMovieClick: (DesktopMediaItem) -> Unit,
     onSeriesClick: (DesktopMediaItem) -> Unit,
+    onOpenTitleDetail: (GlobalSearchResult) -> Unit,
     onEditEntry: (WatchlistEntry) -> Unit
 ) {
     item(key = "header_$sectionKey") {
@@ -1192,8 +1200,10 @@ private fun LazyListScope.watchlistCategorySection(
                     isHighlighted = entry.id == highlightedEntryId,
                     onOpenMedia = {
                         when {
-                            matchedDriveMovie != null -> onMovieClick(matchedDriveMovie)
+                            entry.mediaType == WatchlistMediaType.MOVIE ->
+                                onOpenTitleDetail(entry.toGlobalSearchResult(matchedDriveMovie))
                             matchedDriveSeries != null -> onSeriesClick(matchedDriveSeries)
+                            else -> onOpenTitleDetail(entry.toGlobalSearchResult(null))
                         }
                     },
                     onStatusChange = { newStatus ->
@@ -1354,11 +1364,8 @@ private fun WatchlistRowCard(
             .fillMaxWidth()
             .height(76.dp)
             .clip(RoundedCornerShape(10.dp))
-            .then(
-                if (isAvailableInDrive) {
-                    Modifier.clickable { onOpenMedia() }.pointerHoverIcon(PointerIcon.Hand)
-                } else Modifier
-            )
+            .clickable { onOpenMedia() }
+            .pointerHoverIcon(PointerIcon.Hand)
             .pointerInput(Unit) {
                 awaitPointerEventScope {
                     while (true) {
@@ -2012,6 +2019,7 @@ private fun SequencesViewContent(
     onOpenCustomDialog: () -> Unit,
     onMovieClick: (DesktopMediaItem) -> Unit,
     onSeriesClick: (DesktopMediaItem) -> Unit,
+    onOpenTitleDetail: (GlobalSearchResult) -> Unit,
     coroutineScope: CoroutineScope
 ) {
     val sequenceRevision = DesktopSequenceManager.sequenceRevision.intValue
@@ -2592,8 +2600,13 @@ private fun SequencesViewContent(
                                     }
                                 },
                                 onOpenMedia = {
-                                    val media = step.matchedDriveMedia ?: return@SequenceStepRow
-                                    if (media.isSeries) onSeriesClick(media) else onMovieClick(media)
+                                    val matchedMedia = step.matchedDriveMedia
+                                    val isSeries = step.item.mediaType == WatchlistMediaType.SERIES || matchedMedia?.isSeries == true
+                                    when {
+                                        !isSeries -> onOpenTitleDetail(step.toGlobalSearchResult())
+                                        matchedMedia != null -> onSeriesClick(matchedMedia)
+                                        else -> onOpenTitleDetail(step.toGlobalSearchResult())
+                                    }
                                 }
                             )
                         }
@@ -2632,14 +2645,8 @@ private fun SequenceStepRow(
             .fillMaxWidth()
             .clip(RoundedCornerShape(10.dp))
             .hoverable(interactionSource)
-            .then(
-                if (inDrive) {
-                    Modifier.clickable(interactionSource = interactionSource, indication = null) { onOpenMedia() }
-                        .pointerHoverIcon(PointerIcon.Hand)
-                } else {
-                    Modifier
-                }
-            ),
+            .clickable(interactionSource = interactionSource, indication = null) { onOpenMedia() }
+            .pointerHoverIcon(PointerIcon.Hand),
         shape = RoundedCornerShape(10.dp),
         color = if (isHovered) ClotubeStudioTokens.ElevatedHover else ClotubeStudioTokens.ElevatedSurface,
         border = BorderStroke(width = 1.dp, brush = rowBorderBrush)
@@ -3373,4 +3380,59 @@ private fun CustomSequenceBuilderDialog(
                 }
             }
     }
+}
+
+private fun WatchlistEntry.toGlobalSearchResult(matchedMedia: DesktopMediaItem?): GlobalSearchResult {
+    val isSeries = mediaType == WatchlistMediaType.SERIES
+    val isInDrive = matchedMedia != null
+    val resolvedImdbId = driveId?.takeIf { it.startsWith("tt") }
+        ?: externalId?.takeIf { it.startsWith("tt") }
+        ?: ""
+    val nonDriveExternalId = externalId?.takeIf { it.isNotBlank() }
+        ?: driveId?.takeIf { it.isNotBlank() && DesktopWatchlistManager.isExternalCanonicalId(it) }
+    val resolvedExternalId = resolvedImdbId.ifBlank { nonDriveExternalId ?: "watchlist_$id" }
+    val resolvedPosterUrl = matchedMedia?.thumbnailUrl?.takeIf { it.isNotBlank() } ?: posterUrl.orEmpty()
+
+    return GlobalSearchResult(
+        id = matchedMedia?.id?.takeIf { it.isNotBlank() } ?: resolvedExternalId,
+        title = title,
+        mediaType = if (isSeries) SearchMediaType.TV_SERIES else SearchMediaType.MOVIE,
+        isInDrive = isInDrive,
+        year = year,
+        posterUrl = resolvedPosterUrl,
+        fallbackPosterUrl = matchedMedia?.fallbackThumbnailUrl,
+        backdropUrl = backdropUrl.orEmpty(),
+        genre = matchedMedia?.genre.orEmpty(),
+        imdbId = resolvedImdbId,
+        driveMediaItem = if (!isSeries) matchedMedia else null,
+        parentSeriesItem = if (isSeries) matchedMedia else null,
+        externalId = resolvedExternalId
+    )
+}
+
+private fun SequenceStepProgress.toGlobalSearchResult(): GlobalSearchResult {
+    val item = this.item
+    val matchedMedia = this.matchedDriveMedia
+    val isSeries = item.mediaType == WatchlistMediaType.SERIES
+    val imdbId = item.imdbId?.takeIf { it.startsWith("tt") }.orEmpty()
+    val externalId = imdbId.ifBlank {
+        item.tmdbId?.let { "tmdb_${if (isSeries) "tv" else "movie"}_$it" } ?: "seq_${item.id}"
+    }
+    val year = if (item.releaseYear > 0) item.releaseYear.toString() else ""
+    val posterUrl = matchedMedia?.thumbnailUrl?.takeIf { it.isNotBlank() } ?: item.posterUrl.orEmpty()
+
+    return GlobalSearchResult(
+        id = matchedMedia?.id?.takeIf { it.isNotBlank() } ?: externalId,
+        title = item.title,
+        mediaType = if (isSeries) SearchMediaType.TV_SERIES else SearchMediaType.MOVIE,
+        isInDrive = matchedMedia != null,
+        year = year,
+        posterUrl = posterUrl,
+        fallbackPosterUrl = matchedMedia?.fallbackThumbnailUrl,
+        genre = matchedMedia?.genre.orEmpty(),
+        imdbId = imdbId,
+        driveMediaItem = if (!isSeries) matchedMedia else null,
+        parentSeriesItem = if (isSeries) matchedMedia else null,
+        externalId = externalId
+    )
 }
