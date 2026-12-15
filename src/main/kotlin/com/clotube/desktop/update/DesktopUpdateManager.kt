@@ -72,29 +72,32 @@ object DesktopUpdateManager {
     }
 
     private fun getEmbeddedLatestRelease(version: String): CachedReleaseNoteEntry {
-        val targetVersion = if (version.isBlank() || version in listOf("2.0.9", "2.1.1", "2.1.2", "2.1.3", "2.1.4", "2.1.5", "2.1.6", "2.1.7", "2.1.8", "2.2.0")) "2.2.0" else version
-        val title = if (targetVersion == "2.2.0") {
-            "Discover Page, Semantic Search & Inline Trailer Overhaul"
+        val targetVersion = if (version.isBlank() || version in listOf("2.0.9", "2.1.1", "2.1.2", "2.1.3", "2.1.4", "2.1.5", "2.1.6", "2.1.7", "2.1.8", "2.2.0", "2.2.1")) "2.2.1" else version
+        val title = if (targetVersion == "2.2.1") {
+            "Adaptive Studio Trailers, Watch Sequences, Hero Carousel & Clean Exit"
         } else {
             "What's New in Clotube v$targetVersion"
         }
 
         val body = """
-            ### Discover Page & Content Discovery
-            - **Dedicated Discover Experience:** Added a full-featured Discover page for browsing curated rows, trending titles, and genre-filtered catalogs without leaving the desktop client.
-            - **Inline Trailer Playback:** Overhauled trailer playback to stream inline with smooth transitions, mute/unmute controls, and automatic lifecycle cleanup when navigating away.
+            ### Watch Sequences & Franchise Ordering
+            - **Watch Sequences & Studio Release Slates:** Added a dedicated **Sequences** tab in Watchlist with built-in official studio release-order slates (including MCU, Star Wars, Pixar, Harry Potter, Mission: Impossible, The Dark Knight, LOTR, Dhurandhar, K.G.F, Baahubali, Pushpa, Drishyam, and Stree) plus automatic Drive cloud sync via `DesktopSequenceSync`.
+            - **Resilient Franchise Resolution & Strict Continuity Gates:** Upgraded franchise discovery from title detail pages with TMDB title-search fallback and 3-gate continuity filtering (exact base-title prefix, explicit sequel suffix or shared lead cast/director while excluding knockoffs, and release-era sanity checks).
+            - **Sequence Posters, Title Detail Drill-Down & Up Next Overlay:** Added sequence poster thumbnails with background artwork hydration, direct click-through from Watchlist and Sequence items to the IMDb-style Title Detail view, and an in-player **Up Next in Sequence** card in the movie player.
 
-            ### Semantic Search & Library Intelligence
-            - **Semantic Search Engine:** Upgraded global search with semantic matching alongside exact title and metadata queries for faster, more forgiving content discovery.
-            - **Unified Result Ranking:** Improved relevance scoring across movies, series, and episodes with instant keyboard navigation.
+            ### Hero Stacked Carousel, Discover Sub-Pages & Navigation
+            - **Stacked Hero Carousel:** Redesigned the Home showcase with `HeroStackedCarousel` for multi-title layered presentation and smoother transitions.
+            - **Expanded Discover Sub-Pages & Infinite Scroll:** Added full **View All** Discover sub-pages with viewport underflow auto-fill, duplicate-free pagination, and unified Drive + online catalog merging.
+            - **Browser-Style Navigation History:** Added Back/Forward navigation history across tabs, search overlays, and title detail pages with contextual back navigation labels.
 
-            ### Stability & Performance
-            - **Player & Resource Hygiene:** Preserved off-heap Skia disposal, shared daemon thread pools, and clean LibVLC teardown across rapid navigation and trailer switches.
+            ### Adaptive Trailers, Fast Startup & Clean Window Exit
+            - **Adaptive Studio Trailers & Stream Reliability:** Refined `DirectMemoryVideoPlayer` and `LocalStreamServer` stream options and timestamp-accurate quality restarts (`restartStream`) for smoother inline trailer and movie playback.
+            - **Async Boot & Clean Window Close:** Moved LibVLC discovery, local stream server startup, and initial profile hydration off the UI thread, and added instant window hiding with a bounded flush watchdog so exiting Clotube never hangs.
         """.trimIndent()
 
         return CachedReleaseNoteEntry(
             version = targetVersion,
-            tagName = if (targetVersion == "2.2.0") "v2.2.0" else "v$targetVersion",
+            tagName = if (targetVersion == "2.2.1") "v2.2.1" else "v$targetVersion",
             title = title,
             body = body
         )

@@ -143,6 +143,9 @@ fun FigmaWatchlistContent(
     var selectedSequenceId by remember { mutableStateOf<String?>(null) }
     var sequenceCascadeKey by remember { mutableIntStateOf(0) }
     var overviewCascadeKey by remember { mutableIntStateOf(0) }
+    val selectedSequence = remember(sequences, selectedSequenceId) {
+        sequences.firstOrNull { it.id == selectedSequenceId } ?: sequences.firstOrNull()
+    }
     var filterQuery by remember { mutableStateOf("") }
     var isSearchFocused by remember { mutableStateOf(false) }
     var showAddDialog by remember { mutableStateOf(false) }
@@ -174,6 +177,15 @@ fun FigmaWatchlistContent(
                 driveMovies = movies,
                 driveSeries = series
             )
+        }
+    }
+
+    LaunchedEffect(activeTab, userEmail, selectedSequence?.id, movies.size) {
+        val activeSequence = selectedSequence
+        if (activeTab == WatchlistViewTab.SEQUENCES && userEmail.isNotBlank() && activeSequence != null) {
+            if (DesktopSequenceManager.resolveMissingSequencePosters(userEmail, activeSequence.id, movies, series)) {
+                DesktopSequenceSync.pushLocalSequences(userEmail, accessToken)
+            }
         }
     }
 
@@ -2178,62 +2190,78 @@ private fun SequencesViewContent(
                     ) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            if (summary.sequence.studioLabel.isNotBlank()) {
-                                Text(
-                                    text = summary.sequence.studioLabel.uppercase(),
-                                    color = ClotubeStudioTokens.SoftIce,
-                                    fontSize = 10.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    letterSpacing = 1.4.sp,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier.weight(1f, fill = false)
-                                )
-                            } else {
-                                Spacer(modifier = Modifier.width(1.dp))
-                            }
-
-                            Text(
-                                text = "${summary.watchedCount} / ${summary.totalCount} Watched",
-                                color = ClotubeStudioTokens.TextSecondary,
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                style = ClotubeStudioTokens.TabularNumericStyle
+                            SequencePosterThumbnail(
+                                step = summary.upNextStep ?: summary.steps.firstOrNull(),
+                                accessToken = accessToken
                             )
-                        }
 
-                        Text(
-                            text = summary.sequence.name,
-                            color = ClotubeStudioTokens.TextPrimary,
-                            fontSize = 14.sp,
-                            fontWeight = FontWeight.Bold,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(7.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    if (summary.sequence.studioLabel.isNotBlank()) {
+                                        Text(
+                                            text = summary.sequence.studioLabel.uppercase(),
+                                            color = ClotubeStudioTokens.SoftIce,
+                                            fontSize = 10.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            letterSpacing = 1.4.sp,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f, fill = false)
+                                        )
+                                    } else {
+                                        Spacer(modifier = Modifier.width(1.dp))
+                                    }
 
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(3.dp)
-                                .clip(RoundedCornerShape(2.dp))
-                                .background(Color(0x331E2838))
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxHeight()
-                                    .fillMaxWidth(progressFraction.coerceIn(0f, 1f))
-                                    .clip(RoundedCornerShape(2.dp))
-                                    .background(
-                                        if (summary.watchedCount == summary.totalCount && summary.totalCount > 0) {
-                                            Brush.horizontalGradient(listOf(Color(0xFF10B981), Color(0xFF34D399)))
-                                        } else {
-                                            Brush.horizontalGradient(listOf(Color(0xFF1D4ED8), ClotubeStudioTokens.CinemaCobalt))
-                                        }
+                                    Text(
+                                        text = "${summary.watchedCount} / ${summary.totalCount} Watched",
+                                        color = ClotubeStudioTokens.TextSecondary,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        style = ClotubeStudioTokens.TabularNumericStyle
                                     )
-                            )
+                                }
+
+                                Text(
+                                    text = summary.sequence.name,
+                                    color = ClotubeStudioTokens.TextPrimary,
+                                    fontSize = 14.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(3.dp)
+                                        .clip(RoundedCornerShape(2.dp))
+                                        .background(Color(0x331E2838))
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxHeight()
+                                            .fillMaxWidth(progressFraction.coerceIn(0f, 1f))
+                                            .clip(RoundedCornerShape(2.dp))
+                                            .background(
+                                                if (summary.watchedCount == summary.totalCount && summary.totalCount > 0) {
+                                                    Brush.horizontalGradient(listOf(Color(0xFF10B981), Color(0xFF34D399)))
+                                                } else {
+                                                    Brush.horizontalGradient(listOf(Color(0xFF1D4ED8), ClotubeStudioTokens.CinemaCobalt))
+                                                }
+                                            )
+                                    )
+                                }
+                            }
                         }
 
                         val upNext = summary.upNextStep
@@ -2542,6 +2570,7 @@ private fun SequencesViewContent(
 
                             SequenceStepRow(
                                 step = step,
+                                accessToken = accessToken,
                                 isUpNext = isUpNextStep,
                                 isFirst = idx == 0,
                                 isLast = idx == activeSummary.steps.lastIndex,
@@ -2618,8 +2647,70 @@ private fun SequencesViewContent(
 }
 
 @Composable
+private fun SequencePosterThumbnail(
+    step: SequenceStepProgress?,
+    accessToken: String
+) {
+    val primaryPosterUrl = remember(step?.matchedDriveMedia?.thumbnailUrl, step?.item?.posterUrl) {
+        step?.matchedDriveMedia?.thumbnailUrl?.takeIf { it.isNotBlank() }
+            ?: step?.item?.posterUrl?.takeIf { it.isNotBlank() }
+    }
+    val fallbackPosterUrl = remember(step?.matchedDriveMedia?.fallbackThumbnailUrl, step?.item?.posterUrl) {
+        step?.matchedDriveMedia?.fallbackThumbnailUrl?.takeIf { it.isNotBlank() }
+            ?: step?.item?.posterUrl?.takeIf { it.isNotBlank() }
+    }
+    val canonicalKey = remember(step?.matchedDriveMedia?.id, step?.item?.driveId, step?.item?.id) {
+        val driveKeyId = step?.matchedDriveMedia?.id?.takeIf { it.isNotBlank() }
+            ?: step?.item?.driveId?.takeIf { it.isNotBlank() }
+        if (driveKeyId != null) {
+            DesktopCanonicalImageCache.moviePosterKey(driveKeyId)
+        } else {
+            "sequence_poster_${step?.item?.id.orEmpty()}"
+        }
+    }
+    val stepThumbBitmap = if (step != null) {
+        rememberCanonicalArtwork(
+            canonicalKey = canonicalKey,
+            candidateUrl = primaryPosterUrl.orEmpty(),
+            accessToken = accessToken,
+            fallbackUrl = fallbackPosterUrl
+        )
+    } else {
+        null
+    }
+
+    Box(
+        modifier = Modifier
+            .width(42.dp)
+            .height(56.dp)
+            .clip(RoundedCornerShape(8.dp))
+            .background(Color(0xFF161E2E))
+            .border(1.dp, Color(0xFF222B3D), RoundedCornerShape(8.dp)),
+        contentAlignment = Alignment.Center
+    ) {
+        if (stepThumbBitmap != null) {
+            Image(
+                bitmap = stepThumbBitmap,
+                contentDescription = step?.item?.title,
+                contentScale = ContentScale.Crop,
+                filterQuality = androidx.compose.ui.graphics.FilterQuality.Medium,
+                modifier = Modifier.fillMaxSize()
+            )
+        } else {
+            Icon(
+                imageVector = if (step?.item?.mediaType == WatchlistMediaType.SERIES) Icons.Rounded.Tv else Icons.Rounded.Movie,
+                contentDescription = null,
+                tint = Color(0xFF60A5FA),
+                modifier = Modifier.size(19.dp)
+            )
+        }
+    }
+}
+
+@Composable
 private fun SequenceStepRow(
     step: SequenceStepProgress,
+    accessToken: String,
     isUpNext: Boolean,
     isFirst: Boolean,
     isLast: Boolean,
@@ -2706,22 +2797,34 @@ private fun SequenceStepRow(
                     modifier = Modifier.width(34.dp)
                 )
 
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = item.title,
-                        color = if (step.isWatched) ClotubeStudioTokens.TextSecondary else ClotubeStudioTokens.TextPrimary,
-                        fontSize = 14.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
+                Row(
+                    modifier = Modifier.weight(1f),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    SequencePosterThumbnail(
+                        step = step,
+                        accessToken = accessToken
                     )
-                    if (item.releaseYear > 0) {
+
+                    Spacer(modifier = Modifier.width(14.dp))
+
+                    Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = "${item.releaseYear}",
-                            color = ClotubeStudioTokens.TextMuted,
-                            fontSize = 11.sp,
-                            style = ClotubeStudioTokens.TabularNumericStyle
+                            text = item.title,
+                            color = if (step.isWatched) ClotubeStudioTokens.TextSecondary else ClotubeStudioTokens.TextPrimary,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
+                        if (item.releaseYear > 0) {
+                            Text(
+                                text = "${item.releaseYear}",
+                                color = ClotubeStudioTokens.TextMuted,
+                                fontSize = 11.sp,
+                                style = ClotubeStudioTokens.TabularNumericStyle
+                            )
+                        }
                     }
                 }
 

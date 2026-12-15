@@ -1,12 +1,17 @@
 package com.clotube.desktop.data
 
 import androidx.compose.runtime.mutableIntStateOf
+import com.clotube.desktop.image.ArtworkProvenance
+import com.clotube.desktop.image.DesktopCanonicalImageCache
 import com.clotube.desktop.model.DesktopMediaItem
 import com.google.gson.GsonBuilder
 import com.google.gson.JsonParser
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.IOException
@@ -92,6 +97,7 @@ object DesktopSequenceManager {
     private val gson = GsonBuilder().setPrettyPrinting().create()
     private val memoryCache = ConcurrentHashMap<String, MutableList<WatchSequence>>()
     private val profileLocks = ConcurrentHashMap<String, Any>()
+    private val attemptedSequencePosterKeys = ConcurrentHashMap.newKeySet<String>()
 
     val sequenceRevision = mutableIntStateOf(0)
 
@@ -256,6 +262,73 @@ object DesktopSequenceManager {
                 BuiltInEntrySpec("The Lord of the Rings: The Two Towers", 2002, "2002-12-18", "tt0167261", "Middle-earth", listOf("The Two Towers")),
                 BuiltInEntrySpec("The Lord of the Rings: The Return of the King", 2003, "2003-12-17", "tt0167260", "Middle-earth", listOf("The Return of the King"))
             )
+        ),
+        BuiltInSlateSpec(
+            presetKey = "dhurandhar_release",
+            name = "Dhurandhar Official Release Order",
+            studioLabel = "Jio Studios",
+            excludedNormalizedTitles = setOf(
+                "dhurandhar the shooter",
+                "dhurandhar bhatawdekar",
+                "dhurandhar no1",
+                "dhurandhar no 1"
+            ),
+            entries = listOf(
+                BuiltInEntrySpec("Dhurandhar", 2025, "2025-12-05", "", "Dhurandhar"),
+                BuiltInEntrySpec(
+                    "Dhurandhar: The Revenge",
+                    2026,
+                    "2026-03-19",
+                    "",
+                    "Dhurandhar",
+                    listOf("Dhurandhar 2", "Dhurandhar Part 2")
+                )
+            )
+        ),
+        BuiltInSlateSpec(
+            presetKey = "kgf_release",
+            name = "K.G.F Official Release Order",
+            studioLabel = "Hombale Films",
+            entries = listOf(
+                BuiltInEntrySpec("K.G.F: Chapter 1", 2018, "2018-12-21", "", "K.G.F", listOf("KGF Chapter 1", "K.G.F Chapter 1", "KGF 1")),
+                BuiltInEntrySpec("K.G.F: Chapter 2", 2022, "2022-04-14", "", "K.G.F", listOf("KGF Chapter 2", "K.G.F Chapter 2", "KGF 2"))
+            )
+        ),
+        BuiltInSlateSpec(
+            presetKey = "baahubali_release",
+            name = "Baahubali Official Release Order",
+            studioLabel = "Arka Media Works",
+            entries = listOf(
+                BuiltInEntrySpec("Baahubali: The Beginning", 2015, "2015-07-10", "", "Baahubali", listOf("Bahubali: The Beginning", "Baahubali 1", "Bahubali 1")),
+                BuiltInEntrySpec("Baahubali 2: The Conclusion", 2017, "2017-04-28", "", "Baahubali", listOf("Bahubali 2: The Conclusion", "Baahubali 2", "Bahubali 2"))
+            )
+        ),
+        BuiltInSlateSpec(
+            presetKey = "pushpa_release",
+            name = "Pushpa Official Release Order",
+            studioLabel = "Mythri Movie Makers",
+            entries = listOf(
+                BuiltInEntrySpec("Pushpa: The Rise", 2021, "2021-12-17", "", "Pushpa", listOf("Pushpa: The Rise - Part 1", "Pushpa 1", "Pushpa")),
+                BuiltInEntrySpec("Pushpa 2: The Rule", 2024, "2024-12-05", "", "Pushpa", listOf("Pushpa: The Rule - Part 2", "Pushpa 2"))
+            )
+        ),
+        BuiltInSlateSpec(
+            presetKey = "drishyam_release",
+            name = "Drishyam Official Release Order",
+            studioLabel = "Panorama Studios",
+            entries = listOf(
+                BuiltInEntrySpec("Drishyam", 2015, "2015-07-31", "", "Drishyam"),
+                BuiltInEntrySpec("Drishyam 2", 2022, "2022-11-18", "", "Drishyam")
+            )
+        ),
+        BuiltInSlateSpec(
+            presetKey = "stree_release",
+            name = "Stree Official Release Order",
+            studioLabel = "Maddock Films",
+            entries = listOf(
+                BuiltInEntrySpec("Stree", 2018, "2018-08-31", "", "Stree"),
+                BuiltInEntrySpec("Stree 2", 2024, "2024-08-15", "", "Stree", listOf("Stree 2: Sarkate Ka Aatank"))
+            )
         )
     )
 
@@ -290,7 +363,7 @@ object DesktopSequenceManager {
 
     private fun entryMatchesBuiltInSpec(item: SequenceEntryItem, spec: BuiltInEntrySpec): Boolean {
         val itemImdb = item.imdbId?.trim()?.lowercase()?.takeIf { it.isNotBlank() }
-        if (itemImdb != null && itemImdb == spec.imdbId.lowercase()) {
+        if (itemImdb != null && spec.imdbId.isNotBlank() && itemImdb == spec.imdbId.lowercase()) {
             return true
         }
         val itemCatalogNorm = DesktopDriveCatalogMatcher.normalizeTitle(item.title)
@@ -402,6 +475,12 @@ object DesktopSequenceManager {
                 "mission_impossible_release" -> if ("mission impossible" in combinedHint || "paramount" in combinedHint) 2 else 0
                 "dark_knight_release" -> if ("dark knight" in combinedHint || "batman" in combinedHint) 2 else 0
                 "lotr_release" -> if ("lord of the rings" in combinedHint || "middle earth" in combinedHint) 2 else 0
+                "dhurandhar_release" -> if ("dhurandhar" in combinedHint) 2 else 0
+                "kgf_release" -> if ("kgf" in combinedHint || "k g f" in combinedHint) 2 else 0
+                "baahubali_release" -> if ("baahubali" in combinedHint || "bahubali" in combinedHint) 2 else 0
+                "pushpa_release" -> if ("pushpa" in combinedHint) 2 else 0
+                "drishyam_release" -> if ("drishyam" in combinedHint) 2 else 0
+                "stree_release" -> if ("stree" in combinedHint) 2 else 0
                 else -> 0
             }
 
@@ -534,32 +613,38 @@ object DesktopSequenceManager {
         imdbId: String? = null,
         tmdbId: Int? = null,
         driveMovies: List<DesktopMediaItem> = emptyList(),
-        driveSeries: List<DesktopMediaItem> = emptyList()
+        driveSeries: List<DesktopMediaItem> = emptyList(),
+        anchorCastAndDirectors: List<String> = emptyList()
     ): WatchSequence? = withContext(Dispatchers.IO) {
         if (email.isBlank() || title.isBlank()) return@withContext null
         val cleanTitle = title.trim()
         val cleanImdb = imdbId?.trim()?.takeIf { it.startsWith("tt", ignoreCase = true) }
+        val anchorYear = parseReleaseYear(year)
 
         // Step A: Built-In Studio Slate (0ms)
         val builtInSlate = findMatchingStudioSlate(cleanTitle, cleanImdb)
         if (builtInSlate?.presetKey != null) {
-            val existingPreset = getVisibleSequences(email).firstOrNull { it.presetKey == builtInSlate.presetKey }
-            if (existingPreset != null) {
-                val refreshedItems = linkItemsToDriveCatalog(existingPreset.items, driveMovies, driveSeries)
-                val updated = existingPreset.copy(
-                    items = refreshedItems,
-                    updatedAt = maxOf(System.currentTimeMillis(), existingPreset.updatedAt + 1L)
-                )
-                return@withContext saveOrReplaceSequence(email, updated)
-            }
-            return@withContext createFromPreset(email, builtInSlate.presetKey, driveMovies, driveSeries)
+            val linkedItems = linkItemsToDriveCatalog(builtInSlate.items, driveMovies, driveSeries)
+            val toSave = builtInSlate.copy(
+                id = UUID.randomUUID().toString(),
+                items = linkedItems,
+                updatedAt = System.currentTimeMillis(),
+                isDeleted = false
+            )
+            return@withContext upsertSequenceByNameOrPreset(email, toSave)
         }
 
         // Step B: TMDB Collection (fast 2.5s timeout; silent failover on ISP block / timeout)
         val tmdbSequence = runCatching {
-            val resolvedMovieId = tmdbId?.takeIf { it > 0 } ?: cleanImdb?.let { id ->
-                resolveTmdbMovieIdByImdbId(id, timeoutMs = TMDB_FAST_TIMEOUT_MS)
-            }
+            val resolvedMovieId = tmdbId?.takeIf { it > 0 }
+                ?: cleanImdb?.let { id ->
+                    resolveTmdbMovieIdByImdbId(id, timeoutMs = TMDB_FAST_TIMEOUT_MS)
+                }
+                ?: resolveTmdbMovieIdBySearch(
+                    title = cleanTitle,
+                    year = anchorYear.takeIf { it > 0 },
+                    timeoutMs = TMDB_FAST_TIMEOUT_MS
+                )
             if (resolvedMovieId != null && resolvedMovieId > 0) {
                 fetchTmdbCollectionSequence(
                     tmdbMovieId = resolvedMovieId,
@@ -572,29 +657,26 @@ object DesktopSequenceManager {
         }.getOrNull()
 
         if (tmdbSequence != null && tmdbSequence.items.size >= 2) {
-            val existingTmdb = tmdbSequence.presetKey?.let { key ->
-                getVisibleSequences(email).firstOrNull { it.presetKey == key }
-            }
             val linkedItems = linkItemsToDriveCatalog(tmdbSequence.items, driveMovies, driveSeries)
-            val toSave = if (existingTmdb != null) {
-                existingTmdb.copy(
-                    items = linkedItems,
-                    updatedAt = maxOf(System.currentTimeMillis(), existingTmdb.updatedAt + 1L)
-                )
-            } else {
-                tmdbSequence.copy(
-                    id = UUID.randomUUID().toString(),
-                    items = linkedItems,
-                    updatedAt = System.currentTimeMillis(),
-                    isDeleted = false
-                )
-            }
-            return@withContext saveOrReplaceSequence(email, toSave)
+            val toSave = tmdbSequence.copy(
+                id = UUID.randomUUID().toString(),
+                items = linkedItems,
+                updatedAt = System.currentTimeMillis(),
+                isDeleted = false
+            )
+            return@withContext upsertSequenceByNameOrPreset(email, toSave)
         }
 
-        // Step C: ISP-Resilient Fallback (Cinemeta + IMDb Suggestion + Apple iTunes)
+        // Step C: ISP-Resilient Fallback (Cinemeta + IMDb Suggestion + Apple iTunes + Drive) with strict continuity gates
         val baseFranchise = extractBaseFranchiseName(cleanTitle).ifBlank { cleanTitle }
-        val fallbackItems = resolveFranchiseViaResilientSources(baseFranchise)
+        val fallbackItems = resolveFranchiseViaResilientSources(
+            anchorTitle = cleanTitle,
+            anchorYear = anchorYear,
+            anchorImdbId = cleanImdb,
+            baseFranchise = baseFranchise,
+            anchorCastAndDirectors = anchorCastAndDirectors,
+            driveMovies = driveMovies
+        )
         if (fallbackItems.size < 2) return@withContext null
 
         val linkedFallback = linkItemsToDriveCatalog(fallbackItems, driveMovies, driveSeries)
@@ -604,39 +686,44 @@ object DesktopSequenceManager {
             "$baseFranchise Collection"
         }
         val slugKey = "franchise_${DesktopDriveCatalogMatcher.normalizeTitle(baseFranchise).replace(' ', '_')}"
-        val existingFallback = getVisibleSequences(email).firstOrNull {
-            it.presetKey == slugKey || it.name.equals(franchiseName, ignoreCase = true)
-        }
-        val sequenceToSave = if (existingFallback != null) {
-            existingFallback.copy(
-                items = linkedFallback,
-                updatedAt = maxOf(System.currentTimeMillis(), existingFallback.updatedAt + 1L)
-            )
-        } else {
-            WatchSequence(
-                id = UUID.randomUUID().toString(),
-                name = franchiseName,
-                studioLabel = "Official Release Order",
-                presetKey = slugKey,
-                items = linkedFallback,
-                updatedAt = System.currentTimeMillis(),
-                isDeleted = false
-            )
-        }
-        return@withContext saveOrReplaceSequence(email, sequenceToSave)
+        val sequenceToSave = WatchSequence(
+            id = UUID.randomUUID().toString(),
+            name = franchiseName,
+            studioLabel = "Official Release Order",
+            presetKey = slugKey,
+            items = linkedFallback,
+            updatedAt = System.currentTimeMillis(),
+            isDeleted = false
+        )
+        return@withContext upsertSequenceByNameOrPreset(email, sequenceToSave)
     }
 
-    private fun saveOrReplaceSequence(email: String, sequence: WatchSequence): WatchSequence? {
+    private fun upsertSequenceByNameOrPreset(email: String, incoming: WatchSequence): WatchSequence? {
         val local = loadLocalSync(email)
+        val incomingNormName = normalizeEntryTitle(incoming.name)
         return synchronized(getProfileLock(email)) {
             val candidateList = local.toMutableList()
-            val idx = candidateList.indexOfFirst { it.id == sequence.id }
-            if (idx >= 0) {
-                candidateList[idx] = sequence
-            } else {
-                candidateList.add(sequence)
+            val idx = candidateList.indexOfFirst { existing ->
+                !existing.isDeleted && (
+                    existing.id == incoming.id ||
+                        (!incoming.presetKey.isNullOrBlank() && existing.presetKey == incoming.presetKey) ||
+                        (incomingNormName.isNotBlank() && normalizeEntryTitle(existing.name) == incomingNormName)
+                    )
             }
-            if (commitCandidateListLocked(email, local, candidateList)) sequence else null
+            val finalSequence = if (idx >= 0) {
+                val existing = candidateList[idx]
+                existing.copy(
+                    name = incoming.name,
+                    studioLabel = incoming.studioLabel,
+                    presetKey = incoming.presetKey ?: existing.presetKey,
+                    items = incoming.items,
+                    updatedAt = maxOf(System.currentTimeMillis(), existing.updatedAt + 1L),
+                    isDeleted = false
+                ).also { candidateList[idx] = it }
+            } else {
+                incoming.copy(isDeleted = false).also { candidateList.add(it) }
+            }
+            if (commitCandidateListLocked(email, local, candidateList)) finalSequence else null
         }
     }
 
@@ -649,6 +736,34 @@ object DesktopSequenceManager {
         val movieResults = root.getAsJsonArray("movie_results") ?: return null
         val first = movieResults.firstOrNull()?.takeIf { it.isJsonObject }?.asJsonObject ?: return null
         return first.get("id")?.takeIf { !it.isJsonNull }?.asInt?.takeIf { it > 0 }
+    }
+
+    private fun resolveTmdbMovieIdBySearch(title: String, year: Int?, timeoutMs: Int): Int? {
+        val cleanTitle = title.trim()
+        if (cleanTitle.isBlank()) return null
+        val encoded = URLEncoder.encode(cleanTitle, "UTF-8")
+        val yearParam = if (year != null && year in 1800..2199) "&year=$year" else ""
+        val json = fetchHttpJson(
+            "https://api.themoviedb.org/3/search/movie?api_key=$TMDB_API_KEY&query=$encoded$yearParam",
+            timeoutMs = timeoutMs
+        ) ?: return null
+        val root = runCatching { JsonParser.parseString(json).asJsonObject }.getOrNull() ?: return null
+        val results = root.getAsJsonArray("results") ?: return null
+        val targetNorm = DesktopDriveCatalogMatcher.normalizeTitle(cleanTitle).ifBlank { normalizeEntryTitle(cleanTitle) }
+        for (elem in results) {
+            if (!elem.isJsonObject) continue
+            val obj = elem.asJsonObject
+            val id = obj.get("id")?.takeIf { !it.isJsonNull }?.asInt?.takeIf { it > 0 } ?: continue
+            val candTitle = (obj.get("title") ?: obj.get("original_title"))
+                ?.takeIf { !it.isJsonNull }?.asString?.trim().orEmpty()
+            val candNorm = DesktopDriveCatalogMatcher.normalizeTitle(candTitle).ifBlank { normalizeEntryTitle(candTitle) }
+            if (candNorm != targetNorm) continue
+            val candYear = parseReleaseYear(obj.get("release_date")?.takeIf { !it.isJsonNull }?.asString)
+            if (year == null || year <= 0 || candYear <= 0 || abs(candYear - year) <= 1) {
+                return id
+            }
+        }
+        return null
     }
 
     internal fun extractBaseFranchiseName(rawTitle: String): String {
@@ -696,14 +811,54 @@ object DesktopSequenceManager {
         val releaseDate: String,
         val imdbId: String?,
         val posterUrl: String?,
-        val sourcePriority: Int
+        val sourcePriority: Int,
+        val castAndCrew: Set<String> = emptySet()
     )
 
-    private suspend fun resolveFranchiseViaResilientSources(baseFranchise: String): List<SequenceEntryItem> = coroutineScope {
+    private fun isExplicitSequelRemainder(remainder: String): Boolean {
+        if (remainder.isEmpty()) return true
+        val exactPatterns = setOf(
+            "2", "3", "4", "5", "6",
+            "ii", "iii", "iv", "v",
+            "part 2", "part two", "part ii", "part 3", "part three", "part iii",
+            "chapter 2", "chapter two", "chapter 3", "chapter three",
+            "vol 2", "volume 2", "vol 3", "volume 3",
+            "returns", "reloaded", "revolutions", "resurrections",
+            "the revenge", "revenge", "forever", "final", "endgame",
+            "infinity war", "legacy", "origins", "beginnings",
+            "reborn", "awakens", "2049", "2099"
+        )
+        if (remainder in exactPatterns) return true
+
+        val prefixPatterns = listOf(
+            "2 ", "3 ", "4 ", "5 ", "6 ",
+            "ii ", "iii ", "iv ", "v ",
+            "part 2 ", "part two ", "part ii ",
+            "chapter 2 ", "chapter two ",
+            "vol 2 ", "volume 2 ",
+            "rise of ", "dawn of ", "war for "
+        )
+        return prefixPatterns.any { remainder.startsWith(it) }
+    }
+
+    private suspend fun resolveFranchiseViaResilientSources(
+        anchorTitle: String,
+        anchorYear: Int,
+        anchorImdbId: String?,
+        baseFranchise: String,
+        anchorCastAndDirectors: List<String>,
+        driveMovies: List<DesktopMediaItem>
+    ): List<SequenceEntryItem> = coroutineScope {
         val baseNorm = DesktopDriveCatalogMatcher.normalizeTitle(baseFranchise)
             .ifBlank { normalizeEntryTitle(baseFranchise) }
-        val baseWords = baseNorm.split(Regex("""\s+""")).filter { it.isNotBlank() }
-        if (baseWords.isEmpty()) return@coroutineScope emptyList()
+        val anchorNorm = DesktopDriveCatalogMatcher.normalizeTitle(anchorTitle)
+            .ifBlank { normalizeEntryTitle(anchorTitle) }
+        if (baseNorm.isBlank()) return@coroutineScope emptyList()
+
+        val anchorPeople = anchorCastAndDirectors
+            .map { it.trim().lowercase() }
+            .filter { it.isNotBlank() }
+            .toSet()
 
         val encoded = URLEncoder.encode(baseFranchise, "UTF-8")
         val imdbSlug = baseFranchise.lowercase()
@@ -722,7 +877,25 @@ object DesktopSequenceManager {
             fetchItunesFranchiseCandidates("https://itunes.apple.com/search?term=$encoded&entity=movie&limit=20")
         }
 
-        val allCandidates = cinemetaDeferred.await() + imdbDeferred.await() + itunesDeferred.await()
+        val driveCandidates = driveMovies.mapNotNull { media ->
+            if (media.isSeries || media.title.isBlank()) return@mapNotNull null
+            val mediaYear = parseReleaseYear(media.releaseYear).takeIf { it > 0 }
+                ?: DesktopWatchlistManager.extractYear(media.title)
+                ?: 0
+            FranchiseCandidate(
+                title = media.title.trim(),
+                normalizedTitle = DesktopDriveCatalogMatcher.normalizeTitle(media.title)
+                    .ifBlank { normalizeEntryTitle(media.title) },
+                releaseYear = mediaYear,
+                releaseDate = if (mediaYear > 0) "$mediaYear" else "",
+                imdbId = null,
+                posterUrl = media.thumbnailUrl?.takeIf { it.isNotBlank() }
+                    ?: media.fallbackThumbnailUrl?.takeIf { it.isNotBlank() },
+                sourcePriority = 4
+            )
+        }
+
+        val allCandidates = cinemetaDeferred.await() + imdbDeferred.await() + itunesDeferred.await() + driveCandidates
         val excludedKeywords = listOf(
             "making of",
             "documentary",
@@ -733,16 +906,54 @@ object DesktopSequenceManager {
             "bonus",
             "tribute",
             "parody",
+            "spoof",
             "soundtrack"
+        )
+        val nonSequelKnockoffs = setOf(
+            "no1",
+            "no 1",
+            "the shooter",
+            "bhatawdekar",
+            "making of",
+            "documentary",
+            "parody",
+            "spoof"
         )
 
         val filtered = allCandidates.filter { cand ->
             val lowerTitle = cand.title.lowercase()
             if (excludedKeywords.any { it in lowerTitle }) return@filter false
+
             val candNorm = cand.normalizedTitle
             if (candNorm.isBlank()) return@filter false
-            val candWords = candNorm.split(Regex("""\s+""")).filter { it.isNotBlank() }.toSet()
-            candNorm.startsWith(baseNorm) || baseWords.all { it in candWords }
+
+            // Gate 1: Exact Base-Title Prefix Match
+            if (candNorm != baseNorm && !candNorm.startsWith("$baseNorm ")) return@filter false
+
+            // Gate 2: Explicit Sequel Suffix OR Shared Lead Cast/Director (excluding knockoffs)
+            val remainder = if (candNorm == baseNorm) "" else candNorm.removePrefix("$baseNorm ").trim()
+            if (remainder.isNotEmpty() && nonSequelKnockoffs.any { knockoff ->
+                    remainder == knockoff ||
+                        remainder.startsWith("$knockoff ") ||
+                        remainder.endsWith(" $knockoff") ||
+                        " $knockoff " in remainder
+                }
+            ) {
+                return@filter false
+            }
+
+            val hasSharedCastOrDirector = anchorPeople.isNotEmpty() &&
+                cand.castAndCrew.any { person -> person in anchorPeople }
+            if (!isExplicitSequelRemainder(remainder) && !hasSharedCastOrDirector) {
+                return@filter false
+            }
+
+            // Gate 3: Release-Era Sanity Check (±12 years from anchor release year)
+            if (anchorYear > 0 && cand.releaseYear > 0 && abs(cand.releaseYear - anchorYear) > 12) {
+                return@filter false
+            }
+
+            true
         }
 
         // Deduplicate by IMDb ID or (normalizedTitle, releaseYear)
@@ -775,7 +986,8 @@ object DesktopSequenceManager {
                     releaseDate = bestDate,
                     imdbId = bestImdb,
                     posterUrl = bestPoster,
-                    sourcePriority = minOf(existing.sourcePriority, cand.sourcePriority)
+                    sourcePriority = minOf(existing.sourcePriority, cand.sourcePriority),
+                    castAndCrew = existing.castAndCrew + cand.castAndCrew
                 )
             }
         }
@@ -795,6 +1007,15 @@ object DesktopSequenceManager {
                     { it.title }
                 )
             )
+
+        val containsAnchor = sorted.any { cand ->
+            (!anchorImdbId.isNullOrBlank() && cand.imdbId.equals(anchorImdbId, ignoreCase = true)) ||
+                (cand.normalizedTitle == anchorNorm &&
+                    (anchorYear <= 0 || cand.releaseYear <= 0 || abs(cand.releaseYear - anchorYear) <= 1))
+        }
+        if (sorted.size < 2 || !containsAnchor) {
+            return@coroutineScope emptyList()
+        }
 
         sorted.mapIndexed { idx, cand ->
             SequenceEntryItem(
@@ -825,6 +1046,14 @@ object DesktopSequenceManager {
             val releaseInfo = obj.get("releaseInfo")?.takeIf { !it.isJsonNull }?.asString?.trim().orEmpty()
             val year = parseReleaseYear(releaseInfo)
             val poster = obj.get("poster")?.takeIf { !it.isJsonNull }?.asString?.trim()?.takeIf { it.isNotBlank() }
+            val people = buildSet {
+                obj.get("cast")?.takeIf { it.isJsonArray }?.asJsonArray?.forEach { p ->
+                    p.takeIf { !it.isJsonNull }?.asString?.trim()?.lowercase()?.takeIf { it.isNotBlank() }?.let(::add)
+                }
+                obj.get("director")?.takeIf { it.isJsonArray }?.asJsonArray?.forEach { p ->
+                    p.takeIf { !it.isJsonNull }?.asString?.trim()?.lowercase()?.takeIf { it.isNotBlank() }?.let(::add)
+                }
+            }
             FranchiseCandidate(
                 title = title,
                 normalizedTitle = DesktopDriveCatalogMatcher.normalizeTitle(title).ifBlank { normalizeEntryTitle(title) },
@@ -832,7 +1061,8 @@ object DesktopSequenceManager {
                 releaseDate = if (year > 0) "$year" else "",
                 imdbId = id,
                 posterUrl = poster,
-                sourcePriority = 1
+                sourcePriority = 1,
+                castAndCrew = people
             )
         }
     }
@@ -853,6 +1083,11 @@ object DesktopSequenceManager {
             val year = obj.get("y")?.takeIf { !it.isJsonNull }?.asInt ?: 0
             val poster = obj.get("i")?.takeIf { it.isJsonObject }?.asJsonObject
                 ?.get("imageUrl")?.takeIf { !it.isJsonNull }?.asString?.trim()?.takeIf { it.isNotBlank() }
+            val people = obj.get("s")?.takeIf { !it.isJsonNull }?.asString
+                ?.split(",")
+                ?.mapNotNull { it.trim().lowercase().takeIf { name -> name.isNotBlank() } }
+                ?.toSet()
+                ?: emptySet()
             FranchiseCandidate(
                 title = title,
                 normalizedTitle = DesktopDriveCatalogMatcher.normalizeTitle(title).ifBlank { normalizeEntryTitle(title) },
@@ -860,7 +1095,8 @@ object DesktopSequenceManager {
                 releaseDate = if (year > 0) "$year" else "",
                 imdbId = id,
                 posterUrl = poster,
-                sourcePriority = 2
+                sourcePriority = 2,
+                castAndCrew = people
             )
         }
     }
@@ -879,6 +1115,7 @@ object DesktopSequenceManager {
             val year = parseReleaseYear(cleanDate.ifBlank { rawDate })
             val rawArt = obj.get("artworkUrl100")?.takeIf { !it.isJsonNull }?.asString?.trim().orEmpty()
             val poster = rawArt.takeIf { it.isNotBlank() }?.replace("100x100bb", "600x900bb")
+            val artist = obj.get("artistName")?.takeIf { !it.isJsonNull }?.asString?.trim()?.lowercase()?.takeIf { it.isNotBlank() }
             FranchiseCandidate(
                 title = title,
                 normalizedTitle = DesktopDriveCatalogMatcher.normalizeTitle(title).ifBlank { normalizeEntryTitle(title) },
@@ -886,7 +1123,8 @@ object DesktopSequenceManager {
                 releaseDate = cleanDate,
                 imdbId = null,
                 posterUrl = poster,
-                sourcePriority = 3
+                sourcePriority = 3,
+                castAndCrew = if (artist != null) setOf(artist) else emptySet()
             )
         }
     }
@@ -1433,6 +1671,133 @@ object DesktopSequenceManager {
             totalCount = steps.size,
             upNextStep = upNext
         )
+    }
+
+    suspend fun resolveMissingSequencePosters(
+        email: String,
+        sequenceId: String,
+        driveMovies: List<DesktopMediaItem>,
+        driveSeries: List<DesktopMediaItem>
+    ): Boolean = withContext(Dispatchers.IO) {
+        if (email.isBlank() || sequenceId.isBlank()) return@withContext false
+
+        val targetSequence = synchronized(getProfileLock(email)) {
+            loadLocalSync(email).firstOrNull { it.id == sequenceId && !it.isDeleted }
+        } ?: return@withContext false
+
+        if (targetSequence.items.none { it.posterUrl.isNullOrBlank() }) {
+            return@withContext false
+        }
+
+        val drivePosterMap = HashMap<String, String>()
+        (driveMovies.asSequence() + driveSeries.asSequence()).forEach { media ->
+            val url = media.thumbnailUrl?.trim().orEmpty()
+            if (url.isNotBlank() && DesktopCanonicalImageCache.classifyProvenance(url) == ArtworkProvenance.OFFICIAL_CATALOG) {
+                val norm = DesktopDriveCatalogMatcher.normalizeTitle(media.title)
+                if (norm.isNotBlank()) {
+                    drivePosterMap.putIfAbsent(norm, url)
+                }
+            }
+        }
+
+        val watchlistPosterMap = HashMap<String, String>()
+        DesktopWatchlistManager.getVisibleEntries(email).forEach { entry ->
+            val url = entry.posterUrl?.trim().orEmpty()
+            if (url.isNotBlank()) {
+                if (entry.normalizedTitle.isNotBlank()) {
+                    watchlistPosterMap.putIfAbsent(entry.normalizedTitle, url)
+                }
+                val catalogNorm = DesktopDriveCatalogMatcher.normalizeTitle(entry.title)
+                if (catalogNorm.isNotBlank()) {
+                    watchlistPosterMap.putIfAbsent(catalogNorm, url)
+                }
+            }
+        }
+
+        val resolvedByItemId = ConcurrentHashMap<String, String>()
+        val itemsToFetch = mutableListOf<SequenceEntryItem>()
+
+        for (item in targetSequence.items) {
+            if (!item.posterUrl.isNullOrBlank()) continue
+            val catalogNorm = DesktopDriveCatalogMatcher.normalizeTitle(item.title)
+            val localPoster = drivePosterMap[catalogNorm]
+                ?: drivePosterMap[item.normalizedTitle]
+                ?: watchlistPosterMap[item.normalizedTitle]
+                ?: watchlistPosterMap[catalogNorm]
+            if (!localPoster.isNullOrBlank()) {
+                resolvedByItemId[item.id] = localPoster
+                DesktopCanonicalImageCache.registerOfficialArtworkUrl(
+                    canonicalKey = "sequence_poster_${item.id}",
+                    officialUrl = localPoster,
+                    linkedMediaId = item.driveId
+                )
+            } else if (attemptedSequencePosterKeys.add("${sequenceId}_${item.id}")) {
+                itemsToFetch.add(item)
+            }
+        }
+
+        if (itemsToFetch.isNotEmpty()) {
+            val semaphore = Semaphore(4)
+            coroutineScope {
+                itemsToFetch.map { item ->
+                    async {
+                        semaphore.withPermit {
+                            val resolvedUrl = runCatching {
+                                val query = if (item.releaseYear > 0) "${item.title} (${item.releaseYear})" else item.title
+                                if (item.mediaType == WatchlistMediaType.SERIES) {
+                                    DesktopOnlineMetadataResolver.resolveSeries(query).posterUrl
+                                } else {
+                                    DesktopOnlineMetadataResolver.resolveMovie(query).posterUrl
+                                }.trim()
+                            }.getOrNull().orEmpty()
+
+                            if (resolvedUrl.isNotBlank()) {
+                                resolvedByItemId[item.id] = resolvedUrl
+                                DesktopCanonicalImageCache.registerOfficialArtworkUrl(
+                                    canonicalKey = "sequence_poster_${item.id}",
+                                    officialUrl = resolvedUrl,
+                                    linkedMediaId = item.driveId
+                                )
+                            }
+                        }
+                    }
+                }.awaitAll()
+            }
+        }
+
+        if (resolvedByItemId.isEmpty()) return@withContext false
+
+        synchronized(getProfileLock(email)) {
+            val local = loadLocalSync(email)
+            val idx = local.indexOfFirst { it.id == sequenceId && !it.isDeleted }
+            if (idx < 0) return@withContext false
+            val current = local[idx]
+            var anyUpdated = false
+            val updatedItems = current.items.map { item ->
+                if (!item.posterUrl.isNullOrBlank()) {
+                    item
+                } else {
+                    val resolved = resolvedByItemId[item.id]
+                    if (!resolved.isNullOrBlank()) {
+                        anyUpdated = true
+                        item.copy(posterUrl = resolved)
+                    } else {
+                        item
+                    }
+                }
+            }
+            if (!anyUpdated) return@withContext false
+
+            val now = System.currentTimeMillis()
+            val updatedSequence = current.copy(
+                items = updatedItems,
+                updatedAt = if (now > current.updatedAt) now else current.updatedAt + 1L
+            )
+            val candidate = local.toMutableList().apply {
+                this[idx] = updatedSequence
+            }
+            commitCandidateListLocked(email, local, candidate)
+        }
     }
 
     fun findNextInAnySequence(

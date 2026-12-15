@@ -3650,7 +3650,13 @@ fun ImdbStyleTitleDetailScreen(
                                 tmdbId = detail.tmdbId.takeIf { it > 0L }?.toInt(),
                                 searchResult = result,
                                 userEmail = userEmail,
-                                accessToken = accessToken
+                                accessToken = accessToken,
+                                anchorCastAndDirectors = (
+                                    detail.directors +
+                                        detail.castCredits.map { it.name } +
+                                        detail.stars +
+                                        result.castSubtitle.split(",").map { it.trim() }
+                                    ).filter { it.isNotBlank() }.distinct()
                             )
                             val isInWatchlist = currentStatus == WatchlistStatus.WATCHED ||
                                 currentStatus == WatchlistStatus.WATCH_LATER ||
@@ -5716,7 +5722,11 @@ fun ExternalTitlePreviewModal(
                                 tmdbId = null,
                                 searchResult = enrichedResult,
                                 userEmail = userEmail,
-                                accessToken = accessToken
+                                accessToken = accessToken,
+                                anchorCastAndDirectors = enrichedResult.castSubtitle
+                                    .split(",")
+                                    .map { it.trim() }
+                                    .filter { it.isNotBlank() }
                             )
                             val isInWatchlist = activeStatus == WatchlistStatus.WATCHED ||
                                 activeStatus == WatchlistStatus.WATCH_LATER ||
@@ -5773,7 +5783,8 @@ private fun SaveFranchiseInReleaseOrderButton(
     tmdbId: Int?,
     searchResult: GlobalSearchResult,
     userEmail: String,
-    accessToken: String
+    accessToken: String,
+    anchorCastAndDirectors: List<String> = emptyList()
 ) {
     val coroutineScope = rememberCoroutineScope()
     var isResolvingFranchise by remember(searchResult.id, title) { mutableStateOf(false) }
@@ -5826,7 +5837,8 @@ private fun SaveFranchiseInReleaseOrderButton(
                                 imdbId = imdbId,
                                 tmdbId = candidateTmdbId,
                                 driveMovies = driveMovies,
-                                driveSeries = emptyList()
+                                driveSeries = emptyList(),
+                                anchorCastAndDirectors = anchorCastAndDirectors
                             )
                         }
 
@@ -5834,7 +5846,7 @@ private fun SaveFranchiseInReleaseOrderButton(
                             DesktopSequenceSync.pushLocalSequences(userEmail, accessToken)
                             feedbackMessage = "Saved '${resolvedSeq.name}' (${resolvedSeq.items.size} movies)" to true
                         } else {
-                            feedbackMessage = "No multi-movie franchise found" to false
+                            feedbackMessage = "No multi-movie franchise found for this title" to false
                         }
                         isResolvingFranchise = false
                     }
