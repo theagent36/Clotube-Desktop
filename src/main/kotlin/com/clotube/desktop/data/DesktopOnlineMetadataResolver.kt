@@ -16,6 +16,7 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.URI
@@ -184,6 +185,20 @@ data class ImdbPageDetail(
     val ratingFromImdb: Boolean = false
 )
 
+data class PauseScreenMetadata(
+    val title: String,
+    val logoUrl: String? = null,
+    val fallbackLogoUrl: String? = null,
+    val episodeTitle: String = "",
+    val year: String = "",
+    val rating: Double = 0.0,
+    val contentRating: String = "",
+    val seasonNumber: Int = 0,
+    val episodeNumber: Int = 0,
+    val synopsis: String = "",
+    val isSeries: Boolean = false
+)
+
 typealias SeriesMetadata = SeriesOnlineMeta
 typealias EpisodeMetadata = EpisodeOnlineMeta
 
@@ -201,6 +216,7 @@ object DesktopOnlineMetadataResolver {
     private val resolvedTrailerQualityCache = ConcurrentHashMap<String, List<TrailerQualityOption>>()
     private val youtubeLookupAttemptedCacheKeys = ConcurrentHashMap.newKeySet<String>()
     private val trailerCaptionsCache = ConcurrentHashMap<String, List<SubtitleCue>>()
+    private val pauseMetadataCache = ConcurrentHashMap<String, PauseScreenMetadata>()
     @Volatile
     private var cachedYoutubeVisitorData: String? = null
     @Volatile
@@ -651,6 +667,7 @@ object DesktopOnlineMetadataResolver {
         resolvedTrailerStreamCache.clear()
         resolvedTrailerQualityCache.clear()
         trailerCaptionsCache.clear()
+        pauseMetadataCache.clear()
     }
 
     // -------------------------------------------------------------------------
@@ -6341,5 +6358,396 @@ object DesktopOnlineMetadataResolver {
             }
         }
         return ""
+    }
+
+    // -------------------------------------------------------------------------
+    // NETFLIX-STYLE PAUSE OVERLAY METADATA RESOLVER
+    // -------------------------------------------------------------------------
+
+    private suspend fun fetchPauseJsonWithTimeout(endpoint: String): String? =
+        withContext(Dispatchers.IO) {
+            withTimeoutOrNull(4500L) {
+                executeBulletproofHttpGet(endpoint)
+            }
+        }
+
+    private fun extractFourDigitYear(raw: String?): String {
+        if (raw.isNullOrBlank()) return ""
+        return Regex("\\b(19\\d{2}|20\\d{2})\\b").find(raw)?.groupValues?.getOrNull(1).orEmpty()
+    }
+
+    suspend fun resolvePauseMetadata(
+        cacheKey: String,
+        title: String,
+        isSeries: Boolean,
+        seasonNumber: Int = 0,
+        episodeNumber: Int = 0,
+        fallbackEpisodeTitle: String = "",
+        fallbackSynopsis: String = "",
+        imdbIdHint: String? = null
+    ): PauseScreenMetadata {
+        val fullCacheKey = "${cacheKey}_${seasonNumber}_${episodeNumber}"
+        pauseMetadataCache[fullCacheKey]?.let { return it }
+
+        return withContext(Dispatchers.IO) {
+            pauseMetadataCache[fullCacheKey]?.let { return@withContext it }
+
+            val (normalizedTitle, extractedYear) = normalizeTitleAndYearForPoster(title, null)
+            val cleanTitle = normalizedTitle.ifBlank { title.trim() }
+            val cleanYearHint = extractedYear?.trim().orEmpty()
+
+            var imdbId = imdbIdHint?.trim()?.takeIf { it.startsWith("tt") }.orEmpty()
+            var tmdbId = -1L
+
+            if (imdbId.isBlank() && cleanTitle.isNotBlank()) {
+                val slug = cleanTitle.lowercase().replace(Regex("[^a-z0-9]+"), "_").trim('_')
+                val encodedPath = URLEncoder.encode(cleanTitle, "UTF-8").replace("+", "%20")
+                val suggestionEndpoints = buildList {
+                    add("https://v3.sg.media-imdb.com/suggestion/x/$encodedPath.json")
+                    if (slug.isNotBlank()) {
+                        add("https://v3.sg.media-imdb.com/suggestion/x/$slug.json")
+                    }
+                }
+                val targetQids = if (isSeries) setOf("tvseries", "tvminiseries") else setOf("movie", "tvmovie")
+                for (endpoint in suggestionEndpoints) {
+                    if (imdbId.isNotBlank()) break
+                    val jsonText = fetchPauseJsonWithTimeout(endpoint) ?: continue
+                    val results = parseImdbSuggestionArray(jsonText) ?: continue
+                    var bestId = ""
+                    var bestScore = Int.MIN_VALUE
+                    for (i in 0 until results.size()) {
+                        val item = results.get(i)?.takeIf { it.isJsonObject }?.asJsonObject ?: continue
+                        val itemId = item.get("id")?.takeIf { !it.isJsonNull }?.asString?.trim().orEmpty()
+                        if (!itemId.startsWith("tt")) continue
+                        val itemTitle = item.get("l")?.takeIf { !it.isJsonNull }?.asString?.trim().orEmpty()
+                        val itemYear = item.get("y")?.takeIf { !it.isJsonNull && it.isJsonPrimitive }?.let {
+                            runCatching { it.asInt.toString() }.getOrNull()
+                        }.orEmpty()
+                        val qid = item.get("qid")?.takeIf { !it.isJsonNull }?.asString?.trim()?.lowercase().orEmpty()
+                        var score = 0
+                        if (itemTitle.equals(cleanTitle, ignoreCase = true)) score += 100
+                        else if (isTitleSimilar(cleanTitle, itemTitle)) score += 50
+                        if (qid in targetQids) score += 40
+                        if (cleanYearHint.isNotBlank() && itemYear == cleanYearHint) score += 30
+                        score -= i
+                        if (score > bestScore) {
+                            bestScore = score
+                            bestId = itemId
+                        }
+                    }
+                    if (bestId.startsWith("tt")) {
+                        imdbId = bestId
+                    }
+                }
+            }
+
+            if (imdbId.startsWith("tt")) {
+                val findJson = fetchPauseJsonWithTimeout(
+                    "https://api.themoviedb.org/3/find/$imdbId?api_key=$TMDB_API_KEY&external_source=imdb_id"
+                )
+                if (!findJson.isNullOrBlank()) {
+                    runCatching {
+                        val root = JsonParser.parseString(findJson).asJsonObject
+                        val primaryKey = if (isSeries) "tv_results" else "movie_results"
+                        val secondaryKey = if (isSeries) "movie_results" else "tv_results"
+                        val arr = root.getAsJsonArray(primaryKey)?.takeIf { it.size() > 0 }
+                            ?: root.getAsJsonArray(secondaryKey)?.takeIf { it.size() > 0 }
+                        tmdbId = arr?.get(0)?.asJsonObject?.get("id")?.asLong ?: -1L
+                    }
+                }
+            }
+
+            if (tmdbId <= 0L && cleanTitle.isNotBlank()) {
+                val encodedTitle = URLEncoder.encode(cleanTitle, "UTF-8")
+                val searchType = if (isSeries) "tv" else "movie"
+                val yearParam = if (cleanYearHint.isNotBlank()) {
+                    if (isSeries) "&first_air_date_year=$cleanYearHint" else "&primary_release_year=$cleanYearHint"
+                } else ""
+                val searchUrls = buildList {
+                    if (yearParam.isNotBlank()) {
+                        add("https://api.themoviedb.org/3/search/$searchType?api_key=$TMDB_API_KEY&query=$encodedTitle$yearParam")
+                    }
+                    add("https://api.themoviedb.org/3/search/$searchType?api_key=$TMDB_API_KEY&query=$encodedTitle")
+                }
+                for (searchUrl in searchUrls) {
+                    if (tmdbId > 0L) break
+                    val searchJson = fetchPauseJsonWithTimeout(searchUrl) ?: continue
+                    runCatching {
+                        val results = JsonParser.parseString(searchJson).asJsonObject.getAsJsonArray("results")
+                        if (results != null && results.size() > 0) {
+                            tmdbId = results.get(0).asJsonObject.get("id")?.asLong ?: -1L
+                        }
+                    }
+                }
+            }
+
+            if (tmdbId > 0L && imdbId.isBlank()) {
+                val extType = if (isSeries) "tv" else "movie"
+                val extJson = fetchPauseJsonWithTimeout(
+                    "https://api.themoviedb.org/3/$extType/$tmdbId/external_ids?api_key=$TMDB_API_KEY"
+                )
+                if (!extJson.isNullOrBlank()) {
+                    runCatching {
+                        val resolvedImdb = JsonParser.parseString(extJson).asJsonObject
+                            .get("imdb_id")?.takeIf { !it.isJsonNull }?.asString?.trim().orEmpty()
+                        if (resolvedImdb.startsWith("tt")) {
+                            imdbId = resolvedImdb
+                        }
+                    }
+                }
+            }
+
+            var resolvedTitle = title.trim().ifBlank { cleanTitle }
+            var logoUrl: String? = if (imdbId.startsWith("tt")) {
+                "https://images.metahub.space/logo/medium/$imdbId/img"
+            } else {
+                null
+            }
+            var fallbackLogoUrl: String? = null
+            var resolvedYear = cleanYearHint
+            var resolvedRating = 0.0
+            var resolvedContentRating = ""
+            var resolvedEpisodeTitle = ""
+            var resolvedEpisodeSynopsis = ""
+            var resolvedSeriesOrMovieSynopsis = ""
+
+            val metaType = if (isSeries) "series" else "movie"
+            val tmdbType = if (isSeries) "tv" else "movie"
+
+            val (cinemetaJson, tmdbDetailsJson, tmdbImagesJson) = coroutineScope {
+                val cinemetaDeferred = async {
+                    if (imdbId.startsWith("tt")) {
+                        fetchPauseJsonWithTimeout("https://v3-cinemeta.strem.io/meta/$metaType/$imdbId.json")
+                    } else {
+                        null
+                    }
+                }
+                val tmdbDetailsDeferred = async {
+                    if (tmdbId > 0L) {
+                        val append = if (isSeries) "content_ratings" else "release_dates"
+                        fetchPauseJsonWithTimeout(
+                            "https://api.themoviedb.org/3/$tmdbType/$tmdbId?api_key=$TMDB_API_KEY&append_to_response=$append"
+                        )
+                    } else {
+                        null
+                    }
+                }
+                val tmdbImagesDeferred = async {
+                    if (tmdbId > 0L) {
+                        fetchPauseJsonWithTimeout(
+                            "https://api.themoviedb.org/3/$tmdbType/$tmdbId/images?api_key=$TMDB_API_KEY&include_image_language=en,null"
+                        )
+                    } else {
+                        null
+                    }
+                }
+                Triple(cinemetaDeferred.await(), tmdbDetailsDeferred.await(), tmdbImagesDeferred.await())
+            }
+
+            if (!tmdbImagesJson.isNullOrBlank()) {
+                runCatching {
+                    val logos = JsonParser.parseString(tmdbImagesJson).asJsonObject.getAsJsonArray("logos")
+                    if (logos != null && logos.size() > 0) {
+                        var bestPath: String? = null
+                        var bestIsEn = false
+                        var bestVoteAvg = -1.0
+                        var bestVoteCount = -1
+                        for (i in 0 until logos.size()) {
+                            val entry = logos.get(i)?.takeIf { it.isJsonObject }?.asJsonObject ?: continue
+                            val filePath = entry.get("file_path")?.takeIf { !it.isJsonNull }?.asString?.trim().orEmpty()
+                            if (filePath.isBlank()) continue
+                            val lang = entry.get("iso_639_1")?.takeIf { !it.isJsonNull }?.asString?.trim()
+                            val isEn = lang.equals("en", ignoreCase = true)
+                            val voteAvg = entry.get("vote_average")?.takeIf { !it.isJsonNull && it.isJsonPrimitive }?.let {
+                                runCatching { it.asDouble }.getOrNull()
+                            } ?: 0.0
+                            val voteCount = entry.get("vote_count")?.takeIf { !it.isJsonNull && it.isJsonPrimitive }?.let {
+                                runCatching { it.asInt }.getOrNull()
+                            } ?: 0
+                            val isBetter = bestPath == null ||
+                                (isEn && !bestIsEn) ||
+                                (isEn == bestIsEn && (voteAvg > bestVoteAvg || (voteAvg == bestVoteAvg && voteCount > bestVoteCount)))
+                            if (isBetter) {
+                                bestPath = filePath
+                                bestIsEn = isEn
+                                bestVoteAvg = voteAvg
+                                bestVoteCount = voteCount
+                            }
+                        }
+                        if (!bestPath.isNullOrBlank()) {
+                            fallbackLogoUrl = "https://image.tmdb.org/t/p/w500$bestPath"
+                        }
+                    }
+                }
+            }
+
+            if (!cinemetaJson.isNullOrBlank()) {
+                runCatching {
+                    val meta = JsonParser.parseString(cinemetaJson).asJsonObject.getAsJsonObject("meta")
+                    if (meta != null) {
+                        meta.get("name")?.takeIf { !it.isJsonNull }?.asString?.trim()?.takeIf { it.isNotBlank() }?.let {
+                            if (resolvedTitle.isBlank()) resolvedTitle = it
+                        }
+                        if (logoUrl.isNullOrBlank()) {
+                            meta.get("logo")?.takeIf { !it.isJsonNull }?.asString?.trim()?.takeIf { it.isNotBlank() }?.let {
+                                logoUrl = it
+                            }
+                        }
+                        val cinemetaYear = extractFourDigitYear(
+                            meta.get("releaseInfo")?.takeIf { !it.isJsonNull }?.asString
+                        ).ifBlank {
+                            extractFourDigitYear(meta.get("released")?.takeIf { !it.isJsonNull }?.asString)
+                        }
+                        if (cinemetaYear.isNotBlank()) {
+                            resolvedYear = cinemetaYear
+                        }
+                        val imdbRating = meta.get("imdbRating")?.takeIf { !it.isJsonNull }?.let { el ->
+                            when {
+                                el.isJsonPrimitive && el.asJsonPrimitive.isNumber -> el.asDouble
+                                el.isJsonPrimitive && el.asJsonPrimitive.isString -> el.asString.trim().toDoubleOrNull() ?: 0.0
+                                else -> 0.0
+                            }
+                        } ?: 0.0
+                        if (imdbRating > 0.0) {
+                            resolvedRating = imdbRating
+                        }
+                        val desc = meta.get("description")?.takeIf { !it.isJsonNull }?.asString?.trim().orEmpty()
+                        if (desc.isNotBlank()) {
+                            resolvedSeriesOrMovieSynopsis = desc
+                        }
+                        if (isSeries) {
+                            val videos = meta.getAsJsonArray("videos")
+                            if (videos != null) {
+                                for (i in 0 until videos.size()) {
+                                    val video = videos.get(i)?.takeIf { it.isJsonObject }?.asJsonObject ?: continue
+                                    val s = video.get("season")?.takeIf { !it.isJsonNull && it.isJsonPrimitive }?.let {
+                                        runCatching { it.asInt }.getOrNull()
+                                    } ?: -1
+                                    val e = video.get("episode")?.takeIf { !it.isJsonNull && it.isJsonPrimitive }?.let {
+                                        runCatching { it.asInt }.getOrNull()
+                                    } ?: -1
+                                    if (s == seasonNumber && e == episodeNumber) {
+                                        val epTitle = video.get("name")?.takeIf { !it.isJsonNull }?.asString?.trim().orEmpty()
+                                            .ifBlank {
+                                                video.get("title")?.takeIf { !it.isJsonNull }?.asString?.trim().orEmpty()
+                                            }
+                                        if (epTitle.isNotBlank()) {
+                                            resolvedEpisodeTitle = epTitle
+                                        }
+                                        val epOverview = video.get("overview")?.takeIf { !it.isJsonNull }?.asString?.trim().orEmpty()
+                                        if (epOverview.isNotBlank()) {
+                                            resolvedEpisodeSynopsis = epOverview
+                                        }
+                                        break
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (!tmdbDetailsJson.isNullOrBlank()) {
+                runCatching {
+                    val obj = JsonParser.parseString(tmdbDetailsJson).asJsonObject
+                    val tmdbName = obj.get(if (isSeries) "name" else "title")?.takeIf { !it.isJsonNull }?.asString?.trim().orEmpty()
+                    if (resolvedTitle.isBlank() && tmdbName.isNotBlank()) {
+                        resolvedTitle = tmdbName
+                    }
+                    val tmdbYear = extractFourDigitYear(
+                        obj.get(if (isSeries) "first_air_date" else "release_date")?.takeIf { !it.isJsonNull }?.asString
+                    )
+                    if (resolvedYear.isBlank() && tmdbYear.isNotBlank()) {
+                        resolvedYear = tmdbYear
+                    }
+                    if (resolvedRating <= 0.0) {
+                        val voteAverage = obj.get("vote_average")?.takeIf { !it.isJsonNull && it.isJsonPrimitive }?.let {
+                            runCatching { it.asDouble }.getOrNull()
+                        } ?: 0.0
+                        if (voteAverage > 0.0) {
+                            resolvedRating = voteAverage
+                        }
+                    }
+                    val tmdbOverview = obj.get("overview")?.takeIf { !it.isJsonNull }?.asString?.trim().orEmpty()
+                    if (resolvedSeriesOrMovieSynopsis.isBlank() && tmdbOverview.isNotBlank()) {
+                        resolvedSeriesOrMovieSynopsis = tmdbOverview
+                    }
+                    if (isSeries) {
+                        val crResults = obj.getAsJsonObject("content_ratings")?.getAsJsonArray("results")
+                        val cert = extractTmdbSeriesCertification(crResults)
+                        if (cert.isNotBlank()) {
+                            resolvedContentRating = cert
+                        }
+                    } else {
+                        val rdResults = obj.getAsJsonObject("release_dates")?.getAsJsonArray("results")
+                        val cert = extractTmdbMovieCertification(rdResults)
+                        if (cert.isNotBlank()) {
+                            resolvedContentRating = cert
+                        }
+                    }
+                }
+            }
+
+            if (isSeries && tmdbId > 0L && seasonNumber >= 0 && episodeNumber > 0 &&
+                (resolvedEpisodeTitle.isBlank() || resolvedEpisodeSynopsis.isBlank())
+            ) {
+                val seasonJson = fetchPauseJsonWithTimeout(
+                    "https://api.themoviedb.org/3/tv/$tmdbId/season/$seasonNumber?api_key=$TMDB_API_KEY"
+                )
+                if (!seasonJson.isNullOrBlank()) {
+                    runCatching {
+                        val episodes = JsonParser.parseString(seasonJson).asJsonObject.getAsJsonArray("episodes")
+                        if (episodes != null) {
+                            for (i in 0 until episodes.size()) {
+                                val epObj = episodes.get(i)?.takeIf { it.isJsonObject }?.asJsonObject ?: continue
+                                val epNum = epObj.get("episode_number")?.takeIf { !it.isJsonNull && it.isJsonPrimitive }?.let {
+                                    runCatching { it.asInt }.getOrNull()
+                                } ?: -1
+                                if (epNum == episodeNumber) {
+                                    if (resolvedEpisodeTitle.isBlank()) {
+                                        val name = epObj.get("name")?.takeIf { !it.isJsonNull }?.asString?.trim().orEmpty()
+                                        if (name.isNotBlank()) resolvedEpisodeTitle = name
+                                    }
+                                    if (resolvedEpisodeSynopsis.isBlank()) {
+                                        val overview = epObj.get("overview")?.takeIf { !it.isJsonNull }?.asString?.trim().orEmpty()
+                                        if (overview.isNotBlank()) resolvedEpisodeSynopsis = overview
+                                    }
+                                    break
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            val finalEpisodeTitle = if (isSeries) {
+                resolvedEpisodeTitle.ifBlank { fallbackEpisodeTitle.trim() }
+            } else {
+                ""
+            }
+            val finalSynopsis = if (isSeries) {
+                resolvedEpisodeSynopsis
+                    .ifBlank { resolvedSeriesOrMovieSynopsis }
+                    .ifBlank { fallbackSynopsis.trim() }
+            } else {
+                resolvedSeriesOrMovieSynopsis.ifBlank { fallbackSynopsis.trim() }
+            }
+
+            val result = PauseScreenMetadata(
+                title = resolvedTitle.ifBlank { title.trim() },
+                logoUrl = logoUrl?.takeIf { it.isNotBlank() },
+                fallbackLogoUrl = fallbackLogoUrl?.takeIf { it.isNotBlank() },
+                episodeTitle = finalEpisodeTitle,
+                year = resolvedYear,
+                rating = resolvedRating,
+                contentRating = resolvedContentRating,
+                seasonNumber = seasonNumber,
+                episodeNumber = episodeNumber,
+                synopsis = finalSynopsis,
+                isSeries = isSeries
+            )
+            pauseMetadataCache[fullCacheKey] = result
+            result
+        }
     }
 }

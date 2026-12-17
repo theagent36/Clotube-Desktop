@@ -51,6 +51,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontFamily
 import com.clotube.desktop.ui.components.AmbientModeIcon
 import com.clotube.desktop.ui.components.CinemaColorFilter
+import com.clotube.desktop.ui.components.DesktopPauseOverlay
 import com.clotube.desktop.ui.components.PacedLoadingSpinner
 import com.clotube.desktop.ui.components.SubtitleCanvasOverlay
 import com.clotube.desktop.ui.components.SubtitleScaleOsdBadge
@@ -64,6 +65,8 @@ import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.clotube.desktop.data.DesktopAppSettings
+import com.clotube.desktop.data.DesktopOnlineMetadataResolver
+import com.clotube.desktop.data.PauseScreenMetadata
 import com.clotube.desktop.media.DirectMemoryVideoPlayer
 import com.clotube.desktop.media.LocalStreamServer
 import com.clotube.desktop.model.DesktopEpisode
@@ -146,6 +149,9 @@ fun DesktopSeriesPlayerScreen(
     onPreviousEpisode: (() -> Unit)? = null,
     hasNextEpisode: Boolean = false,
     hasPreviousEpisode: Boolean = false,
+    onEnterPip: (() -> Unit)? = null,
+    isPlayerOwnedByPip: (DirectMemoryVideoPlayer) -> Boolean = { false },
+    introSkipSeconds: Int = 85,
     modifier: Modifier = Modifier
 ) {
     DesktopSeriesPlayerContent(
@@ -170,6 +176,9 @@ fun DesktopSeriesPlayerScreen(
         onPreviousEpisode = onPreviousEpisode,
         hasNextEpisode = hasNextEpisode,
         hasPreviousEpisode = hasPreviousEpisode,
+        onEnterPip = onEnterPip,
+        isPlayerOwnedByPip = isPlayerOwnedByPip,
+        introSkipSeconds = introSkipSeconds,
         modifier = modifier
     )
 }
@@ -197,6 +206,10 @@ fun DesktopSeriesPlayerScreen(
     onPreviousEpisode: (() -> Unit)? = null,
     hasNextEpisode: Boolean = false,
     hasPreviousEpisode: Boolean = false,
+    onEnterPip: (() -> Unit)? = null,
+    isPlayerOwnedByPip: (DirectMemoryVideoPlayer) -> Boolean = { false },
+    introSkipSeconds: Int = 85,
+    accessToken: String = "",
     modifier: Modifier = Modifier
 ) {
     val cinemaColor = DesktopAppSettings.state.cinemaColorEnhancement
@@ -227,6 +240,10 @@ fun DesktopSeriesPlayerScreen(
         onPreviousEpisode = onPreviousEpisode,
         hasNextEpisode = hasNextEpisode,
         hasPreviousEpisode = hasPreviousEpisode,
+        onEnterPip = onEnterPip,
+        isPlayerOwnedByPip = isPlayerOwnedByPip,
+        introSkipSeconds = introSkipSeconds,
+        accessToken = accessToken,
         modifier = modifier
     )
 }
@@ -255,6 +272,9 @@ fun DesktopSeriesPlayerScreen(
     onPreviousEpisode: (() -> Unit)? = null,
     hasNextEpisode: Boolean = false,
     hasPreviousEpisode: Boolean = false,
+    onEnterPip: (() -> Unit)? = null,
+    isPlayerOwnedByPip: (DirectMemoryVideoPlayer) -> Boolean = { false },
+    introSkipSeconds: Int = 85,
     modifier: Modifier = Modifier
 ) {
     val streamUrl = remember(fileId, accessToken) {
@@ -283,6 +303,10 @@ fun DesktopSeriesPlayerScreen(
         onPreviousEpisode = onPreviousEpisode,
         hasNextEpisode = hasNextEpisode,
         hasPreviousEpisode = hasPreviousEpisode,
+        onEnterPip = onEnterPip,
+        isPlayerOwnedByPip = isPlayerOwnedByPip,
+        introSkipSeconds = introSkipSeconds,
+        accessToken = accessToken,
         modifier = modifier
     )
 }
@@ -310,8 +334,13 @@ private fun DesktopSeriesPlayerContent(
     onPreviousEpisode: (() -> Unit)?,
     hasNextEpisode: Boolean,
     hasPreviousEpisode: Boolean,
+    onEnterPip: (() -> Unit)? = null,
+    isPlayerOwnedByPip: (DirectMemoryVideoPlayer) -> Boolean = { false },
+    introSkipSeconds: Int = 85,
+    accessToken: String = "",
     modifier: Modifier = Modifier
 ) {
+    val latestIsPlayerOwnedByPip by rememberUpdatedState(isPlayerOwnedByPip)
     val boundId = player?.boundMediaId ?: ""
     val currentEpisode = currentEpisode ?: remember(boundId, seriesTitle, episodeTitle, seasonNumber, episodeNumber) {
         DesktopEpisode(
@@ -342,6 +371,29 @@ private fun DesktopSeriesPlayerContent(
     }
 
     var controlsVisible by remember(currentEpisode.id) { mutableStateOf(true) }
+    val pauseMetadataKey = "${seriesTitle}_${seasonNumber}_${episodeNumber}"
+    var pauseMetadata by remember(pauseMetadataKey) {
+        mutableStateOf(
+            PauseScreenMetadata(
+                title = seriesTitle,
+                episodeTitle = episodeTitle,
+                seasonNumber = seasonNumber,
+                episodeNumber = episodeNumber,
+                isSeries = true
+            )
+        )
+    }
+
+    LaunchedEffect(pauseMetadataKey) {
+        pauseMetadata = DesktopOnlineMetadataResolver.resolvePauseMetadata(
+            cacheKey = pauseMetadataKey,
+            title = seriesTitle,
+            isSeries = true,
+            seasonNumber = seasonNumber,
+            episodeNumber = episodeNumber,
+            fallbackEpisodeTitle = episodeTitle
+        )
+    }
     val activeColorFilter = if (DesktopAppSettings.state.cinemaColorEnhancement) {
         CinemaColorFilter.ToneMappedColorFilter
     } else {
@@ -371,6 +423,7 @@ private fun DesktopSeriesPlayerContent(
     var showRemainingTime by remember { mutableStateOf(false) }
     var scrubFraction by remember(currentEpisode.id) { mutableFloatStateOf(0f) }
     var playNextDismissed by remember(currentEpisode.id) { mutableStateOf(false) }
+    var introDismissed by remember(seasonNumber, episodeNumber) { mutableStateOf(false) }
     var optimisticSeekMs by remember(currentEpisode.id) { mutableLongStateOf(-1L) }
     var activePopup by remember { mutableStateOf(SeriesPlayerPopupType.NONE) }
 
@@ -486,6 +539,30 @@ private fun DesktopSeriesPlayerContent(
         }
     }
 
+    val skipMs = introSkipSeconds.coerceAtLeast(0) * 1000L
+    val introWindowEndMs = maxOf(120_000L, skipMs + 30_000L)
+    val shouldShowSkipIntro by remember(
+        player,
+        isPlayerSynced,
+        isVideoFrameReady,
+        introSkipSeconds,
+        skipMs,
+        introWindowEndMs,
+        introDismissed
+    ) {
+        derivedStateOf {
+            if (player == null) return@derivedStateOf false
+            val totalDur = effectiveTotalDurationMs()
+            val currentPosMs = effectiveCurrentTimeMs().coerceAtLeast(0L)
+            introSkipSeconds > 0 &&
+                !introDismissed &&
+                isVideoFrameReady &&
+                isPlayerSynced &&
+                (totalDur <= 0L || totalDur > 40_000L) &&
+                currentPosMs in 0L..introWindowEndMs
+        }
+    }
+
     // Dynamic countdown tracking actual remaining seconds (quantized to 1000ms steps)
     val autoPlayCountdownSeconds by remember(player, isPlayerSynced, areControlsReady) {
         derivedStateOf {
@@ -517,6 +594,15 @@ private fun DesktopSeriesPlayerContent(
         }
     }
 
+    var isPointerOverPlayer by remember { mutableStateOf(false) }
+    val currentIsFullscreen by rememberUpdatedState(isFullscreen)
+
+    LaunchedEffect(isFullscreen) {
+        if (!isFullscreen) {
+            isPointerOverPlayer = false
+        }
+    }
+
     val invisibleCursor = SharedInvisibleSeriesCursor
     val defaultCursor = remember { Cursor.getDefaultCursor() }
     val hiddenPointerIcon = remember { PointerIcon(invisibleCursor) }
@@ -526,7 +612,8 @@ private fun DesktopSeriesPlayerContent(
         (player?.isPlaying == true) &&
         !isScrubbing &&
         activePopup == SeriesPlayerPopupType.NONE &&
-        !shouldShowAutoPlayPrompt
+        !shouldShowAutoPlayPrompt &&
+        (isFullscreen || isPointerOverPlayer)
 
     LaunchedEffect(isCursorHidden, isFullscreen) {
         applyPlayerWindowCursor(if (isCursorHidden) invisibleCursor else defaultCursor)
@@ -543,6 +630,7 @@ private fun DesktopSeriesPlayerContent(
         var lastX = Int.MIN_VALUE
         var lastY = Int.MIN_VALUE
         val awtMouseListener = AWTEventListener { event ->
+            if (!currentIsFullscreen) return@AWTEventListener
             if (event is MouseEvent) {
                 when (event.id) {
                     MouseEvent.MOUSE_MOVED, MouseEvent.MOUSE_DRAGGED -> {
@@ -601,6 +689,34 @@ private fun DesktopSeriesPlayerContent(
         }
     }
 
+    LaunchedEffect(isFullscreen, isPointerOverPlayer, isVideoFrameReady, isScrubbing, activePopup) {
+        if (!isFullscreen && isVideoFrameReady && !isPointerOverPlayer && !isScrubbing && activePopup == SeriesPlayerPopupType.NONE) {
+            controlsVisible = false
+        }
+    }
+
+    var showPauseOverlay by remember(pauseMetadataKey) { mutableStateOf(false) }
+
+    LaunchedEffect(
+        pauseMetadataKey,
+        player?.isPlaying,
+        isVideoFrameReady,
+        isScrubbing,
+        activePopup
+    ) {
+        if (player != null &&
+            isVideoFrameReady &&
+            !player.isPlaying &&
+            !isScrubbing &&
+            activePopup == SeriesPlayerPopupType.NONE
+        ) {
+            delay(2000L)
+            showPauseOverlay = true
+        } else {
+            showPauseOverlay = false
+        }
+    }
+
     LaunchedEffect(player, optimisticSeekMs) {
         val p = player ?: return@LaunchedEffect
         if (optimisticSeekMs >= 0L) {
@@ -624,6 +740,10 @@ private fun DesktopSeriesPlayerContent(
 
     DisposableEffect(player, areControlsReady, isFullscreen, activePopup, hasNextEpisode, hasPreviousEpisode, seekStepMs) {
         val dispatcher = KeyEventDispatcher { e ->
+            val activeP = player
+            if (activeP != null && latestIsPlayerOwnedByPip(activeP)) {
+                return@KeyEventDispatcher false
+            }
             if (e.id == KeyEvent.KEY_PRESSED) {
                 wakeControlsAndCursor()
 
@@ -738,8 +858,25 @@ private fun DesktopSeriesPlayerContent(
                 awaitPointerEventScope {
                     while (true) {
                         val event = awaitPointerEvent(PointerEventPass.Initial)
-                        if (event.type == PointerEventType.Move || event.type == PointerEventType.Press) {
-                            wakeControlsAndCursor()
+                        if (isFullscreen) {
+                            if (event.type == PointerEventType.Move || event.type == PointerEventType.Press) {
+                                wakeControlsAndCursor()
+                            }
+                        } else {
+                            when (event.type) {
+                                PointerEventType.Enter,
+                                PointerEventType.Move,
+                                PointerEventType.Press -> {
+                                    isPointerOverPlayer = true
+                                    wakeControlsAndCursor()
+                                }
+                                PointerEventType.Exit -> {
+                                    isPointerOverPlayer = false
+                                    if (isVideoFrameReady && !isScrubbing && activePopup == SeriesPlayerPopupType.NONE) {
+                                        controlsVisible = false
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -754,9 +891,6 @@ private fun DesktopSeriesPlayerContent(
                 }
             )
     ) {
-        val tick = player?.frameTick ?: 0L
-        val frame = if (player != null) tick.let { player.currentFrame } else null
-
         Canvas(
             modifier = Modifier
                 .fillMaxSize()
@@ -773,21 +907,50 @@ private fun DesktopSeriesPlayerContent(
                     )
                 }
         ) {
-            if (frame != null) {
-                val scale = min(size.width / frame.width.toFloat(), size.height / frame.height.toFloat())
-                val targetW = (frame.width * scale).toInt()
-                val targetH = (frame.height * scale).toInt()
-                val offsetX = ((size.width - targetW) / 2f).toInt()
-                val offsetY = ((size.height - targetH) / 2f).toInt()
+            val tick = player?.frameTick ?: 0
+            val frame = if (tick >= 0) player?.currentFrame else null
+            if (frame != null && size.width > 0f && size.height > 0f) {
+                val frameRatio = player?.videoAspectRatio
+                    ?.takeIf { it.isFinite() && it > 0.1f }
+                    ?: (frame.width.toFloat() / frame.height.toFloat())
 
-                drawImage(
-                    image = frame,
-                    dstOffset = IntOffset(offsetX, offsetY),
-                    dstSize = IntSize(targetW, targetH),
-                    colorFilter = activeColorFilter
-                )
+                if (!isFullscreen && abs((size.width / size.height) - frameRatio) < 0.02f) {
+                    // Flush edge-to-edge draw when normal-mode adaptive viewport matches video DAR
+                    drawImage(
+                        image = frame,
+                        dstOffset = IntOffset.Zero,
+                        dstSize = IntSize(size.width.roundToInt(), size.height.roundToInt()),
+                        colorFilter = activeColorFilter
+                    )
+                } else {
+                    // Fullscreen (letterboxed/pillarboxed on black) or normal-mode during 220ms transition animation
+                    val scaleW = size.width
+                    val scaleH = size.width / frameRatio
+                    val (targetW, targetH) = if (scaleH <= size.height) {
+                        scaleW.roundToInt() to scaleH.roundToInt()
+                    } else {
+                        (size.height * frameRatio).roundToInt() to size.height.roundToInt()
+                    }
+                    val offsetX = ((size.width - targetW) / 2f).roundToInt()
+                    val offsetY = ((size.height - targetH) / 2f).roundToInt()
+
+                    drawImage(
+                        image = frame,
+                        dstOffset = IntOffset(offsetX, offsetY),
+                        dstSize = IntSize(targetW, targetH),
+                        colorFilter = activeColorFilter
+                    )
+                }
             }
         }
+
+        DesktopPauseOverlay(
+            visible = showPauseOverlay,
+            metadata = pauseMetadata,
+            accessToken = accessToken,
+            isCompact = !isFullscreen,
+            modifier = Modifier.fillMaxSize()
+        )
 
         // 1. Initial Load Overlay (Instant mount on Frame 1, smooth 320ms fade-out into first frame)
         AnimatedVisibility(
@@ -889,9 +1052,12 @@ private fun DesktopSeriesPlayerContent(
                         .fillMaxWidth()
                         .padding(horizontal = 24.dp, vertical = 20.dp)
                         .align(Alignment.TopCenter),
+                    horizontalArrangement = if (isFullscreen) Arrangement.Center else Arrangement.Start,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Column {
+                    Column(
+                        horizontalAlignment = if (isFullscreen) Alignment.CenterHorizontally else Alignment.Start
+                    ) {
                         Text(
                             text = seriesTitle,
                             color = Color.White,
@@ -900,8 +1066,12 @@ private fun DesktopSeriesPlayerContent(
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
-                        val epNumberText = "S%02dE%02d".format(seasonNumber, episodeNumber)
-                        val subline = if (episodeTitle.isNotBlank()) "$epNumberText • $episodeTitle" else epNumberText
+                        val subline = if (isFullscreen) {
+                            "S$seasonNumber E$episodeNumber"
+                        } else {
+                            val epNumberText = "S%02dE%02d".format(seasonNumber, episodeNumber)
+                            if (episodeTitle.isNotBlank()) "$epNumberText • $episodeTitle" else epNumberText
+                        }
                         Text(
                             text = subline,
                             color = ClotubeStudioTokens.SoftIce,
@@ -972,6 +1142,14 @@ private fun DesktopSeriesPlayerContent(
                             activePopup = if (activePopup == popup) SeriesPlayerPopupType.NONE else popup
                         },
                         onToggleFullscreen = onToggleFullscreen,
+                        onEnterPip = if (onEnterPip != null && player != null) {
+                            {
+                                if (isFullscreen) {
+                                    onToggleFullscreen()
+                                }
+                                onEnterPip()
+                            }
+                        } else null,
                         modifier = Modifier.fillMaxWidth()
                     )
                 }
@@ -979,8 +1157,71 @@ private fun DesktopSeriesPlayerContent(
         }
 
         // ========================================================
-        // LAYER 4: FLOATING NEXT EPISODE PROMPT (ABOVE VIGNETTE)
+        // LAYER 4: FLOATING SKIP INTRO & NEXT EPISODE PROMPTS (ABOVE VIGNETTE)
         // ========================================================
+        AnimatedVisibility(
+            visible = shouldShowSkipIntro && !shouldShowAutoPlayPrompt,
+            enter = fadeIn(tween(180)) + scaleIn(initialScale = 0.92f, animationSpec = tween(180)),
+            exit = fadeOut(tween(150)) + scaleOut(targetScale = 0.94f, animationSpec = tween(150)),
+            modifier = Modifier
+                .align(Alignment.BottomEnd)
+                .padding(
+                    bottom = if (controlsVisible || isScrubbing) 84.dp else 28.dp,
+                    end = 24.dp
+                )
+        ) {
+            val skipIntroInteraction = remember { MutableInteractionSource() }
+            val isSkipIntroHovered by skipIntroInteraction.collectIsHoveredAsState()
+            Surface(
+                shape = RoundedCornerShape(50),
+                color = if (isSkipIntroHovered) ClotubeStudioTokens.ElevatedHover.copy(alpha = 0.96f) else ClotubeStudioTokens.ElevatedSurface.copy(alpha = 0.92f),
+                border = BorderStroke(1.dp, if (isSkipIntroHovered) Color(0x4DFFFFFF) else Color(0x2BFFFFFF)),
+                elevation = 10.dp,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(50))
+                    .clickable(
+                        interactionSource = skipIntroInteraction,
+                        indication = null
+                    ) {
+                        val p = player
+                        val totalDurationMs = effectiveTotalDurationMs()
+                        val currentPosMs = effectiveCurrentTimeMs().coerceAtLeast(0L)
+                        if (p != null && isPlayerSynced) {
+                            val targetMs = if (totalDurationMs > 1000L) {
+                                (currentPosMs + skipMs).coerceAtMost(totalDurationMs - 1000L)
+                            } else {
+                                currentPosMs + skipMs
+                            }
+                            optimisticSeekMs = targetMs
+                            p.seekToTime(targetMs, isUserScrub = true)
+                            onProgressUpdate?.invoke(targetMs)
+                        }
+                        introDismissed = true
+                    }
+                    .pointerHoverIcon(PointerIcon.Hand)
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.FastForward,
+                        contentDescription = null,
+                        tint = ClotubeStudioTokens.CinemaCobalt,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Text(
+                        text = "Skip Intro (+${introSkipSeconds}s)",
+                        color = ClotubeStudioTokens.TextPrimary,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        style = ClotubeStudioTokens.TabularNumericStyle
+                    )
+                }
+            }
+        }
+
         AnimatedVisibility(
             visible = shouldShowAutoPlayPrompt,
             enter = slideInHorizontally(initialOffsetX = { it }) + fadeIn(),
@@ -1813,37 +2054,35 @@ private fun SeriesBottomTransportBar(
     hasNextEpisode: Boolean,
     onTogglePopup: (SeriesPlayerPopupType) -> Unit,
     onToggleFullscreen: () -> Unit,
+    onEnterPip: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
-    Column(modifier = modifier) {
-        // ========================================================
-        // 1. FLUID INTERACTIVE TIMELINE SCRUBBER
-        // ========================================================
-        IsolatedPlayerScrubber(
-            player = player,
-            currentEpisodeId = currentEpisodeId,
-            isPlayerSynced = isPlayerSynced,
-            timeMsProvider = timeMsProvider,
-            durationMsProvider = durationMsProvider,
-            onScrubbingStateChange = onScrubbingStateChange,
-            onSeek = onSeek
-        )
+    BoxWithConstraints(modifier = modifier) {
+        val isCompact = !isFullscreen && maxWidth < 600.dp
+        val isUltraCompact = !isFullscreen && maxWidth < 440.dp
 
-        Spacer(modifier = Modifier.height(2.dp))
+        Column(modifier = Modifier.fillMaxWidth()) {
+            // ========================================================
+            // 1. FLUID INTERACTIVE TIMELINE SCRUBBER
+            // ========================================================
+            IsolatedPlayerScrubber(
+                player = player,
+                currentEpisodeId = currentEpisodeId,
+                isPlayerSynced = isPlayerSynced,
+                timeMsProvider = timeMsProvider,
+                durationMsProvider = durationMsProvider,
+                onScrubbingStateChange = onScrubbingStateChange,
+                onSeek = onSeek,
+                modifier = Modifier.fillMaxWidth()
+            )
 
-        // ========================================================
-        // 2. TACTILE TRANSPORT CONTROLS ROW
-        // ========================================================
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween
-        ) {
-            // Left Controls: Prev, -10s, Play/Pause, +10s, Next, Volume, Timer
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
+            Spacer(modifier = Modifier.height(2.dp))
+
+            val seekSec = DesktopAppSettings.state.seekStepSeconds
+            val stepMs = seekSec * 1000L
+
+            @Composable
+            fun renderLeftButtons(showVolumeSlider: Boolean) {
                 FluidTransportIconButton(
                     onClick = { onPreviousEpisode?.invoke() },
                     enabled = hasPreviousEpisode && onPreviousEpisode != null,
@@ -1853,8 +2092,6 @@ private fun SeriesBottomTransportBar(
                     iconSize = 20.dp
                 )
 
-                val seekSec = DesktopAppSettings.state.seekStepSeconds
-                val stepMs = seekSec * 1000L
                 FluidTransportIconButton(
                     onClick = {
                         val currentMs = timeMsProvider()
@@ -1966,30 +2203,17 @@ private fun SeriesBottomTransportBar(
                         )
                     }
 
-                    SeriesSlickVolumeSlider(
-                        volume = if (player == null || player.isMuted) 0 else player.volume,
-                        onVolumeChange = { player?.setVolumeLevel(it) }
-                    )
+                    if (showVolumeSlider) {
+                        SeriesSlickVolumeSlider(
+                            volume = if (player == null || player.isMuted) 0 else player.volume,
+                            onVolumeChange = { player?.setVolumeLevel(it) }
+                        )
+                    }
                 }
-
-                Spacer(modifier = Modifier.width(4.dp))
-
-                IsolatedSeriesPlayerTimecode(
-                    player = player,
-                    currentEpisodeId = currentEpisodeId,
-                    timeMsProvider = timeMsProvider,
-                    durationMsProvider = durationMsProvider,
-                    showRemainingTime = showRemainingTime,
-                    onToggleRemainingTime = onToggleRemainingTime,
-                    formatTime = ::formatDuration
-                )
             }
 
-            // Right Controls: Ambient Mode, Subtitles, Audio, Speed, Fullscreen
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
+            @Composable
+            fun renderRightButtons() {
                 val ambientEnabled = DesktopAppSettings.state.ambientModeEnabled
                 IconButton(
                     onClick = {
@@ -2068,6 +2292,16 @@ private fun SeriesBottomTransportBar(
                     )
                 }
 
+                if (onEnterPip != null) {
+                    FluidTransportIconButton(
+                        onClick = onEnterPip,
+                        icon = Icons.Rounded.PictureInPictureAlt,
+                        contentDescription = "Picture in Picture",
+                        size = 30.dp,
+                        iconSize = 18.dp
+                    )
+                }
+
                 FluidTransportIconButton(
                     onClick = onToggleFullscreen,
                     icon = if (isFullscreen) Icons.Default.FullscreenExit else Icons.Default.Fullscreen,
@@ -2075,6 +2309,78 @@ private fun SeriesBottomTransportBar(
                     size = 30.dp,
                     iconSize = 20.dp
                 )
+            }
+
+            if (isUltraCompact) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(2.dp)
+                    ) {
+                        renderLeftButtons(showVolumeSlider = false)
+                    }
+                    IsolatedSeriesPlayerTimecode(
+                        player = player,
+                        currentEpisodeId = currentEpisodeId,
+                        timeMsProvider = timeMsProvider,
+                        durationMsProvider = durationMsProvider,
+                        showRemainingTime = showRemainingTime,
+                        onToggleRemainingTime = onToggleRemainingTime,
+                        formatTime = ::formatDuration
+                    )
+                }
+                Spacer(modifier = Modifier.height(2.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.End)
+                ) {
+                    renderRightButtons()
+                }
+            } else {
+                // ========================================================
+                // 2. TACTILE TRANSPORT CONTROLS ROW
+                // ========================================================
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    // Left Controls: Prev, -10s, Play/Pause, +10s, Next, Volume, Timer
+                    Row(
+                        modifier = Modifier.weight(1f, fill = false),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(if (isCompact) 4.dp else 10.dp)
+                    ) {
+                        renderLeftButtons(showVolumeSlider = !isCompact)
+
+                        if (!isCompact) {
+                            Spacer(modifier = Modifier.width(4.dp))
+                        }
+
+                        IsolatedSeriesPlayerTimecode(
+                            player = player,
+                            currentEpisodeId = currentEpisodeId,
+                            timeMsProvider = timeMsProvider,
+                            durationMsProvider = durationMsProvider,
+                            showRemainingTime = showRemainingTime,
+                            onToggleRemainingTime = onToggleRemainingTime,
+                            formatTime = ::formatDuration
+                        )
+                    }
+
+                    // Right Controls: Ambient Mode, Subtitles, Audio, Speed, Fullscreen
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(if (isCompact) 4.dp else 10.dp)
+                    ) {
+                        renderRightButtons()
+                    }
+                }
             }
         }
     }

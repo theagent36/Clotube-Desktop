@@ -199,15 +199,16 @@ fun App(
         if (email.isNotBlank() && initialToken.isNotBlank() && authState.isSignedIn) {
             try {
                 val effectiveToken = withContext(Dispatchers.IO) {
-                    DesktopAuthManager.getCredential(email)?.accessToken?.takeIf { it.isNotBlank() } ?: initialToken
+                    val token = DesktopAuthManager.getCredential(email)?.accessToken?.takeIf { it.isNotBlank() } ?: initialToken
+                    DesktopWatchHistorySync.configure(email, token)
+                    token
                 }
-                DesktopWatchHistorySync.configure(email, effectiveToken)
                 if (DesktopNetworkMonitor.isOnline.value) {
                     launch(Dispatchers.IO) {
                         DesktopSequenceSync.pullRemoteSequences(email, effectiveToken, force = false)
                     }
                     withContext(Dispatchers.IO) {
-                        DesktopWatchHistorySync.syncFromCloud(force = true)
+                        DesktopWatchHistorySync.awaitOrTriggerInitialSync(email, effectiveToken)
                         DesktopWatchlistSync.syncBidirectional(email, effectiveToken, force = false)
                     }
                     DesktopWatchHistorySync.startAutoRecoveryWorker(email) {

@@ -26,6 +26,9 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.*
@@ -57,7 +60,10 @@ import androidx.compose.ui.input.pointer.pointerHoverIcon
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -66,6 +72,7 @@ import androidx.compose.ui.unit.Velocity
 import com.clotube.desktop.data.DesktopAppSettings
 import com.clotube.desktop.data.DesktopDriveScanner
 import com.clotube.desktop.data.DesktopSeriesCache
+import com.clotube.desktop.data.DesktopSeriesSettingsManager
 import com.clotube.desktop.data.DesktopWatchHistoryManager
 import com.clotube.desktop.data.DesktopWatchHistorySync
 import com.clotube.desktop.data.DesktopSeriesEpisode
@@ -86,6 +93,7 @@ import com.clotube.desktop.ui.state.HeroSlotStateMachine
 import com.clotube.desktop.ui.components.PacedEqualizerBars
 import com.clotube.desktop.ui.components.PacedLoadingSpinner
 import com.clotube.desktop.ui.components.LiveVideoAmbientProducer
+import com.clotube.desktop.ui.components.SeriesPipMetadata
 import com.clotube.desktop.ui.components.SubtitleCanvasOverlay
 import com.clotube.desktop.ui.components.SubtitleScaleOsdBadge
 import com.clotube.desktop.ui.components.onCtrlScrollSubtitleScale
@@ -100,6 +108,11 @@ import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.yield
 import java.util.concurrent.atomic.AtomicBoolean
 
+private class SeriesReuseRef(
+    var player: DirectMemoryVideoPlayer?,
+    var episodeId: String?
+)
+
 @Composable
 fun DesktopSeriesDetailScreen(
     seriesItem: DesktopMediaItem,
@@ -110,9 +123,22 @@ fun DesktopSeriesDetailScreen(
     isFullscreen: Boolean = false,
     onToggleFullscreen: () -> Unit = {},
     onBack: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    fromContinueWatching: Boolean = false,
+    initialDurationMs: Long = 0L,
+    reusedPlayer: DirectMemoryVideoPlayer? = null,
+    reusedEpisodeId: String? = null,
+    reusedSeasonNumber: Int? = null,
+    onEnterPip: ((SeriesPipMetadata, DirectMemoryVideoPlayer) -> Unit)? = null,
+    onActivePlayerChanged: ((SeriesPipMetadata, DirectMemoryVideoPlayer?) -> Unit)? = null,
+    isPlayerOwnedByPip: (DirectMemoryVideoPlayer) -> Boolean = { false }
 ) {
     val coroutineScope = rememberCoroutineScope()
+    val latestOnEnterPip by rememberUpdatedState(onEnterPip)
+    val latestOnActivePlayerChanged by rememberUpdatedState(onActivePlayerChanged)
+    val latestIsPlayerOwnedByPip by rememberUpdatedState(isPlayerOwnedByPip)
+    val reuseRef = remember(seriesItem.id) { SeriesReuseRef(reusedPlayer, reusedEpisodeId) }
+    var handedOffToPip by remember(seriesItem.id) { mutableStateOf(false) }
 
     // 1. Frame-1 Cache Read Scoped to User Profile
     val cachedSeries = remember(seriesItem.id, userEmail) { 
@@ -121,27 +147,35 @@ fun DesktopSeriesDetailScreen(
     var seriesDetails by remember(seriesItem.id, userEmail) { mutableStateOf<DesktopSeries?>(cachedSeries) }
     var isLoading by remember(seriesItem.id, userEmail) { mutableStateOf(cachedSeries == null) }
 
-    val initialResume = remember(seriesItem.id, userEmail) {
-        DesktopWatchHistoryManager.getSeriesResumeState(userEmail, seriesItem.id)
+    val effectiveExplicitEpisodeId = reuseRef.episodeId?.takeIf { it.isNotBlank() } ?: initialEpisodeId
+    val initialResolution = remember(seriesItem.id, userEmail, effectiveExplicitEpisodeId) {
+        resolveSeriesEntryTarget(cachedSeries, userEmail, seriesItem.id, effectiveExplicitEpisodeId)
     }
-    val targetEpisodeId = initialEpisodeId ?: initialResume?.lastEpisodeId
-
-    val initialTargetEpisode = remember(seriesItem.id, userEmail, targetEpisodeId) {
-        if (!targetEpisodeId.isNullOrBlank() && cachedSeries != null) {
-            cachedSeries.seasons.flatMap { it.episodes }.find { it.id == targetEpisodeId }
-                ?: cachedSeries.seasons.firstOrNull()?.episodes?.firstOrNull()
+    val initialTargetEpisode = initialResolution.targetEpisode
+    val initialTargetSeasonNumber = remember(seriesItem.id, userEmail, initialTargetEpisode, reusedSeasonNumber) {
+        if (initialTargetEpisode != null && initialTargetEpisode.id == reuseRef.episodeId && reusedSeasonNumber != null) {
+            reusedSeasonNumber
         } else {
-            cachedSeries?.seasons?.firstOrNull()?.episodes?.firstOrNull()
+            initialTargetEpisode?.seasonNumber
+                ?: cachedSeries?.seasons?.firstOrNull()?.seasonNumber
+                ?: 1
         }
-    }
-    val initialTargetSeasonNumber = remember(seriesItem.id, userEmail, initialTargetEpisode) {
-        initialTargetEpisode?.seasonNumber 
-            ?: cachedSeries?.seasons?.find { s -> s.episodes.any { it.id == initialTargetEpisode?.id } }?.seasonNumber
-            ?: cachedSeries?.seasons?.firstOrNull()?.seasonNumber ?: 1
     }
 
     var activeEpisode by remember(seriesItem.id, userEmail) {
         mutableStateOf<DesktopEpisode?>(initialTargetEpisode)
+    }
+    var pendingNextEpisodePrompt by remember(seriesItem.id, userEmail) {
+        mutableStateOf(initialResolution.showPlayNextPrompt)
+    }
+    var isPlaybackDeferred by remember(seriesItem.id, userEmail) {
+        mutableStateOf(false)
+    }
+    var completedPromptEpisode by remember(seriesItem.id, userEmail) {
+        mutableStateOf(initialResolution.lastCompletedEpisode)
+    }
+    var isSeriesCompletedPrompt by remember(seriesItem.id, userEmail) {
+        mutableStateOf(initialResolution.isSeriesFullyWatched)
     }
     val browsingSeasonState = remember(seriesItem.id, userEmail) {
         mutableIntStateOf(initialTargetSeasonNumber)
@@ -159,6 +193,15 @@ fun DesktopSeriesDetailScreen(
     val watchlistRevision = DesktopWatchlistManager.watchlistRevision.intValue
     val currentSeriesStatus = remember(seriesItem.id, seriesItem.title, userEmail, watchlistRevision) {
         DesktopWatchlistManager.getStatusForMedia(userEmail, seriesItem.title, seriesItem.id)
+    }
+
+    val initialEp = activeEpisode
+    val initialMatchesReuse = initialEp != null &&
+        initialEp.id == reuseRef.episodeId &&
+        reuseRef.player != null &&
+        (reuseRef.player!!.boundMediaId.isEmpty() || reuseRef.player!!.boundMediaId == initialEp.id)
+    var player by remember {
+        mutableStateOf<DirectMemoryVideoPlayer?>(if (initialMatchesReuse) reuseRef.player else null)
     }
 
     // 2. Off-Thread Drive Scanning (Runs strictly on Dispatchers.IO to never block the EDT)
@@ -184,17 +227,20 @@ fun DesktopSeriesDetailScreen(
                 withContext(Dispatchers.Main) {
                     seriesDetails = loaded
 
-                    // Resume targeted episode if navigating from Continue Watching or resume state
-                    val latestResume = DesktopWatchHistoryManager.getSeriesResumeState(userEmail, seriesItem.id)
-                    val effectiveTargetId = initialEpisodeId ?: latestResume?.lastEpisodeId
-                    val matchedSeason = if (!effectiveTargetId.isNullOrBlank()) {
-                        loaded.seasons.find { s -> s.episodes.any { it.id == effectiveTargetId } }
-                    } else null
-                    val matchedEp = matchedSeason?.episodes?.find { it.id == effectiveTargetId }
-
-                    if (matchedSeason != null && matchedEp != null) {
-                        browsingSeasonNumber = matchedSeason.seasonNumber
-                        activeEpisode = matchedEp
+                    val loadedResolution = resolveSeriesEntryTarget(
+                        series = loaded,
+                        userEmail = userEmail,
+                        seriesId = seriesItem.id,
+                        explicitEpisodeId = effectiveExplicitEpisodeId
+                    )
+                    val resolvedEp = loadedResolution.targetEpisode
+                    if (resolvedEp != null) {
+                        browsingSeasonNumber = if (resolvedEp.id == reuseRef.episodeId && reusedSeasonNumber != null) {
+                            reusedSeasonNumber
+                        } else {
+                            resolvedEp.seasonNumber
+                        }
+                        activeEpisode = resolvedEp
                     } else {
                         val initialSeason = loaded.seasons.firstOrNull()
                         if (initialSeason != null) {
@@ -202,10 +248,47 @@ fun DesktopSeriesDetailScreen(
                             activeEpisode = initialSeason.episodes.firstOrNull()
                         }
                     }
+                    pendingNextEpisodePrompt = loadedResolution.showPlayNextPrompt
+                    completedPromptEpisode = loadedResolution.lastCompletedEpisode
+                    isSeriesCompletedPrompt = loadedResolution.isSeriesFullyWatched
+                    isPlaybackDeferred = false
                 }
             }
             isLoading = false
         } else {
+            if (initialEpisodeId == null &&
+                reuseRef.episodeId.isNullOrBlank() &&
+                player == null &&
+                !pendingNextEpisodePrompt &&
+                DesktopWatchHistoryManager.getWatchedEpisodeIds(userEmail).isEmpty() &&
+                accessToken.isNotBlank() &&
+                DesktopWatchHistorySync.isInternetAvailable()
+            ) {
+                withContext(Dispatchers.IO) {
+                    withTimeoutOrNull(3000L) {
+                        DesktopWatchHistorySync.pullAndMerge(userEmail, accessToken)
+                    }
+                }
+                withContext(Dispatchers.Main) {
+                    val currentSeries = seriesDetails
+                    if (currentSeries != null && player == null) {
+                        val refreshed = resolveSeriesEntryTarget(
+                            series = currentSeries,
+                            userEmail = userEmail,
+                            seriesId = seriesItem.id,
+                            explicitEpisodeId = initialEpisodeId
+                        )
+                        refreshed.targetEpisode?.let { targetEp ->
+                            activeEpisode = targetEp
+                            browsingSeasonNumber = targetEp.seasonNumber
+                        }
+                        pendingNextEpisodePrompt = refreshed.showPlayNextPrompt
+                        completedPromptEpisode = refreshed.lastCompletedEpisode
+                        isSeriesCompletedPrompt = refreshed.isSeriesFullyWatched
+                        isPlaybackDeferred = false
+                    }
+                }
+            }
             // Background quiet revalidation: Only update state if Drive data actually changed
             withContext(Dispatchers.IO) {
                 try {
@@ -336,47 +419,90 @@ fun DesktopSeriesDetailScreen(
     val shouldResume = DesktopAppSettings.state.resumePlayback
 
     fun episodeRequiresDriveSync(ep: DesktopEpisode?): Boolean {
+        if (pendingNextEpisodePrompt || isPlaybackDeferred) return false
         if (ep == null || !DesktopAppSettings.state.resumePlayback || userEmail.isBlank()) return false
-        val hasExplicitSeek = (ep.id == initialEpisodeId && initialSeekMs >= 1000L)
-        return hasExplicitSeek || DesktopWatchHistoryManager.hasSavedWatchProgress(userEmail, ep.id)
+        return !DesktopWatchHistorySync.hasCompletedInitialSync ||
+            (fromContinueWatching && ep.id == initialEpisodeId) ||
+            (ep.id == initialEpisodeId && initialSeekMs >= 1000L) ||
+            DesktopWatchHistoryManager.hasSavedWatchProgress(userEmail, ep.id)
     }
 
     // 1. Resolve saved position for the active episode from Google Drive watch history BEFORE creating player
-    val needsDriveHistorySync = episodeRequiresDriveSync(activeEpisode)
+    val needsDriveHistorySync = !initialMatchesReuse && episodeRequiresDriveSync(activeEpisode)
 
     var isDriveTimestampLoaded by remember(activeEpisode?.id) {
-        mutableStateOf(!needsDriveHistorySync)
+        mutableStateOf(initialMatchesReuse || !needsDriveHistorySync)
     }
     var resolvedInitialSeekMs by remember(activeEpisode?.id) {
         mutableLongStateOf(0L)
     }
     var resolvedInitialDurationMs by remember(activeEpisode?.id) {
-        mutableLongStateOf(activeEpisode?.durationMs?.coerceAtLeast(0L) ?: 0L)
+        mutableLongStateOf(
+            if (activeEpisode?.id == initialEpisodeId && initialDurationMs > 0L) {
+                initialDurationMs
+            } else {
+                activeEpisode?.durationMs?.coerceAtLeast(0L) ?: 0L
+            }
+        )
     }
 
     LaunchedEffect(activeEpisode?.id, userEmail) {
         val ep = activeEpisode ?: return@LaunchedEffect
+        val reuseCandidate = reuseRef.player
+        if (ep.id == reuseRef.episodeId &&
+            reuseCandidate != null &&
+            (reuseCandidate.boundMediaId.isEmpty() || reuseCandidate.boundMediaId == ep.id)
+        ) {
+            isDriveTimestampLoaded = true
+            return@LaunchedEffect
+        }
 
         if (!episodeRequiresDriveSync(ep)) {
             // New episode (< 1s watched): skip "Syncing watch history..." and Drive pull completely
             resolvedInitialSeekMs = 0L
-            resolvedInitialDurationMs = ep.durationMs.coerceAtLeast(0L)
+            resolvedInitialDurationMs = if (ep.id == initialEpisodeId && initialDurationMs > 0L) {
+                initialDurationMs
+            } else {
+                ep.durationMs.coerceAtLeast(0L)
+            }
             isDriveTimestampLoaded = true
             return@LaunchedEffect
         }
 
         isDriveTimestampLoaded = false
+        val wasAlreadySynced = DesktopWatchHistorySync.hasCompletedInitialSync
+        val hadSavedProgressBefore = DesktopWatchHistoryManager.hasSavedWatchProgress(userEmail, ep.id)
         val (targetSeek, targetDur) = withContext(Dispatchers.IO) {
-            if (accessToken.isNotBlank() && DesktopWatchHistorySync.isInternetAvailable()) {
+            val initialOk = DesktopWatchHistorySync.awaitOrTriggerInitialSync(
+                email = userEmail,
+                accessToken = accessToken,
+                timeoutMs = 4500L
+            )
+            if (wasAlreadySynced &&
+                (hadSavedProgressBefore || DesktopWatchHistoryManager.hasSavedWatchProgress(userEmail, ep.id)) &&
+                accessToken.isNotBlank() &&
+                DesktopWatchHistorySync.isInternetAvailable()
+            ) {
                 withTimeoutOrNull(4000L) {
                     DesktopWatchHistorySync.pullAndMerge(userEmail, accessToken)
                 }
             }
             val syncedPos = DesktopWatchHistoryManager.getPlaybackPosition(userEmail, ep.id)
             val syncedDur = DesktopWatchHistoryManager.getPlaybackDuration(userEmail, ep.id)
+            val isExplicitlyCompleted = DesktopWatchHistoryManager.isEpisodeWatched(userEmail, ep.id)
             val fallbackSeek = if (ep.id == initialEpisodeId && initialSeekMs >= 1000L) initialSeekMs else 0L
-            val finalSeek = if (syncedPos >= 1000L) syncedPos else fallbackSeek
-            val finalDur = if (syncedDur > 0L) syncedDur else ep.durationMs.coerceAtLeast(0L)
+            val finalSeek = when {
+                syncedPos >= 1000L -> syncedPos
+                initialOk && DesktopWatchHistorySync.hasCompletedInitialSync -> {
+                    if (!isExplicitlyCompleted) fallbackSeek else 0L
+                }
+                else -> fallbackSeek
+            }
+            val finalDur = when {
+                syncedDur > 0L -> syncedDur
+                ep.id == initialEpisodeId && initialDurationMs > 0L -> initialDurationMs
+                else -> ep.durationMs.coerceAtLeast(0L)
+            }
             finalSeek to finalDur
         }
 
@@ -387,8 +513,18 @@ fun DesktopSeriesDetailScreen(
         }
     }
 
-    var player by remember { mutableStateOf<DirectMemoryVideoPlayer?>(null) }
     var pendingReleasePlayer by remember { mutableStateOf<DirectMemoryVideoPlayer?>(null) }
+
+    fun buildSeriesPipMeta(ep: DesktopEpisode): SeriesPipMetadata = SeriesPipMetadata(
+        seriesId = series.id,
+        seriesTitle = series.title,
+        episodeId = ep.id,
+        episodeTitle = ep.title,
+        seasonNumber = ep.seasonNumber,
+        episodeNumber = ep.episodeNumber,
+        durationMs = ep.durationMs,
+        thumbnailUrl = ep.thumbnailUrl.ifBlank { series.posterUrl.ifBlank { seriesItem.thumbnailUrl } }
+    )
 
     var subtitleScalePercent by remember {
         mutableIntStateOf(DesktopAppSettings.state.subtitleScalePercent)
@@ -410,7 +546,16 @@ fun DesktopSeriesDetailScreen(
         }
     }
 
-    LaunchedEffect(activeEpisode?.id, activeStreamUrl, isDriveTimestampLoaded, subtitleScalePercent, cinemaColor) {
+    LaunchedEffect(
+        activeEpisode?.id,
+        activeStreamUrl,
+        isDriveTimestampLoaded,
+        subtitleScalePercent,
+        cinemaColor,
+        pendingNextEpisodePrompt,
+        isPlaybackDeferred
+    ) {
+        if (pendingNextEpisodePrompt || isPlaybackDeferred) return@LaunchedEffect
         val targetEp = activeEpisode ?: return@LaunchedEffect
 
         // 1. Complete teardown of any previous player on Dispatchers.IO BEFORE initializing the next player
@@ -422,6 +567,18 @@ fun DesktopSeriesDetailScreen(
                     toRelease.release()
                 } catch (_: Throwable) {}
             }
+        }
+
+        val reuseCandidate = reuseRef.player
+        if (targetEp.id == reuseRef.episodeId &&
+            reuseCandidate != null &&
+            (reuseCandidate.boundMediaId.isEmpty() || reuseCandidate.boundMediaId == targetEp.id)
+        ) {
+            player = reuseCandidate
+            isDriveTimestampLoaded = true
+            reuseRef.player = null
+            reuseRef.episodeId = null
+            return@LaunchedEffect
         }
 
         if (!isDriveTimestampLoaded || activeStreamUrl.isBlank()) return@LaunchedEffect
@@ -443,6 +600,7 @@ fun DesktopSeriesDetailScreen(
 
     // 2. Periodic Progress Recording
     fun saveActiveEpisodeProgress(allowZeroOverwrite: Boolean = false) {
+        if (pendingNextEpisodePrompt || isPlaybackDeferred) return
         val ep = activeEpisode ?: return
         val activePlayer = player ?: return
 
@@ -475,11 +633,16 @@ fun DesktopSeriesDetailScreen(
     val saveSeriesProgress = { saveActiveEpisodeProgress(false) }
 
     fun switchToEpisode(targetEpisode: DesktopSeriesEpisode) {
-        if (targetEpisode.id == activeEpisode?.id) return
+        if (targetEpisode.id == activeEpisode?.id && !pendingNextEpisodePrompt && !isPlaybackDeferred) return
 
         // Flush outgoing episode progress while activeEpisode & player still match
         saveActiveEpisodeProgress(false)
         DesktopWatchHistorySync.pushHistoryAsync(force = true)
+
+        pendingNextEpisodePrompt = false
+        isPlaybackDeferred = false
+        completedPromptEpisode = null
+        isSeriesCompletedPrompt = false
 
         val outgoing = player
         player = null
@@ -522,18 +685,31 @@ fun DesktopSeriesDetailScreen(
 
     val latestSaveProgressOnDispose by rememberUpdatedState { saveActiveEpisodeProgress(false) }
 
+    LaunchedEffect(player, activeEpisode?.id) {
+        val p = player ?: return@LaunchedEffect
+        val ep = activeEpisode ?: return@LaunchedEffect
+        if (p.boundMediaId.isEmpty() || p.boundMediaId == ep.id) {
+            latestOnActivePlayerChanged?.invoke(buildSeriesPipMeta(ep), p)
+        }
+    }
+
     DisposableEffect(Unit) {
         onDispose {
-            latestSaveProgressOnDispose()
-            DesktopWatchHistorySync.pushHistoryAsync(force = true)
-            val p = player
+            val activeP = player
+            val ownedByPip = activeP != null && latestIsPlayerOwnedByPip(activeP)
+            if (!handedOffToPip && !ownedByPip) {
+                latestSaveProgressOnDispose()
+                DesktopWatchHistorySync.pushHistoryAsync(force = true)
+            }
             val pending = pendingReleasePlayer
             player = null
             pendingReleasePlayer = null
             Thread({
-                try { p?.release() } catch (_: Throwable) {}
+                if (!handedOffToPip && !ownedByPip && activeP != null) {
+                    try { activeP.release() } catch (_: Throwable) {}
+                }
                 try { pending?.release() } catch (_: Throwable) {}
-            }, "Clotube-SeriesDetail-Dispose").apply {
+            }, "Clotube-VLC-Teardown").apply {
                 isDaemon = true
                 start()
             }
@@ -581,8 +757,13 @@ fun DesktopSeriesDetailScreen(
         }
     } else null
 
+    val settingsRevision = DesktopSeriesSettingsManager.settingsRevision.intValue
+    val introSkipSeconds = remember(userEmail, series.id, settingsRevision) {
+        DesktopSeriesSettingsManager.getIntroSkipSeconds(userEmail, series.id)
+    }
+
     // Fullscreen Cinema Overlay
-    if (isFullscreen) {
+    if (isFullscreen && !pendingNextEpisodePrompt && !isPlaybackDeferred) {
         DesktopSeriesPlayerScreen(
             player = player,
             currentEpisode = activeEpisode ?: currentEpisode,
@@ -630,6 +811,18 @@ fun DesktopSeriesDetailScreen(
             onPreviousEpisode = handlePreviousEpisode,
             hasNextEpisode = hasNextGlobal,
             hasPreviousEpisode = hasPrevGlobal,
+            onEnterPip = if (latestOnEnterPip != null && activeEpisode != null && player != null) {
+                {
+                    val ep = activeEpisode
+                    val p = player
+                    if (ep != null && p != null) {
+                        handedOffToPip = true
+                        latestOnEnterPip?.invoke(buildSeriesPipMeta(ep), p)
+                    }
+                }
+            } else null,
+            isPlayerOwnedByPip = { candidate -> handedOffToPip || latestIsPlayerOwnedByPip(candidate) },
+            introSkipSeconds = introSkipSeconds,
             modifier = Modifier.fillMaxSize()
         )
         return
@@ -655,7 +848,7 @@ fun DesktopSeriesDetailScreen(
 
     val listState = rememberLazyListState()
 
-    Box(
+    BoxWithConstraints(
         modifier = modifier
             .fillMaxSize()
             .background(
@@ -666,6 +859,11 @@ fun DesktopSeriesDetailScreen(
                 }
             )
     ) {
+        val maxSeriesViewportHeight = if (maxHeight.value.isFinite()) {
+            (maxHeight * 0.72f).coerceIn(260.dp, 620.dp)
+        } else {
+            620.dp
+        }
         LazyColumn(
             state = listState,
             modifier = Modifier
@@ -717,6 +915,9 @@ fun DesktopSeriesDetailScreen(
                                 indication = null
                             ) {
                                 saveActiveEpisodeProgress()
+                                activeEpisode?.let { ep ->
+                                    latestOnActivePlayerChanged?.invoke(buildSeriesPipMeta(ep), null)
+                                }
                                 onBack()
                             }
                             .pointerHoverIcon(PointerIcon.Hand)
@@ -744,7 +945,7 @@ fun DesktopSeriesDetailScreen(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.Bottom
                     ) {
-                        Column {
+                        Column(modifier = Modifier.weight(1f).padding(end = 16.dp)) {
                             Text(
                                 text = "CLOTUBE ORIGINAL SERIES",
                                 color = ClotubeStudioTokens.SoftIce,
@@ -976,6 +1177,338 @@ fun DesktopSeriesDetailScreen(
                                 }
                             }
                         }
+
+                        // Right-side Header Action Pills
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            var introSkipMenuExpanded by remember { mutableStateOf(false) }
+                            val introPillInteraction = remember { MutableInteractionSource() }
+                            val isIntroPillHovered by introPillInteraction.collectIsHoveredAsState()
+                            val introPillLabel = if (introSkipSeconds == 0) {
+                                "Intro Skipper • Off"
+                            } else {
+                                "Intro Skipper • ${introSkipSeconds}s"
+                            }
+
+                            Box {
+                                Surface(
+                                    shape = RoundedCornerShape(8.dp),
+                                    color = if (isIntroPillHovered || introSkipMenuExpanded) {
+                                        ClotubeStudioTokens.ElevatedHover
+                                    } else {
+                                        ClotubeStudioTokens.ElevatedSurface
+                                    },
+                                    border = BorderStroke(1.dp, Color(0x1FFFFFFF)),
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .clickable(
+                                            interactionSource = introPillInteraction,
+                                            indication = null
+                                        ) { introSkipMenuExpanded = true }
+                                        .pointerHoverIcon(PointerIcon.Hand)
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.FastForward,
+                                            contentDescription = null,
+                                            tint = if (introSkipSeconds == 0) {
+                                                ClotubeStudioTokens.TextSecondary
+                                            } else {
+                                                ClotubeStudioTokens.CinemaCobalt
+                                            },
+                                            modifier = Modifier.size(14.dp)
+                                        )
+                                        Text(
+                                            text = introPillLabel,
+                                            color = ClotubeStudioTokens.TextPrimary,
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            style = ClotubeStudioTokens.TabularNumericStyle
+                                        )
+                                        Icon(
+                                            imageVector = Icons.Rounded.ArrowDropDown,
+                                            contentDescription = null,
+                                            tint = ClotubeStudioTokens.TextSecondary,
+                                            modifier = Modifier.size(15.dp)
+                                        )
+                                    }
+                                }
+
+                                DropdownMenu(
+                                    expanded = introSkipMenuExpanded,
+                                    onDismissRequest = { introSkipMenuExpanded = false },
+                                    modifier = Modifier
+                                        .background(ClotubeStudioTokens.ElevatedSurface)
+                                        .border(1.dp, Color(0x1FFFFFFF), RoundedCornerShape(10.dp))
+                                ) {
+                                    var customSecondsInput by remember(introSkipSeconds, introSkipMenuExpanded) {
+                                        mutableStateOf(introSkipSeconds.toString())
+                                    }
+                                    val applyCustomSeconds = {
+                                        val parsed = customSecondsInput.toIntOrNull() ?: introSkipSeconds
+                                        val clamped = parsed.coerceIn(
+                                            DesktopSeriesSettingsManager.MIN_INTRO_SKIP_SECONDS,
+                                            DesktopSeriesSettingsManager.MAX_INTRO_SKIP_SECONDS
+                                        )
+                                        DesktopSeriesSettingsManager.setIntroSkipSeconds(userEmail, series.id, clamped)
+                                        customSecondsInput = clamped.toString()
+                                    }
+
+                                    Column(
+                                        modifier = Modifier
+                                            .width(304.dp)
+                                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                                    ) {
+                                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                            Text(
+                                                text = "Intro Skipper",
+                                                color = ClotubeStudioTokens.TextPrimary,
+                                                fontSize = 13.sp,
+                                                fontWeight = FontWeight.SemiBold
+                                            )
+                                            Text(
+                                                text = "Skip prompt duration at episode start",
+                                                color = ClotubeStudioTokens.TextSecondary,
+                                                fontSize = 11.sp
+                                            )
+                                        }
+
+                                        val presetRows = listOf(
+                                            listOf(0, 30, 45, 60),
+                                            listOf(85, 90, 120)
+                                        )
+                                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                            presetRows.forEach { rowPresets ->
+                                                Row(
+                                                    modifier = Modifier.fillMaxWidth(),
+                                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                                ) {
+                                                    rowPresets.forEach { presetSeconds ->
+                                                        val isActive = introSkipSeconds == presetSeconds
+                                                        val chipInteraction = remember(presetSeconds) { MutableInteractionSource() }
+                                                        val isChipHovered by chipInteraction.collectIsHoveredAsState()
+                                                        val chipLabel = if (presetSeconds == 0) "Off" else "${presetSeconds}s"
+                                                        Surface(
+                                                            shape = RoundedCornerShape(7.dp),
+                                                            color = when {
+                                                                isActive -> ClotubeStudioTokens.CinemaCobalt.copy(alpha = 0.22f)
+                                                                isChipHovered -> ClotubeStudioTokens.ElevatedHover
+                                                                else -> Color(0xFF0A0D14)
+                                                            },
+                                                            border = BorderStroke(
+                                                                1.dp,
+                                                                if (isActive) ClotubeStudioTokens.CinemaCobalt else Color(0x1FFFFFFF)
+                                                            ),
+                                                            modifier = Modifier
+                                                                .weight(1f)
+                                                                .clip(RoundedCornerShape(7.dp))
+                                                                .clickable(
+                                                                    interactionSource = chipInteraction,
+                                                                    indication = null
+                                                                ) {
+                                                                    DesktopSeriesSettingsManager.setIntroSkipSeconds(
+                                                                        userEmail,
+                                                                        series.id,
+                                                                        presetSeconds
+                                                                    )
+                                                                    customSecondsInput = presetSeconds.toString()
+                                                                }
+                                                                .pointerHoverIcon(PointerIcon.Hand)
+                                                        ) {
+                                                            Box(
+                                                                modifier = Modifier.padding(vertical = 6.dp),
+                                                                contentAlignment = Alignment.Center
+                                                            ) {
+                                                                Text(
+                                                                    text = chipLabel,
+                                                                    color = if (isActive) Color.White else ClotubeStudioTokens.TextSecondary,
+                                                                    fontSize = 11.sp,
+                                                                    fontWeight = if (isActive) FontWeight.Bold else FontWeight.Medium,
+                                                                    style = ClotubeStudioTokens.TabularNumericStyle
+                                                                )
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+
+                                        Box(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .height(1.dp)
+                                                .background(ClotubeStudioTokens.HairlineDivider)
+                                        )
+
+                                        // Custom duration row: -5s, digits-only field, +5s, Apply
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                        ) {
+                                            val stepValue: (Int) -> Unit = { delta ->
+                                                val base = customSecondsInput.toIntOrNull() ?: introSkipSeconds
+                                                val next = (base + delta).coerceIn(
+                                                    DesktopSeriesSettingsManager.MIN_INTRO_SKIP_SECONDS,
+                                                    DesktopSeriesSettingsManager.MAX_INTRO_SKIP_SECONDS
+                                                )
+                                                customSecondsInput = next.toString()
+                                            }
+
+                                            Surface(
+                                                shape = RoundedCornerShape(7.dp),
+                                                color = Color(0xFF0A0D14),
+                                                border = BorderStroke(1.dp, Color(0x1FFFFFFF)),
+                                                modifier = Modifier
+                                                    .clip(RoundedCornerShape(7.dp))
+                                                    .clickable { stepValue(-5) }
+                                                    .pointerHoverIcon(PointerIcon.Hand)
+                                            ) {
+                                                Text(
+                                                    text = "-5s",
+                                                    color = ClotubeStudioTokens.TextPrimary,
+                                                    fontSize = 11.sp,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    style = ClotubeStudioTokens.TabularNumericStyle,
+                                                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp)
+                                                )
+                                            }
+
+                                            Surface(
+                                                shape = RoundedCornerShape(7.dp),
+                                                color = Color(0xFF0A0D14),
+                                                border = BorderStroke(1.dp, Color(0x2BFFFFFF)),
+                                                modifier = Modifier.weight(1f)
+                                            ) {
+                                                Row(
+                                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.SpaceBetween
+                                                ) {
+                                                    BasicTextField(
+                                                        value = customSecondsInput,
+                                                        onValueChange = { raw ->
+                                                            customSecondsInput = raw.filter { it.isDigit() }.take(3)
+                                                        },
+                                                        singleLine = true,
+                                                        textStyle = ClotubeStudioTokens.TabularNumericStyle.merge(
+                                                            TextStyle(
+                                                                color = ClotubeStudioTokens.TextPrimary,
+                                                                fontSize = 12.sp,
+                                                                fontWeight = FontWeight.SemiBold,
+                                                                textAlign = TextAlign.Start
+                                                            )
+                                                        ),
+                                                        cursorBrush = SolidColor(ClotubeStudioTokens.CinemaCobalt),
+                                                        keyboardOptions = KeyboardOptions(
+                                                            keyboardType = KeyboardType.Number,
+                                                            imeAction = ImeAction.Done
+                                                        ),
+                                                        keyboardActions = KeyboardActions(
+                                                            onDone = { applyCustomSeconds() }
+                                                        ),
+                                                        modifier = Modifier.weight(1f)
+                                                    )
+                                                    Text(
+                                                        text = "s",
+                                                        color = ClotubeStudioTokens.TextSecondary,
+                                                        fontSize = 11.sp,
+                                                        fontWeight = FontWeight.Medium
+                                                    )
+                                                }
+                                            }
+
+                                            Surface(
+                                                shape = RoundedCornerShape(7.dp),
+                                                color = Color(0xFF0A0D14),
+                                                border = BorderStroke(1.dp, Color(0x1FFFFFFF)),
+                                                modifier = Modifier
+                                                    .clip(RoundedCornerShape(7.dp))
+                                                    .clickable { stepValue(5) }
+                                                    .pointerHoverIcon(PointerIcon.Hand)
+                                            ) {
+                                                Text(
+                                                    text = "+5s",
+                                                    color = ClotubeStudioTokens.TextPrimary,
+                                                    fontSize = 11.sp,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    style = ClotubeStudioTokens.TabularNumericStyle,
+                                                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp)
+                                                )
+                                            }
+
+                                            Surface(
+                                                shape = RoundedCornerShape(7.dp),
+                                                color = ClotubeStudioTokens.CinemaCobalt,
+                                                modifier = Modifier
+                                                    .clip(RoundedCornerShape(7.dp))
+                                                    .clickable { applyCustomSeconds() }
+                                                    .pointerHoverIcon(PointerIcon.Hand)
+                                            ) {
+                                                Text(
+                                                    text = "Apply",
+                                                    color = Color.White,
+                                                    fontSize = 11.sp,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                                                )
+                                            }
+                                        }
+
+                                        Box(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .height(1.dp)
+                                                .background(ClotubeStudioTokens.HairlineDivider)
+                                        )
+
+                                        // Footer action: Reset to default (85s)
+                                        val resetInteraction = remember { MutableInteractionSource() }
+                                        val isResetHovered by resetInteraction.collectIsHoveredAsState()
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .clip(RoundedCornerShape(6.dp))
+                                                .background(
+                                                    if (isResetHovered) ClotubeStudioTokens.ElevatedHover else Color.Transparent
+                                                )
+                                                .clickable(
+                                                    interactionSource = resetInteraction,
+                                                    indication = null
+                                                ) {
+                                                    DesktopSeriesSettingsManager.resetIntroSkipSeconds(userEmail, series.id)
+                                                    customSecondsInput = DesktopSeriesSettingsManager.DEFAULT_INTRO_SKIP_SECONDS.toString()
+                                                }
+                                                .pointerHoverIcon(PointerIcon.Hand)
+                                                .padding(horizontal = 6.dp, vertical = 5.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.SpaceBetween
+                                        ) {
+                                            Text(
+                                                text = "Reset to default (${DesktopSeriesSettingsManager.DEFAULT_INTRO_SKIP_SECONDS}s)",
+                                                color = ClotubeStudioTokens.TextSecondary,
+                                                fontSize = 11.sp,
+                                                fontWeight = FontWeight.Medium,
+                                                style = ClotubeStudioTokens.TabularNumericStyle
+                                            )
+                                            Icon(
+                                                imageVector = Icons.Rounded.RestartAlt,
+                                                contentDescription = null,
+                                                tint = ClotubeStudioTokens.TextSecondary,
+                                                modifier = Modifier.size(14.dp)
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -984,6 +1517,14 @@ fun DesktopSeriesDetailScreen(
         item(key = "main_split_view") {
             var playerViewportHeightPx by remember { mutableIntStateOf(0) }
             val density = LocalDensity.current
+            val targetAspectRatio = player?.videoAspectRatio
+                ?.takeIf { it.isFinite() && it in 0.5f..3.0f }
+                ?: (16f / 9f)
+            val animatedAspectRatio by animateFloatAsState(
+                targetValue = targetAspectRatio,
+                animationSpec = tween(durationMillis = 220, easing = FastOutSlowInEasing),
+                label = "SeriesAdaptiveAspectRatio"
+            )
 
             Row(
                 modifier = Modifier
@@ -991,88 +1532,139 @@ fun DesktopSeriesDetailScreen(
                     .padding(horizontal = 28.dp),
                 horizontalArrangement = Arrangement.spacedBy(22.dp)
             ) {
-                // LEFT COLUMN: 16:9 Viewport + Active Episode Info
+                // LEFT COLUMN: Adaptive DAR Viewport + Active Episode Info
                 Column(
                     modifier = Modifier
                         .weight(0.67f)
                 ) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .aspectRatio(16f / 9f)
-                            .onGloballyPositioned { coords ->
-                                viewportBounds = coords.boundsInRoot()
-                                playerViewportHeightPx = coords.size.height
-                            }
-                            .clip(RoundedCornerShape(14.dp))
-                            .background(Color.Black)
-                            .onCtrlScrollSubtitleScale(
-                                currentPercent = subtitleScalePercent,
-                                onScaleStep = { nextPercent ->
-                                    subtitleScalePercent = nextPercent
-                                    subtitleScaleTrigger++
-                                    player?.applySubtitleScale(nextPercent)
-                                    DesktopAppSettings.update { copy(subtitleScalePercent = nextPercent) }
-                                }
-                            )
+                    BoxWithConstraints(
+                        modifier = Modifier.fillMaxWidth(),
+                        contentAlignment = Alignment.TopCenter
                     ) {
-                        DesktopSeriesPlayerScreen(
-                            player = player,
-                            currentEpisode = activeEpisode ?: currentEpisode,
-                            seriesTitle = series.title,
-                            episodeTitle = activeEpisode?.title ?: "",
-                            seasonNumber = activeEpisode?.seasonNumber ?: 1,
-                            episodeNumber = activeEpisode?.episodeNumber ?: 1,
-                            nextEpisodeTitle = nextEpisode?.title ?: "",
-                            nextSeasonNumber = nextEpisode?.seasonNumber ?: 1,
-                            nextEpisodeNumber = nextEpisode?.episodeNumber ?: 1,
-                            initialSeekMs = resolvedInitialSeekMs,
-                            initialDurationMs = resolvedInitialDurationMs,
-                            isDriveTimestampLoaded = isDriveTimestampLoaded,
-                            onInitialSeekApplied = null,
-                            onProgressUpdate = { currentPos ->
-                                activeEpisode?.let { ep ->
-                                    val p = player
-                                    if (!isDriveTimestampLoaded) return@let
-                                    if (p == null || !p.isTargetFrameReady) return@let
-                                    if (p.boundMediaId.isNotEmpty() && p.boundMediaId != ep.id) return@let
-                                    val effDur = p.totalDurationMs.takeIf { it > 0L } ?: ep.durationMs
-                                    DesktopWatchHistoryManager.recordPlaybackProgress(
-                                        email = userEmail,
-                                        fileId = ep.id,
-                                        title = ep.title,
-                                        positionMs = currentPos,
-                                        durationMs = effDur,
-                                        isSeries = true,
-                                        seriesId = series.id,
-                                        seasonNumber = ep.seasonNumber,
-                                        episodeNumber = ep.episodeNumber,
-                                        allowZeroOverwrite = true
-                                    )
-                                    val isCompleted = effDur > 0L && currentPos >= (effDur * 0.90f)
-                                    DesktopWatchHistorySync.pushHistoryAsync(force = isCompleted)
-                                }
-                            },
-                            isFullscreen = false,
-                            onToggleFullscreen = onToggleFullscreen,
-                            onNavigateBack = {
-                                saveActiveEpisodeProgress()
-                                onBack()
-                            },
-                            onNextEpisode = handleNextEpisode,
-                            onPreviousEpisode = handlePreviousEpisode,
-                            hasNextEpisode = hasNextGlobal,
-                            hasPreviousEpisode = hasPrevGlobal,
-                            modifier = Modifier.fillMaxSize()
-                        )
+                        val safeRatio = animatedAspectRatio.coerceIn(0.5f, 3.0f)
+                        val viewportWidth = minOf(maxWidth, maxSeriesViewportHeight * safeRatio)
+                        val viewportHeight = viewportWidth / safeRatio
 
-                        SubtitleScaleOsdBadge(
-                            scalePercent = subtitleScalePercent,
-                            visible = showSubtitleScaleOsd,
+                        Box(
                             modifier = Modifier
-                                .align(Alignment.TopEnd)
-                                .padding(top = 28.dp, end = 32.dp)
-                        )
+                                .width(viewportWidth)
+                                .height(viewportHeight)
+                                .onGloballyPositioned { coords ->
+                                    viewportBounds = coords.boundsInRoot()
+                                    playerViewportHeightPx = coords.size.height
+                                }
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(Color.Black)
+                                .onCtrlScrollSubtitleScale(
+                                    currentPercent = subtitleScalePercent,
+                                    onScaleStep = { nextPercent ->
+                                        subtitleScalePercent = nextPercent
+                                        subtitleScaleTrigger++
+                                        player?.applySubtitleScale(nextPercent)
+                                        DesktopAppSettings.update { copy(subtitleScalePercent = nextPercent) }
+                                    }
+                                )
+                        ) {
+                        val promptEpisode = activeEpisode
+                        if ((pendingNextEpisodePrompt || isPlaybackDeferred) && promptEpisode != null) {
+                            SeriesUpNextPromptOverlay(
+                                seriesTitle = series.title,
+                                targetEpisode = promptEpisode,
+                                lastCompletedEpisode = completedPromptEpisode,
+                                isSeriesFullyWatched = isSeriesCompletedPrompt,
+                                isMinimized = isPlaybackDeferred,
+                                accessToken = accessToken,
+                                userEmail = userEmail,
+                                onPlayNext = {
+                                    pendingNextEpisodePrompt = false
+                                    isPlaybackDeferred = false
+                                    completedPromptEpisode = null
+                                    isSeriesCompletedPrompt = false
+                                    isDriveTimestampLoaded = true
+                                    resolvedInitialSeekMs = 0L
+                                    resolvedInitialDurationMs = promptEpisode.durationMs.coerceAtLeast(0L)
+                                },
+                                onBrowseEpisodes = {
+                                    pendingNextEpisodePrompt = false
+                                    isPlaybackDeferred = true
+                                },
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        } else {
+                            DesktopSeriesPlayerScreen(
+                                player = player,
+                                currentEpisode = activeEpisode ?: currentEpisode,
+                                seriesTitle = series.title,
+                                episodeTitle = activeEpisode?.title ?: "",
+                                seasonNumber = activeEpisode?.seasonNumber ?: 1,
+                                episodeNumber = activeEpisode?.episodeNumber ?: 1,
+                                nextEpisodeTitle = nextEpisode?.title ?: "",
+                                nextSeasonNumber = nextEpisode?.seasonNumber ?: 1,
+                                nextEpisodeNumber = nextEpisode?.episodeNumber ?: 1,
+                                initialSeekMs = resolvedInitialSeekMs,
+                                initialDurationMs = resolvedInitialDurationMs,
+                                isDriveTimestampLoaded = isDriveTimestampLoaded,
+                                onInitialSeekApplied = null,
+                                onProgressUpdate = { currentPos ->
+                                    activeEpisode?.let { ep ->
+                                        val p = player
+                                        if (!isDriveTimestampLoaded) return@let
+                                        if (p == null || !p.isTargetFrameReady) return@let
+                                        if (p.boundMediaId.isNotEmpty() && p.boundMediaId != ep.id) return@let
+                                        val effDur = p.totalDurationMs.takeIf { it > 0L } ?: ep.durationMs
+                                        DesktopWatchHistoryManager.recordPlaybackProgress(
+                                            email = userEmail,
+                                            fileId = ep.id,
+                                            title = ep.title,
+                                            positionMs = currentPos,
+                                            durationMs = effDur,
+                                            isSeries = true,
+                                            seriesId = series.id,
+                                            seasonNumber = ep.seasonNumber,
+                                            episodeNumber = ep.episodeNumber,
+                                            allowZeroOverwrite = true
+                                        )
+                                        val isCompleted = effDur > 0L && currentPos >= (effDur * 0.90f)
+                                        DesktopWatchHistorySync.pushHistoryAsync(force = isCompleted)
+                                    }
+                                },
+                                isFullscreen = false,
+                                onToggleFullscreen = onToggleFullscreen,
+                                onNavigateBack = {
+                                    saveActiveEpisodeProgress()
+                                    activeEpisode?.let { ep ->
+                                        latestOnActivePlayerChanged?.invoke(buildSeriesPipMeta(ep), null)
+                                    }
+                                    onBack()
+                                },
+                                onNextEpisode = handleNextEpisode,
+                                onPreviousEpisode = handlePreviousEpisode,
+                                hasNextEpisode = hasNextGlobal,
+                                hasPreviousEpisode = hasPrevGlobal,
+                                onEnterPip = if (latestOnEnterPip != null && activeEpisode != null && player != null) {
+                                    {
+                                        val ep = activeEpisode
+                                        val p = player
+                                        if (ep != null && p != null) {
+                                            handedOffToPip = true
+                                            latestOnEnterPip?.invoke(buildSeriesPipMeta(ep), p)
+                                        }
+                                    }
+                                } else null,
+                                isPlayerOwnedByPip = { candidate -> handedOffToPip || latestIsPlayerOwnedByPip(candidate) },
+                                introSkipSeconds = introSkipSeconds,
+                                modifier = Modifier.fillMaxSize()
+                            )
+
+                            SubtitleScaleOsdBadge(
+                                scalePercent = subtitleScalePercent,
+                                visible = showSubtitleScaleOsd,
+                                modifier = Modifier
+                                    .align(Alignment.TopEnd)
+                                    .padding(top = 28.dp, end = 32.dp)
+                            )
+                        }
+                        }
                     }
 
                     Spacer(modifier = Modifier.height(16.dp))
@@ -1123,7 +1715,11 @@ fun DesktopSeriesDetailScreen(
 
                 // RIGHT COLUMN: Episode List & Season Dropdown
                 val episodePanelHeight = with(density) {
-                    if (playerViewportHeightPx > 0) playerViewportHeightPx.toDp() else 460.dp
+                    if (playerViewportHeightPx > 0) {
+                        playerViewportHeightPx.toDp().coerceAtLeast(360.dp)
+                    } else {
+                        460.dp
+                    }
                 }
 
                 Surface(
@@ -1808,5 +2404,156 @@ private fun MetadataLine(label: String, value: String) {
             maxLines = 2,
             overflow = TextOverflow.Ellipsis
         )
+    }
+}
+
+private data class SeriesEntryResolution(
+    val targetEpisode: DesktopEpisode?,
+    val showPlayNextPrompt: Boolean,
+    val lastCompletedEpisode: DesktopEpisode? = null,
+    val isSeriesFullyWatched: Boolean = false
+)
+
+private fun resolveSeriesEntryTarget(
+    series: DesktopSeries?,
+    userEmail: String,
+    seriesId: String,
+    explicitEpisodeId: String?
+): SeriesEntryResolution {
+    if (series == null) return SeriesEntryResolution(null, false)
+    val sortedEpisodes = series.seasons
+        .flatMap { it.episodes }
+        .sortedWith(compareBy({ it.seasonNumber }, { it.episodeNumber }))
+    if (sortedEpisodes.isEmpty()) return SeriesEntryResolution(null, false)
+
+    if (!explicitEpisodeId.isNullOrBlank()) {
+        val explicit = sortedEpisodes.find { it.id == explicitEpisodeId }
+        if (explicit != null) return SeriesEntryResolution(explicit, false)
+    }
+
+    val resumeState = DesktopWatchHistoryManager.getSeriesResumeState(userEmail, seriesId)
+    if (resumeState != null) {
+        val resumeEp = sortedEpisodes.find { it.id == resumeState.lastEpisodeId }
+        if (resumeEp != null && !DesktopWatchHistoryManager.isEpisodeWatched(userEmail, resumeEp.id)) {
+            if (resumeState.positionMs >= 1500L) return SeriesEntryResolution(resumeEp, false)
+            val prevCompleted = sortedEpisodes
+                .filter { DesktopWatchHistoryManager.isEpisodeWatched(userEmail, it.id) }
+                .maxByOrNull { DesktopWatchHistoryManager.getEpisodeTimestamp(userEmail, it.id) }
+            return SeriesEntryResolution(resumeEp, true, prevCompleted)
+        }
+    }
+
+    val watchedSet = DesktopWatchHistoryManager.getWatchedEpisodeIds(userEmail)
+    val watchedEpisodes = sortedEpisodes.filter {
+        it.id in watchedSet || DesktopWatchHistoryManager.isEpisodeWatched(userEmail, it.id)
+    }
+    if (watchedEpisodes.isEmpty()) return SeriesEntryResolution(sortedEpisodes.first(), false)
+
+    val mostRecentWatched = watchedEpisodes
+        .filter { DesktopWatchHistoryManager.getEpisodeTimestamp(userEmail, it.id) > 0L }
+        .maxByOrNull { DesktopWatchHistoryManager.getEpisodeTimestamp(userEmail, it.id) }
+        ?: watchedEpisodes.last()
+
+    val anchorIdx = sortedEpisodes.indexOfFirst { it.id == mostRecentWatched.id }.coerceAtLeast(0)
+    val nextUnwatched = sortedEpisodes.drop(anchorIdx + 1)
+        .firstOrNull { it.id !in watchedSet && !DesktopWatchHistoryManager.isEpisodeWatched(userEmail, it.id) }
+        ?: sortedEpisodes.firstOrNull { it.id !in watchedSet && !DesktopWatchHistoryManager.isEpisodeWatched(userEmail, it.id) }
+
+    return if (nextUnwatched != null) {
+        SeriesEntryResolution(nextUnwatched, true, mostRecentWatched, false)
+    } else {
+        SeriesEntryResolution(sortedEpisodes.first(), true, mostRecentWatched, true)
+    }
+}
+
+@Composable
+private fun SeriesUpNextPromptOverlay(
+    seriesTitle: String,
+    targetEpisode: DesktopEpisode,
+    lastCompletedEpisode: DesktopEpisode?,
+    isSeriesFullyWatched: Boolean,
+    isMinimized: Boolean,
+    accessToken: String,
+    userEmail: String,
+    onPlayNext: () -> Unit,
+    onBrowseEpisodes: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val thumb = rememberDriveThumbnail(targetEpisode.thumbnailUrl, accessToken, userEmail)
+    val nextCode = "S${targetEpisode.seasonNumber}E${targetEpisode.episodeNumber}"
+    val overline = when {
+        isSeriesFullyWatched -> "ALL EPISODES WATCHED"
+        lastCompletedEpisode != null ->
+            "S${lastCompletedEpisode.seasonNumber}E${lastCompletedEpisode.episodeNumber} COMPLETED"
+        else -> "UP NEXT"
+    }
+    val heading = if (isSeriesFullyWatched) "Replay $seriesTitle?" else "Play Next Episode: $nextCode"
+    val primaryLabel = if (isSeriesFullyWatched) "Replay $nextCode" else "Play $nextCode"
+    val durationLabel = (targetEpisode.durationMs / 60000L).let { if (it > 0L) "${it}m" else "" }
+    val subtitle = listOf(targetEpisode.title, durationLabel).filter { it.isNotBlank() }.joinToString("  •  ")
+
+    Box(modifier = modifier.background(Color(0xFF07090E)), contentAlignment = Alignment.Center) {
+        if (thumb != null) {
+            Image(bitmap = thumb, contentDescription = targetEpisode.title, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
+        }
+        Box(modifier = Modifier.fillMaxSize().background(Color(0xB807090E)))
+
+        if (isMinimized) {
+            Surface(
+                modifier = Modifier.clip(RoundedCornerShape(10.dp)).clickable { onPlayNext() }.pointerHoverIcon(PointerIcon.Hand),
+                shape = RoundedCornerShape(10.dp),
+                color = ClotubeStudioTokens.CinemaCobalt
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(Icons.Rounded.PlayArrow, primaryLabel, tint = Color.White, modifier = Modifier.size(20.dp))
+                    Text(primaryLabel, color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, style = ClotubeStudioTokens.TabularNumericStyle)
+                }
+            }
+        } else {
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = Color(0xE60F141E),
+                border = BorderStroke(1.dp, Color(0xFF263346)),
+                modifier = Modifier.widthIn(max = 460.dp).padding(horizontal = 24.dp)
+            ) {
+                Column(
+                    modifier = Modifier.padding(horizontal = 28.dp, vertical = 24.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Text(overline, color = ClotubeStudioTokens.SoftIce, fontSize = 11.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.3.sp, style = ClotubeStudioTokens.TabularNumericStyle)
+                    Text(heading, color = Color.White, fontSize = 22.sp, fontWeight = FontWeight.Bold)
+                    if (subtitle.isNotBlank()) {
+                        Text(subtitle, color = ClotubeStudioTokens.TextSecondary, fontSize = 13.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    }
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                        Button(
+                            onClick = onPlayNext,
+                            colors = ButtonDefaults.buttonColors(containerColor = ClotubeStudioTokens.CinemaCobalt),
+                            shape = RoundedCornerShape(8.dp),
+                            modifier = Modifier.height(40.dp).pointerHoverIcon(PointerIcon.Hand)
+                        ) {
+                            Icon(Icons.Rounded.PlayArrow, null, tint = Color.White, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(primaryLabel, color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, style = ClotubeStudioTokens.TabularNumericStyle)
+                        }
+                        OutlinedButton(
+                            onClick = onBrowseEpisodes,
+                            shape = RoundedCornerShape(8.dp),
+                            border = BorderStroke(1.dp, Color(0xFF2D3B50)),
+                            colors = ButtonDefaults.outlinedButtonColors(contentColor = ClotubeStudioTokens.TextSecondary),
+                            modifier = Modifier.height(40.dp).pointerHoverIcon(PointerIcon.Hand)
+                        ) {
+                            Text("Browse Episodes", fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                        }
+                    }
+                }
+            }
+        }
     }
 }

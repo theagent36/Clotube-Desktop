@@ -637,6 +637,15 @@ object DesktopWatchHistoryManager {
         return archivedItems[fileId]?.durationMs?.coerceAtLeast(0L) ?: 0L
     }
 
+    fun getEpisodeTimestamp(email: String, fileId: String): Long = getEpisodeTimestamp(fileId)
+
+    fun getEpisodeTimestamp(fileId: String): Long {
+        if (fileId.isBlank()) return 0L
+        val activeTs = (volatileEntries["${fileId}_timestamp"]?.value as? Number)?.toLong() ?: 0L
+        if (activeTs > 0L) return activeTs
+        return archivedItems[fileId]?.timestamp ?: 0L
+    }
+
     fun formatRemainingTime(remainingMs: Long): String {
         if (remainingMs <= 0L) return ""
         val totalSec = remainingMs / 1000L

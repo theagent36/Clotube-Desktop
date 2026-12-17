@@ -78,6 +78,10 @@ class DirectMemoryVideoPlayer(
 
     var currentFrame by mutableStateOf<ImageBitmap?>(null)
         private set
+    var videoAspectRatio by mutableFloatStateOf(16f / 9f)
+        private set
+    var hasDetectedAspectRatio by mutableStateOf(false)
+        private set
     var isPlaying by mutableStateOf(false)
     var isBuffering by mutableStateOf(true)
     var hasPlaybackError by mutableStateOf(false)
@@ -162,6 +166,72 @@ class DirectMemoryVideoPlayer(
         synchronized(nativeLifecycleLock) {
             WindowsScreenWakeLock.setPlaybackActive(this, playing && !isReleased.get())
         }
+    }
+
+    private fun updateVideoAspectRatio(rawWidth: Int, rawHeight: Int) {
+        if (isDisposed || rawWidth <= 0 || rawHeight <= 0) return
+
+        var displayRatio = rawWidth.toFloat() / rawHeight.toFloat()
+        var hasValidSar = false
+
+        // Adjust for non-square anamorphic pixels (SAR) when LibVLC track metadata exposes them.
+        try {
+            val vTrack = mediaPlayer.media().info()?.videoTracks()?.firstOrNull()
+            if (vTrack != null) {
+                val sarNum = vTrack.sampleAspectRatio()
+                val sarDen = vTrack.sampleAspectRatioBase()
+                if (sarNum > 0 && sarDen > 0) {
+                    val sar = sarNum.toFloat() / sarDen.toFloat()
+                    if (sar.isFinite() && sar in 0.5f..2.5f) {
+                        displayRatio = (rawWidth.toFloat() * sar) / rawHeight.toFloat()
+                        hasValidSar = true
+                    }
+                }
+            }
+        } catch (_: Throwable) {
+            // Fallback to raw pixel ratio if track info is not yet ready
+        }
+
+        // Also check LibVLC's dimension helper if available and non-zero (ignore if it contradicts valid SAR)
+        if (!hasValidSar) {
+            try {
+                val dim = mediaPlayer.video().videoDimension()
+                if (dim != null && dim.width > 0 && dim.height > 0) {
+                    val dimRatio = dim.width.toFloat() / dim.height.toFloat()
+                    if (dimRatio.isFinite() && dimRatio in 0.5f..3.0f) {
+                        displayRatio = dimRatio
+                    }
+                }
+            } catch (_: Throwable) {}
+        }
+
+        if (!displayRatio.isFinite() || displayRatio <= 0f) return
+
+        val clamped = displayRatio.coerceIn(0.5f, 3.0f)
+        if (!hasDetectedAspectRatio || kotlin.math.abs(clamped - videoAspectRatio) > 0.01f) {
+            videoAspectRatio = clamped
+            hasDetectedAspectRatio = true
+        }
+    }
+
+    private fun refreshAspectRatioFromPlayer(mp: MediaPlayer) {
+        if (isDisposed) return
+        val info = synchronized(frameLock) { imageInfo }
+        if (info != null && info.width > 0 && info.height > 0) {
+            updateVideoAspectRatio(info.width, info.height)
+            return
+        }
+        try {
+            val vTrack = mp.media().info()?.videoTracks()?.firstOrNull()
+            if (vTrack != null && vTrack.width() > 0 && vTrack.height() > 0) {
+                updateVideoAspectRatio(vTrack.width(), vTrack.height())
+                return
+            }
+            val dim = mp.video().videoDimension()
+            if (dim != null && dim.width > 0 && dim.height > 0) {
+                updateVideoAspectRatio(dim.width, dim.height)
+            }
+        } catch (_: Throwable) {}
     }
 
     private fun checkAndApplyInitialSeek(mp: MediaPlayer) {
@@ -260,6 +330,10 @@ class DirectMemoryVideoPlayer(
                         composeBitmapB = bmpB.asComposeImageBitmap()
                     }
 
+                    if (sourceWidth > 0 && sourceHeight > 0) {
+                        updateVideoAspectRatio(sourceWidth, sourceHeight)
+                    }
+
                     return BufferFormat(
                         "RV32",
                         sourceWidth,
@@ -294,6 +368,15 @@ class DirectMemoryVideoPlayer(
 
                         currentFrame = targetComposeBmp
                         useBufferA = !useBufferA
+                    }
+
+                    if (!hasDetectedAspectRatio) {
+                        val info = synchronized(frameLock) { imageInfo }
+                        if (info != null && info.width > 0 && info.height > 0) {
+                            updateVideoAspectRatio(info.width, info.height)
+                        } else if (bufferFormat.width > 0 && bufferFormat.height > 0) {
+                            updateVideoAspectRatio(bufferFormat.width, bufferFormat.height)
+                        }
                     }
 
                     if (!isFirstFrameRendered) {
@@ -344,6 +427,7 @@ class DirectMemoryVideoPlayer(
             override fun playing(mp: MediaPlayer) {
                 if (isReleased.get()) return
                 syncDurationFromPlayer(mp)
+                refreshAspectRatioFromPlayer(mp)
                 updatePlayingState(true)
                 isBuffering = false
 
@@ -374,6 +458,7 @@ class DirectMemoryVideoPlayer(
                 if (isReleased.get()) return
                 syncDurationFromPlayer(mp)
                 if (newCount > 0) {
+                    refreshAspectRatioFromPlayer(mp)
                     LibVlcLiveSubScale.applyLiveScale(mp, currentSubtitleScalePercent)
                 }
             }
@@ -781,6 +866,10 @@ class DirectMemoryVideoPlayer(
 
         hasPlaybackError = false
         isBuffering = true
+        if (newMediaUrl != mediaUrl) {
+            videoAspectRatio = 16f / 9f
+            hasDetectedAspectRatio = false
+        }
         val options = buildMediaOptions(
             targetUrl = newMediaUrl,
             seekMs = seekMs,

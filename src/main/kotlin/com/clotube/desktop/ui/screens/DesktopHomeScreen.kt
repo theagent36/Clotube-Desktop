@@ -75,6 +75,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.boundsInRoot
@@ -88,11 +89,13 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Popup
 import androidx.compose.ui.window.PopupProperties
 import androidx.compose.ui.zIndex
+import kotlin.math.abs
 import kotlin.math.roundToInt
 import com.clotube.desktop.data.ContinueWatchingDisplayData
 import com.clotube.desktop.data.DesktopAppSettings
@@ -110,6 +113,7 @@ import com.clotube.desktop.data.WatchlistMediaType
 import com.clotube.desktop.data.WatchlistStatus
 import com.clotube.desktop.image.DesktopCanonicalImageCache
 import com.clotube.desktop.image.rememberCanonicalArtwork
+import com.clotube.desktop.media.DirectMemoryVideoPlayer
 import com.clotube.desktop.model.DesktopEpisode
 import com.clotube.desktop.model.DesktopMediaItem
 import com.clotube.desktop.model.GlobalSearchResult
@@ -122,6 +126,9 @@ import com.clotube.desktop.ui.components.resolveRelatedTitleToGlobalSearchResult
 import com.clotube.desktop.ui.state.HeroSlotState
 import com.clotube.desktop.ui.state.HeroSlotStateMachine
 import com.clotube.desktop.ui.components.DesktopFramePacer
+import com.clotube.desktop.ui.components.DesktopMoviePipOverlay
+import com.clotube.desktop.ui.components.MoviePipSession
+import com.clotube.desktop.ui.components.PipResizeCorner
 import com.clotube.desktop.ui.motion.FluidEntranceContainer
 import com.clotube.desktop.ui.motion.FluidMotionKit
 import com.clotube.desktop.ui.motion.LocalPosterTransitionState
@@ -137,6 +144,7 @@ import java.awt.event.MouseEvent
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -160,6 +168,21 @@ private sealed interface DesktopActiveView {
     data class Movie(val movie: DesktopMediaItem) : DesktopActiveView
     data class Library(val section: DesktopNavSection) : DesktopActiveView
 }
+
+private data class PipResizeAnchor(
+    val corner: PipResizeCorner,
+    val startRect: Rect,
+    val startWidthPx: Float
+)
+
+private class ActiveMoviePlayerHolder(var session: MoviePipSession? = null)
+private class PipOwnerPlayerHolder(var player: DirectMemoryVideoPlayer? = null)
+
+private const val PIP_ASPECT_RATIO = 16f / 9f
+private val PIP_DEFAULT_WIDTH = 320.dp
+private val PIP_MIN_WIDTH = 224.dp
+private val PIP_MAX_WIDTH = 560.dp
+private val PIP_EDGE_MARGIN = 16.dp
 
 private data class NavHistoryEntry(
     val section: DesktopNavSection,
@@ -246,11 +269,25 @@ fun DesktopHomeScreen(
     var isSearchDetailOpen by remember { mutableStateOf(false) }
     var previewExternalResult by remember { mutableStateOf<GlobalSearchResult?>(null) }
     var targetedEpisodeId by remember { mutableStateOf<String?>(null) }
+    var pendingSeriesInitialSeekMs by remember { mutableLongStateOf(0L) }
+    var pendingSeriesInitialDurationMs by remember { mutableLongStateOf(0L) }
+    var pendingSeriesFromContinueWatching by remember { mutableStateOf(false) }
+    var pendingMovieInitialSeekMs by remember { mutableLongStateOf(0L) }
+    var pendingMovieInitialDurationMs by remember { mutableLongStateOf(0L) }
+    var pendingFromContinueWatching by remember { mutableStateOf(false) }
     val searchFocusRequester = remember { FocusRequester() }
     val focusManager = LocalFocusManager.current
 
     var selectedSeriesForDetail by remember { mutableStateOf<DesktopMediaItem?>(null) }
     var selectedMovieForPlayer by remember { mutableStateOf<DesktopMediaItem?>(null) }
+    var pipSession by remember { mutableStateOf<MoviePipSession?>(null) }
+    var expandedPlayerSession by remember { mutableStateOf<MoviePipSession?>(null) }
+    val activeMoviePlayerHolder = remember { ActiveMoviePlayerHolder() }
+    val pipOwnerHolder = remember { PipOwnerPlayerHolder() }
+    var pipOffsetPx by remember { mutableStateOf<Offset?>(null) }
+    var pipWidthDp by remember { mutableStateOf(PIP_DEFAULT_WIDTH) }
+    var rootContainerSize by remember { mutableStateOf(IntSize.Zero) }
+    var resizeStartAnchor by remember { mutableStateOf<PipResizeAnchor?>(null) }
     var activeTitleDetailResult by remember { mutableStateOf<GlobalSearchResult?>(null) }
     var isSearchOverlayOpen by remember { mutableStateOf(false) }
     var watchlistScrollTarget by remember { mutableStateOf<WatchlistScrollTarget?>(null) }
@@ -259,6 +296,171 @@ fun DesktopHomeScreen(
     val backStack = remember { mutableStateListOf<NavHistoryEntry>() }
     val forwardStack = remember { mutableStateListOf<NavHistoryEntry>() }
     val coroutineScope = rememberCoroutineScope()
+
+    fun savePipProgress(session: MoviePipSession) {
+        val player = session.player
+        if (player.isDisposed) return
+        val meta = session.seriesMeta
+        val durMs = meta?.durationMs?.takeIf { it > 0L } ?: player.totalDurationMs
+        if (durMs <= 0L) return
+        if (player.boundMediaId.isNotEmpty() && player.boundMediaId != session.mediaId) return
+        val curMs = player.currentTimeMs
+        if (userEmail.isBlank() || curMs <= 1000L) return
+        try {
+            if (meta != null) {
+                DesktopWatchHistoryManager.recordPlaybackProgress(
+                    email = userEmail,
+                    fileId = meta.episodeId,
+                    title = meta.episodeTitle,
+                    positionMs = curMs,
+                    durationMs = durMs,
+                    isSeries = true,
+                    seriesId = meta.seriesId,
+                    seasonNumber = meta.seasonNumber,
+                    episodeNumber = meta.episodeNumber,
+                    accessToken = accessToken
+                )
+                if (durMs > 0L && curMs >= (durMs * 0.9).toLong()) {
+                    DesktopWatchHistoryManager.setEpisodeWatched(
+                        email = userEmail,
+                        fileId = meta.episodeId,
+                        isWatched = true,
+                        seriesId = meta.seriesId,
+                        seasonNumber = meta.seasonNumber,
+                        episodeNumber = meta.episodeNumber,
+                        title = meta.episodeTitle,
+                        durationMs = durMs
+                    )
+                }
+                DesktopWatchHistorySync.pushHistoryAsync(force = !player.isPlaying)
+            } else {
+                DesktopWatchHistoryManager.recordPlaybackProgress(
+                    email = userEmail,
+                    fileId = session.movie.id,
+                    title = session.movie.title,
+                    positionMs = curMs,
+                    durationMs = durMs,
+                    isSeries = false,
+                    accessToken = accessToken
+                )
+                DesktopWatchHistorySync.pushHistoryAsync(force = !player.isPlaying)
+            }
+        } catch (t: Throwable) {
+            System.err.println("[HomePip] Failed to save watch progress: ${t.message}")
+        }
+    }
+
+    fun closeAndReleasePip() {
+        val current = pipSession ?: return
+        pipSession = null
+        pipOwnerHolder.player = null
+        savePipProgress(current)
+        current.player.release()
+        watchHistoryRevision++
+    }
+
+    fun minimizeActiveMovieToPip(): Boolean {
+        val active = activeMoviePlayerHolder.session ?: return false
+        if (active.isSeries && selectedSeriesForDetail == null) return false
+        if (!active.isSeries && selectedMovieForPlayer == null) return false
+        if (active.player.boundMediaId.isNotEmpty() && active.player.boundMediaId != active.mediaId) {
+            return false
+        }
+        val existingPip = pipSession
+        if (existingPip != null && existingPip.player !== active.player) {
+            closeAndReleasePip()
+        }
+        pipOwnerHolder.player = active.player
+        pipSession = active
+        expandedPlayerSession = null
+        activeMoviePlayerHolder.session = null
+        return true
+    }
+
+    fun clearPendingSeriesNavigation() {
+        targetedEpisodeId = null
+        pendingSeriesInitialSeekMs = 0L
+        pendingSeriesInitialDurationMs = 0L
+        pendingSeriesFromContinueWatching = false
+    }
+
+    fun clearPendingMovieNavigation() {
+        pendingMovieInitialSeekMs = 0L
+        pendingMovieInitialDurationMs = 0L
+        pendingFromContinueWatching = false
+    }
+
+    fun prepareMovieNavigation(movie: DesktopMediaItem) {
+        val activePip = pipSession
+        if (activePip != null && !activePip.isSeries && activePip.movie.id == movie.id) {
+            expandedPlayerSession = activePip
+            pipSession = null
+            pipOwnerHolder.player = null
+        } else {
+            closeAndReleasePip()
+            expandedPlayerSession = null
+            activeMoviePlayerHolder.session = null
+        }
+    }
+
+    fun prepareSeriesNavigation(seriesId: String, targetEpisodeId: String? = null) {
+        val activePip = pipSession
+        if (activePip != null &&
+            activePip.isSeries &&
+            activePip.seriesMeta?.seriesId == seriesId &&
+            (targetEpisodeId == null || activePip.seriesMeta.episodeId == targetEpisodeId)
+        ) {
+            expandedPlayerSession = activePip
+            pipSession = null
+            pipOwnerHolder.player = null
+        } else {
+            closeAndReleasePip()
+            expandedPlayerSession = null
+            activeMoviePlayerHolder.session = null
+        }
+    }
+
+    fun releaseAllPipSessionsOnExit() {
+        activeMoviePlayerHolder.session = null
+        pipOwnerHolder.player = null
+        val activePip = pipSession
+        pipSession = null
+        val activeExpanded = expandedPlayerSession
+        expandedPlayerSession = null
+        if (activePip != null) {
+            savePipProgress(activePip)
+            activePip.player.release()
+        }
+        if (activeExpanded != null && activeExpanded.player !== activePip?.player) {
+            savePipProgress(activeExpanded)
+            activeExpanded.player.release()
+        }
+    }
+
+    LaunchedEffect(pipSession, userEmail) {
+        val session = pipSession ?: return@LaunchedEffect
+        var lastSavedAtMs = System.currentTimeMillis()
+        var wasPlaying = session.player.isPlaying
+        while (isActive) {
+            delay(1000L)
+            val playingNow = session.player.isPlaying
+            val now = System.currentTimeMillis()
+            if (playingNow && now - lastSavedAtMs >= 5000L) {
+                savePipProgress(session)
+                lastSavedAtMs = now
+            } else if (wasPlaying && !playingNow) {
+                savePipProgress(session)
+                lastSavedAtMs = now
+            }
+            wasPlaying = playingNow
+        }
+    }
+
+    DisposableEffect(userEmail) {
+        onDispose {
+            releaseAllPipSessionsOnExit()
+        }
+    }
 
     val recentSearchesRevision = DesktopSearchHistoryManager.recentSearchesRevision.intValue
     val recentSearches = remember(userEmail, recentSearchesRevision) {
@@ -287,6 +489,7 @@ fun DesktopHomeScreen(
     }
 
     val handleSignOut: () -> Unit = {
+        releaseAllPipSessionsOnExit()
         searchQuery = ""
         isSearchFieldFocused = false
         isSearchOverlayOpen = false
@@ -314,6 +517,13 @@ fun DesktopHomeScreen(
     )
 
     fun applyHistoryEntry(entry: NavHistoryEntry) {
+        if (entry.seriesDetail != null) {
+            prepareSeriesNavigation(entry.seriesDetail.id)
+        } else if (entry.moviePlayer != null) {
+            prepareMovieNavigation(entry.moviePlayer)
+        } else if (selectedMovieForPlayer != null || selectedSeriesForDetail != null) {
+            minimizeActiveMovieToPip()
+        }
         val wasInMedia = selectedMovieForPlayer != null || selectedSeriesForDetail != null
         selectedSeriesForDetail = entry.seriesDetail
         selectedMovieForPlayer = entry.moviePlayer
@@ -321,7 +531,10 @@ fun DesktopHomeScreen(
         searchQuery = entry.searchQuery
         isSearchOverlayOpen = entry.isSearchOverlayOpen || entry.searchQuery.isNotBlank() || entry.titleDetailResult != null
         if (entry.seriesDetail == null) {
-            targetedEpisodeId = null
+            clearPendingSeriesNavigation()
+        }
+        if (entry.moviePlayer == null) {
+            clearPendingMovieNavigation()
         }
         currentSection = entry.section
         onNavigateSection(entry.section)
@@ -388,13 +601,20 @@ fun DesktopHomeScreen(
     }
 
     val openDiscoverAndFocusSearch: (Boolean) -> Unit = { requestFocus ->
+        if (selectedMovieForPlayer != null || selectedSeriesForDetail != null) {
+            minimizeActiveMovieToPip()
+            if (effectiveFullscreen) {
+                onToggleFullscreen()
+            }
+        }
         val needsNavigation = currentSection != DesktopNavSection.DISCOVER ||
             selectedSeriesForDetail != null ||
             selectedMovieForPlayer != null
         if (needsNavigation) {
             posterTransitionState.clear()
             isSidebarOpen = false
-            targetedEpisodeId = null
+            clearPendingSeriesNavigation()
+            clearPendingMovieNavigation()
             previewExternalResult = null
             if (effectiveFullscreen) {
                 onToggleFullscreen()
@@ -406,6 +626,8 @@ fun DesktopHomeScreen(
                     isSearchOverlayOpen = true
                 )
             )
+            selectedMovieForPlayer = null
+            selectedSeriesForDetail = null
         } else {
             isSidebarOpen = false
             previewExternalResult = null
@@ -422,7 +644,8 @@ fun DesktopHomeScreen(
     val navigateTo: (DesktopNavSection) -> Unit = { section ->
         posterTransitionState.clear()
         isSidebarOpen = false
-        targetedEpisodeId = null
+        clearPendingSeriesNavigation()
+        clearPendingMovieNavigation()
         if (section != DesktopNavSection.DISCOVER) {
             isSearchFieldFocused = false
             focusManager.clearFocus()
@@ -430,6 +653,7 @@ fun DesktopHomeScreen(
         isTrailerFullscreen = false
         isSearchDetailOpen = false
         previewExternalResult = null
+        minimizeActiveMovieToPip()
         if (effectiveFullscreen) {
             onToggleFullscreen()
         }
@@ -441,6 +665,8 @@ fun DesktopHomeScreen(
                 titleDetailResult = null
             )
         )
+        selectedMovieForPlayer = null
+        selectedSeriesForDetail = null
     }
 
     val filteredMovies = remember(movies, searchQuery) {
@@ -524,6 +750,7 @@ fun DesktopHomeScreen(
 
     val isAnyPlayerActive = selectedMovieForPlayer != null || selectedSeriesForDetail != null
     val hideNavigation = effectiveFullscreen
+    val isSearchActive = currentSection == DesktopNavSection.DISCOVER || isSearchFieldFocused || searchQuery.isNotBlank()
 
     CompositionLocalProvider(LocalPosterTransitionState provides posterTransitionState) {
     Box(
@@ -560,7 +787,10 @@ fun DesktopHomeScreen(
                 }
             }
             .background(ClotubeStudioTokens.VoidCanvas)
-            .onSizeChanged { posterTransitionState.viewportSize = it }
+            .onSizeChanged {
+                posterTransitionState.viewportSize = it
+                rootContainerSize = it
+            }
     ) {
         // FULL-WIDTH WORKSPACE (Anchored Top Bar + Ambient Overlay + Screen Content)
         var workspaceBounds by remember { mutableStateOf<Rect?>(null) }
@@ -600,7 +830,7 @@ fun DesktopHomeScreen(
                                 DesktopSearchHistoryManager.recordSearchQuery(userEmail, searchQuery)
                             }
                         },
-                        isSearchActive = currentSection == DesktopNavSection.DISCOVER || isSearchFieldFocused || searchQuery.isNotBlank(),
+                        isSearchActive = isSearchActive,
                         searchFocusRequester = searchFocusRequester,
                         userName = userName.ifBlank { userEmail.substringBefore('@').ifBlank { "Clotube User" } },
                         userEmail = userEmail,
@@ -734,17 +964,64 @@ fun DesktopHomeScreen(
             ) { viewState ->
                 when (viewState) {
                     is DesktopActiveView.Series -> {
-                        key(viewState.series.id) {
+                        val currentSeries = viewState.series
+                        val seriesReuse = expandedPlayerSession?.takeIf {
+                            it.isSeries && it.seriesMeta?.seriesId == currentSeries.id
+                        }
+                        key(currentSeries.id) {
                             DesktopSeriesDetailScreen(
-                                seriesItem = viewState.series,
+                                seriesItem = currentSeries,
                                 accessToken = accessToken,
                                 userEmail = userEmail,
                                 initialEpisodeId = viewState.episodeId,
+                                initialSeekMs = pendingSeriesInitialSeekMs,
+                                initialDurationMs = pendingSeriesInitialDurationMs,
+                                fromContinueWatching = pendingSeriesFromContinueWatching,
+                                reusedPlayer = seriesReuse?.player,
+                                reusedEpisodeId = seriesReuse?.seriesMeta?.episodeId,
+                                reusedSeasonNumber = seriesReuse?.seriesMeta?.seasonNumber,
+                                onEnterPip = { meta, player ->
+                                    val existingPip = pipSession
+                                    if (existingPip != null && existingPip.player !== player) {
+                                        closeAndReleasePip()
+                                    }
+                                    val s = MoviePipSession(
+                                        movie = currentSeries,
+                                        player = player,
+                                        seriesMeta = meta
+                                    )
+                                    pipOwnerHolder.player = player
+                                    pipSession = s
+                                    expandedPlayerSession = null
+                                    if (activeMoviePlayerHolder.session?.mediaId == meta.episodeId) {
+                                        activeMoviePlayerHolder.session = null
+                                    }
+                                    clearPendingSeriesNavigation()
+                                    selectedSeriesForDetail = null
+                                },
+                                onActivePlayerChanged = { meta, player ->
+                                    if (player != null) {
+                                        activeMoviePlayerHolder.session = MoviePipSession(
+                                            movie = currentSeries,
+                                            player = player,
+                                            seriesMeta = meta
+                                        )
+                                    } else if (activeMoviePlayerHolder.session?.mediaId == meta.episodeId) {
+                                        activeMoviePlayerHolder.session = null
+                                    }
+                                },
+                                isPlayerOwnedByPip = { candidate -> pipOwnerHolder.player === candidate },
                                 isFullscreen = effectiveFullscreen,
                                 onToggleFullscreen = onToggleFullscreen,
-                                onBack = { 
+                                onBack = {
                                     if (effectiveFullscreen) onToggleFullscreen() else {
-                                        targetedEpisodeId = null
+                                        expandedPlayerSession = null
+                                        if (activeMoviePlayerHolder.session?.isSeries == true &&
+                                            activeMoviePlayerHolder.session?.seriesMeta?.seriesId == currentSeries.id
+                                        ) {
+                                            activeMoviePlayerHolder.session = null
+                                        }
+                                        clearPendingSeriesNavigation()
                                         watchHistoryRevision++
                                         if (backStack.isNotEmpty()) {
                                             navigateBack()
@@ -758,8 +1035,11 @@ fun DesktopHomeScreen(
                         }
                     }
                     is DesktopActiveView.Movie -> {
-                        val movieResumePos = remember(viewState.movie.id, userEmail, watchHistoryRevision) {
-                            com.clotube.desktop.data.DesktopWatchHistoryManager.getPlaybackPosition(userEmail, viewState.movie.id)
+                        val movieResumePos = pendingMovieInitialSeekMs
+                        val movieResumeDur = if (pendingMovieInitialDurationMs > 0L) {
+                            pendingMovieInitialDurationMs
+                        } else {
+                            viewState.movie.durationMs.coerceAtLeast(0L)
                         }
 
                         key(viewState.movie.id) {
@@ -769,8 +1049,36 @@ fun DesktopHomeScreen(
                                 accessToken = accessToken,
                                 userEmail = userEmail,
                                 initialSeekMs = movieResumePos,
+                                initialDurationMs = movieResumeDur,
+                                fromContinueWatching = pendingFromContinueWatching,
+                                reusedPlayer = expandedPlayerSession?.takeIf { it.movie.id == viewState.movie.id }?.player,
+                                onEnterPip = { movie, player ->
+                                    val existingPip = pipSession
+                                    if (existingPip != null && existingPip.player !== player) {
+                                        closeAndReleasePip()
+                                    }
+                                    pipOwnerHolder.player = player
+                                    pipSession = MoviePipSession(movie, player)
+                                    expandedPlayerSession = null
+                                    activeMoviePlayerHolder.session = null
+                                    clearPendingMovieNavigation()
+                                    selectedMovieForPlayer = null
+                                },
+                                onActivePlayerChanged = { movie, player ->
+                                    if (player != null) {
+                                        activeMoviePlayerHolder.session = MoviePipSession(movie, player)
+                                    } else if (activeMoviePlayerHolder.session?.movie?.id == movie.id) {
+                                        activeMoviePlayerHolder.session = null
+                                    }
+                                },
+                                isPlayerOwnedByPip = { candidate -> pipOwnerHolder.player === candidate },
                                 onBack = {
                                     if (effectiveFullscreen) onToggleFullscreen()
+                                    if (activeMoviePlayerHolder.session?.movie?.id == viewState.movie.id) {
+                                        activeMoviePlayerHolder.session = null
+                                    }
+                                    expandedPlayerSession = null
+                                    clearPendingMovieNavigation()
                                     watchHistoryRevision++
                                     if (backStack.isNotEmpty()) {
                                         navigateBack()
@@ -796,7 +1104,9 @@ fun DesktopHomeScreen(
                                     accessToken = accessToken,
                                     watchHistoryRevision = watchHistoryRevision,
                                     onMovieClick = { movie ->
-                                        targetedEpisodeId = null
+                                        prepareMovieNavigation(movie)
+                                        clearPendingSeriesNavigation()
+                                        clearPendingMovieNavigation()
                                         navigateWithHistory(
                                             NavHistoryEntry(
                                                 section = currentSection,
@@ -807,7 +1117,9 @@ fun DesktopHomeScreen(
                                     },
                                     onNavigateSection = navigateTo,
                                     onSeriesClick = { seriesItem ->
-                                        targetedEpisodeId = null
+                                        prepareSeriesNavigation(seriesItem.id)
+                                        clearPendingMovieNavigation()
+                                        clearPendingSeriesNavigation()
                                         navigateWithHistory(
                                             NavHistoryEntry(
                                                 section = currentSection,
@@ -828,7 +1140,12 @@ fun DesktopHomeScreen(
                                                 fallbackThumbnailUrl = item.fallbackThumbnailUrl.ifBlank { null },
                                                 isSeries = true
                                             )
+                                            prepareSeriesNavigation(matchedSeries.id, item.mediaId)
+                                            clearPendingMovieNavigation()
                                             targetedEpisodeId = item.mediaId
+                                            pendingSeriesInitialSeekMs = item.positionMs.coerceAtLeast(0L)
+                                            pendingSeriesInitialDurationMs = item.durationMs.coerceAtLeast(0L)
+                                            pendingSeriesFromContinueWatching = true
                                             navigateWithHistory(
                                                 NavHistoryEntry(
                                                     section = currentSection,
@@ -847,7 +1164,11 @@ fun DesktopHomeScreen(
                                                 streamUrl = "https://www.googleapis.com/drive/v3/files/${item.mediaId}?alt=media",
                                                 isSeries = false
                                             )
-                                            targetedEpisodeId = null
+                                            prepareMovieNavigation(matchedMovie)
+                                            clearPendingSeriesNavigation()
+                                            pendingMovieInitialSeekMs = item.positionMs.coerceAtLeast(0L)
+                                            pendingMovieInitialDurationMs = item.durationMs.coerceAtLeast(0L)
+                                            pendingFromContinueWatching = true
                                             navigateWithHistory(
                                                 NavHistoryEntry(
                                                     section = currentSection,
@@ -877,12 +1198,14 @@ fun DesktopHomeScreen(
                                         focusManager.clearFocus()
                                     },
                                     onOpenDriveMovie = { movieItem ->
+                                        prepareMovieNavigation(movieItem)
                                         isSearchFieldFocused = false
                                         isTrailerFullscreen = false
                                         isSearchDetailOpen = false
                                         previewExternalResult = null
                                         focusManager.clearFocus()
-                                        targetedEpisodeId = null
+                                        clearPendingSeriesNavigation()
+                                        clearPendingMovieNavigation()
                                         navigateWithHistory(
                                             NavHistoryEntry(
                                                 section = currentSection,
@@ -892,11 +1215,14 @@ fun DesktopHomeScreen(
                                         onMediaClick(movieItem)
                                     },
                                     onOpenDriveSeries = { seriesItem, episodeId ->
+                                        prepareSeriesNavigation(seriesItem.id, episodeId)
                                         isSearchFieldFocused = false
                                         isTrailerFullscreen = false
                                         isSearchDetailOpen = false
                                         previewExternalResult = null
                                         focusManager.clearFocus()
+                                        clearPendingMovieNavigation()
+                                        clearPendingSeriesNavigation()
                                         targetedEpisodeId = episodeId
                                         navigateWithHistory(
                                             NavHistoryEntry(
@@ -933,7 +1259,9 @@ fun DesktopHomeScreen(
                                     accessToken = accessToken,
                                     watchHistoryRevision = watchHistoryRevision,
                                     onMovieClick = { movieItem ->
-                                        targetedEpisodeId = null
+                                        prepareMovieNavigation(movieItem)
+                                        clearPendingSeriesNavigation()
+                                        clearPendingMovieNavigation()
                                         navigateWithHistory(
                                             NavHistoryEntry(
                                                 section = currentSection,
@@ -951,6 +1279,9 @@ fun DesktopHomeScreen(
                                     accessToken = accessToken,
                                     watchHistoryRevision = watchHistoryRevision,
                                     onSeriesClick = { seriesItem, epId ->
+                                        prepareSeriesNavigation(seriesItem.id, epId)
+                                        clearPendingMovieNavigation()
+                                        clearPendingSeriesNavigation()
                                         targetedEpisodeId = epId
                                         navigateWithHistory(
                                             NavHistoryEntry(
@@ -970,7 +1301,9 @@ fun DesktopHomeScreen(
                                     initialScrollTarget = watchlistScrollTarget,
                                     onConsumeScrollTarget = { watchlistScrollTarget = null },
                                     onMovieClick = { movie ->
-                                        targetedEpisodeId = null
+                                        prepareMovieNavigation(movie)
+                                        clearPendingSeriesNavigation()
+                                        clearPendingMovieNavigation()
                                         navigateWithHistory(
                                             NavHistoryEntry(
                                                 section = currentSection,
@@ -980,7 +1313,9 @@ fun DesktopHomeScreen(
                                         onMediaClick(movie)
                                     },
                                     onSeriesClick = { seriesItem ->
-                                        targetedEpisodeId = null
+                                        prepareSeriesNavigation(seriesItem.id)
+                                        clearPendingMovieNavigation()
+                                        clearPendingSeriesNavigation()
                                         navigateWithHistory(
                                             NavHistoryEntry(
                                                 section = currentSection,
@@ -999,7 +1334,15 @@ fun DesktopHomeScreen(
                                     series = series,
                                     watchHistoryRevision = watchHistoryRevision,
                                     onMovieClick = { movieItem ->
-                                        targetedEpisodeId = null
+                                        prepareMovieNavigation(movieItem)
+                                        clearPendingSeriesNavigation()
+                                        pendingFromContinueWatching = false
+                                        pendingMovieInitialSeekMs = if (DesktopWatchHistorySync.hasCompletedInitialSync) {
+                                            DesktopWatchHistoryManager.getPlaybackPosition(userEmail, movieItem.id)
+                                        } else {
+                                            movieItem.progressMs.coerceAtLeast(0L)
+                                        }
+                                        pendingMovieInitialDurationMs = movieItem.durationMs.coerceAtLeast(0L)
                                         navigateWithHistory(
                                             NavHistoryEntry(
                                                 section = currentSection,
@@ -1009,7 +1352,16 @@ fun DesktopHomeScreen(
                                         onMediaClick(movieItem)
                                     },
                                     onSeriesEpisodeClick = { seriesItem, episodeId ->
+                                        prepareSeriesNavigation(seriesItem.id, episodeId)
+                                        clearPendingMovieNavigation()
+                                        pendingSeriesFromContinueWatching = false
                                         targetedEpisodeId = episodeId
+                                        pendingSeriesInitialSeekMs = if (DesktopWatchHistorySync.hasCompletedInitialSync) {
+                                            DesktopWatchHistoryManager.getPlaybackPosition(userEmail, episodeId)
+                                        } else {
+                                            0L
+                                        }
+                                        pendingSeriesInitialDurationMs = 0L
                                         navigateWithHistory(
                                             NavHistoryEntry(
                                                 section = currentSection,
@@ -1054,9 +1406,11 @@ fun DesktopHomeScreen(
                                                 closeTitleDetailWithHistory()
                                             },
                                             onPlayMovie = { mediaItem ->
+                                                prepareMovieNavigation(mediaItem)
                                                 isTrailerFullscreen = false
                                                 isSearchDetailOpen = false
-                                                targetedEpisodeId = null
+                                                clearPendingSeriesNavigation()
+                                                clearPendingMovieNavigation()
                                                 navigateWithHistory(
                                                     NavHistoryEntry(
                                                         section = currentSection,
@@ -1066,9 +1420,11 @@ fun DesktopHomeScreen(
                                                 onMediaClick(mediaItem)
                                             },
                                             onOpenSeries = { seriesItem ->
+                                                prepareSeriesNavigation(seriesItem.id)
                                                 isTrailerFullscreen = false
                                                 isSearchDetailOpen = false
-                                                targetedEpisodeId = null
+                                                clearPendingMovieNavigation()
+                                                clearPendingSeriesNavigation()
                                                 navigateWithHistory(
                                                     NavHistoryEntry(
                                                         section = currentSection,
@@ -1120,6 +1476,135 @@ fun DesktopHomeScreen(
                 onSelectSection = navigateTo,
                 onDismiss = { isSidebarOpen = false },
                 modifier = Modifier.zIndex(30f)
+            )
+        }
+
+        val activePip = pipSession
+        if (activePip != null && ((selectedMovieForPlayer == null && selectedSeriesForDetail == null) || isSearchActive) && rootContainerSize != IntSize.Zero) {
+            val density = LocalDensity.current
+            val containerW = rootContainerSize.width.toFloat()
+            val containerH = rootContainerSize.height.toFloat()
+            val marginPx = with(density) { PIP_EDGE_MARGIN.toPx() }
+            val maxContainerW = minOf(
+                containerW - 2f * marginPx,
+                (containerH - 2f * marginPx) * PIP_ASPECT_RATIO
+            ).coerceAtLeast(120f)
+            val effectiveMinW = with(density) { PIP_MIN_WIDTH.toPx() }.coerceAtMost(maxContainerW)
+            val maxAllowedW = with(density) { PIP_MAX_WIDTH.toPx() }
+                .coerceAtMost(maxContainerW)
+                .coerceAtLeast(effectiveMinW)
+            val activeWidthPx = with(density) { pipWidthDp.toPx() }.coerceIn(effectiveMinW, maxAllowedW)
+            val activeHeightPx = activeWidthPx / PIP_ASPECT_RATIO
+            val maxX = (containerW - activeWidthPx - marginPx).coerceAtLeast(marginPx)
+            val maxY = (containerH - activeHeightPx - marginPx).coerceAtLeast(marginPx)
+            val defaultOffset = Offset(marginPx, maxY)
+
+            fun resolveClampedOffset(): Offset = (pipOffsetPx ?: defaultOffset).let { o ->
+                Offset(o.x.coerceIn(marginPx, maxX), o.y.coerceIn(marginPx, maxY))
+            }
+
+            val activeWidthDp = with(density) { activeWidthPx.toDp() }
+            val activeHeightDp = with(density) { activeHeightPx.toDp() }
+
+            DesktopMoviePipOverlay(
+                session = activePip,
+                pipWidth = activeWidthDp,
+                pipHeight = activeHeightDp,
+                onExpand = {
+                    expandedPlayerSession = activePip
+                    pipSession = null
+                    pipOwnerHolder.player = null
+                    if (activePip.isSeries) {
+                        selectedMovieForPlayer = null
+                        selectedSeriesForDetail = activePip.movie
+                    } else {
+                        selectedSeriesForDetail = null
+                        selectedMovieForPlayer = activePip.movie
+                    }
+                },
+                onClose = { closeAndReleasePip() },
+                onDragDelta = { delta ->
+                    val base = resolveClampedOffset()
+                    pipOffsetPx = Offset(
+                        x = (base.x + delta.x).coerceIn(marginPx, maxX),
+                        y = (base.y + delta.y).coerceIn(marginPx, maxY)
+                    )
+                },
+                onResizeStart = { corner ->
+                    val cur = resolveClampedOffset()
+                    resizeStartAnchor = PipResizeAnchor(
+                        corner = corner,
+                        startRect = Rect(cur.x, cur.y, cur.x + activeWidthPx, cur.y + activeHeightPx),
+                        startWidthPx = activeWidthPx
+                    )
+                },
+                onResizeBy = { corner, totalDelta ->
+                    val anchor = resizeStartAnchor ?: return@DesktopMoviePipOverlay
+                    if (anchor.corner != corner) return@DesktopMoviePipOverlay
+                    val r = anchor.startRect
+                    val dx = totalDelta.x
+                    val dy = totalDelta.y
+                    val anchorX: Float
+                    val anchorY: Float
+                    val rawW: Float
+                    val rawH: Float
+                    val maxWByX: Float
+                    val maxHByY: Float
+                    when (corner) {
+                        PipResizeCorner.BOTTOM_END -> {
+                            anchorX = r.left; anchorY = r.top
+                            rawW = (r.right + dx) - anchorX
+                            rawH = (r.bottom + dy) - anchorY
+                            maxWByX = (containerW - marginPx) - anchorX
+                            maxHByY = (containerH - marginPx) - anchorY
+                        }
+                        PipResizeCorner.TOP_END -> {
+                            anchorX = r.left; anchorY = r.bottom
+                            rawW = (r.right + dx) - anchorX
+                            rawH = anchorY - (r.top + dy)
+                            maxWByX = (containerW - marginPx) - anchorX
+                            maxHByY = anchorY - marginPx
+                        }
+                        PipResizeCorner.BOTTOM_START -> {
+                            anchorX = r.right; anchorY = r.top
+                            rawW = anchorX - (r.left + dx)
+                            rawH = (r.bottom + dy) - anchorY
+                            maxWByX = anchorX - marginPx
+                            maxHByY = (containerH - marginPx) - anchorY
+                        }
+                        PipResizeCorner.TOP_START -> {
+                            anchorX = r.right; anchorY = r.bottom
+                            rawW = anchorX - (r.left + dx)
+                            rawH = anchorY - (r.top + dy)
+                            maxWByX = anchorX - marginPx
+                            maxHByY = anchorY - marginPx
+                        }
+                    }
+                    val dw = rawW - anchor.startWidthPx
+                    val dhAsW = (rawH * PIP_ASPECT_RATIO) - anchor.startWidthPx
+                    val desiredW = if (abs(dw) >= abs(dhAsW)) rawW else rawH * PIP_ASPECT_RATIO
+                    val maxW = minOf(maxAllowedW, maxWByX, maxHByY * PIP_ASPECT_RATIO).coerceAtLeast(effectiveMinW)
+                    val newW = desiredW.coerceIn(effectiveMinW, maxW)
+                    val newH = newW / PIP_ASPECT_RATIO
+                    val newLeft = when (corner) {
+                        PipResizeCorner.BOTTOM_END, PipResizeCorner.TOP_END -> anchorX
+                        PipResizeCorner.BOTTOM_START, PipResizeCorner.TOP_START -> anchorX - newW
+                    }
+                    val newTop = when (corner) {
+                        PipResizeCorner.BOTTOM_END, PipResizeCorner.BOTTOM_START -> anchorY
+                        PipResizeCorner.TOP_END, PipResizeCorner.TOP_START -> anchorY - newH
+                    }
+                    pipWidthDp = with(density) { newW.toDp() }
+                    pipOffsetPx = Offset(newLeft, newTop)
+                },
+                onResizeEnd = { resizeStartAnchor = null },
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .offset {
+                        val cur = resolveClampedOffset()
+                        IntOffset(cur.x.roundToInt(), cur.y.roundToInt())
+                    }
+                    .zIndex(50f)
             )
         }
 

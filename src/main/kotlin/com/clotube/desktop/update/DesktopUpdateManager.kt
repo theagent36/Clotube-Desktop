@@ -25,7 +25,7 @@ object DesktopUpdateManager {
         "https://api.github.com/repos/theagent36/Clotube-Desktop/releases/latest"
 
     // Fallback version used only when running via `.\gradlew.bat run` (where jpackage.app-version is null)
-    private const val DEV_FALLBACK_VERSION = "2.2.1"
+    private const val DEV_FALLBACK_VERSION = "2.2.2"
 
     private const val MAX_DOWNLOAD_ATTEMPTS = 5
     private const val CONNECT_TIMEOUT_SEC = 30L
@@ -72,32 +72,31 @@ object DesktopUpdateManager {
     }
 
     private fun getEmbeddedLatestRelease(version: String): CachedReleaseNoteEntry {
-        val targetVersion = if (version.isBlank() || version in listOf("2.0.9", "2.1.1", "2.1.2", "2.1.3", "2.1.4", "2.1.5", "2.1.6", "2.1.7", "2.1.8", "2.2.0", "2.2.1")) "2.2.1" else version
-        val title = if (targetVersion == "2.2.1") {
-            "Adaptive Studio Trailers, Watch Sequences, Hero Carousel & Clean Exit"
+        val targetVersion = if (version.isBlank() || version in listOf("2.0.9", "2.1.1", "2.1.2", "2.1.3", "2.1.4", "2.1.5", "2.1.6", "2.1.7", "2.1.8", "2.2.0", "2.2.1", "2.2.2")) "2.2.2" else version
+        val title = if (targetVersion == "2.2.2") {
+            "Picture-in-Picture Mini-Player, Pause Overlay, Intro Skipper & Sync Fixes"
         } else {
             "What's New in Clotube v$targetVersion"
         }
 
         val body = """
-            ### Watch Sequences & Franchise Ordering
-            - **Watch Sequences & Studio Release Slates:** Added a dedicated **Sequences** tab in Watchlist with built-in official studio release-order slates (including MCU, Star Wars, Pixar, Harry Potter, Mission: Impossible, The Dark Knight, LOTR, Dhurandhar, K.G.F, Baahubali, Pushpa, Drishyam, and Stree) plus automatic Drive cloud sync via `DesktopSequenceSync`.
-            - **Resilient Franchise Resolution & Strict Continuity Gates:** Upgraded franchise discovery from title detail pages with TMDB title-search fallback and 3-gate continuity filtering (exact base-title prefix, explicit sequel suffix or shared lead cast/director while excluding knockoffs, and release-era sanity checks).
-            - **Sequence Posters, Title Detail Drill-Down & Up Next Overlay:** Added sequence poster thumbnails with background artwork hydration, direct click-through from Watchlist and Sequence items to the IMDb-style Title Detail view, and an in-player **Up Next in Sequence** card in the movie player.
+            ### Picture-in-Picture Mini-Player & Player Controls
+            - **Floating Picture-in-Picture (PiP) Mini-Player:** Added `DesktopMoviePipOverlay` with smooth drag-and-drop positioning, 4-corner aspect-locked resizing, live progress scrubbing, mute/play controls, and seamless player handoff across both movies and TV series episodes.
+            - **Cinematic Pause Overlay:** Added `DesktopPauseOverlay` backed by `resolvePauseMetadata` in `DesktopOnlineMetadataResolver`, displaying title artwork/logos, episode titles, release year, ratings, content certifications, and synopses when playback is paused.
+            - **Responsive Compact Transport Bars:** Added compact and ultra-compact transport bar layouts in both `DesktopMoviePlayerScreen` and `DesktopSeriesPlayerScreen` for smaller window sizes.
 
-            ### Hero Stacked Carousel, Discover Sub-Pages & Navigation
-            - **Stacked Hero Carousel:** Redesigned the Home showcase with `HeroStackedCarousel` for multi-title layered presentation and smoother transitions.
-            - **Expanded Discover Sub-Pages & Infinite Scroll:** Added full **View All** Discover sub-pages with viewport underflow auto-fill, duplicate-free pagination, and unified Drive + online catalog merging.
-            - **Browser-Style Navigation History:** Added Back/Forward navigation history across tabs, search overlays, and title detail pages with contextual back navigation labels.
+            ### Series Intro Skipper & Smart Episode Resume
+            - **Per-Series Intro Skipper:** Added `DesktopSeriesSettingsManager` to persist custom intro-skip durations (`0s–600s`, default `85s`) per profile in `series_settings.json`, paired with an **Intro Skipper** selector pill in Series Detail and a floating **Skip Intro** prompt in the series player.
+            - **Smart Episode & Completion Resolution:** Added `resolveSeriesEntryTarget` to seamlessly resume in-progress episodes, offer **Play Next** prompts after episode completion, or present **Play Again** when a series is completed.
 
-            ### Adaptive Trailers, Fast Startup & Clean Window Exit
-            - **Adaptive Studio Trailers & Stream Reliability:** Refined `DirectMemoryVideoPlayer` and `LocalStreamServer` stream options and timestamp-accurate quality restarts (`restartStream`) for smoother inline trailer and movie playback.
-            - **Async Boot & Clean Window Close:** Moved LibVLC discovery, local stream server startup, and initial profile hydration off the UI thread, and added instant window hiding with a bounded flush watchdog so exiting Clotube never hangs.
+            ### Adaptive Aspect Ratio & Watch History Sync Reliability
+            - **Live Display Aspect Ratio (DAR) Detection:** Added SAR/DAR video track inspection in `DirectMemoryVideoPlayer` with smooth animated viewport sizing and aspect-preserving frame rendering in both movie and series players.
+            - **Initial Watch History Sync Latch:** Added `awaitOrTriggerInitialSync` in `DesktopWatchHistorySync` and `getEpisodeTimestamp` in `DesktopWatchHistoryManager`, wired into `App` and player startup so playback resume waits cleanly for initial Drive watch-history sync without race conditions.
         """.trimIndent()
 
         return CachedReleaseNoteEntry(
             version = targetVersion,
-            tagName = if (targetVersion == "2.2.1") "v2.2.1" else "v$targetVersion",
+            tagName = if (targetVersion == "2.2.2") "v2.2.2" else "v$targetVersion",
             title = title,
             body = body
         )

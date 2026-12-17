@@ -65,6 +65,7 @@ import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
 import com.clotube.desktop.ui.components.AmbientModeIcon
 import com.clotube.desktop.ui.components.CinemaColorFilter
+import com.clotube.desktop.ui.components.DesktopPauseOverlay
 import com.clotube.desktop.ui.components.LiveVideoAmbientProducer
 import com.clotube.desktop.ui.components.PacedBufferingSpinner
 import com.clotube.desktop.ui.components.SubtitleCanvasOverlay
@@ -88,6 +89,7 @@ import com.clotube.desktop.data.DesktopWatchHistorySync
 import com.clotube.desktop.data.DesktopWatchlistManager
 import com.clotube.desktop.data.DesktopWatchlistSync
 import com.clotube.desktop.data.MovieRichDetails
+import com.clotube.desktop.data.PauseScreenMetadata
 import com.clotube.desktop.data.WatchlistMediaType
 import com.clotube.desktop.data.WatchlistStatus
 import com.clotube.desktop.image.ArtworkProvenance
@@ -181,9 +183,27 @@ fun DesktopMoviePlayerScreen(
     initialSeekMs: Long = 0L,
     isFullscreen: Boolean = false,
     onToggleFullscreen: () -> Unit = {},
+    reusedPlayer: DirectMemoryVideoPlayer? = null,
+    onEnterPip: ((DesktopMediaItem, DirectMemoryVideoPlayer) -> Unit)? = null,
+    onActivePlayerChanged: ((DesktopMediaItem, DirectMemoryVideoPlayer?) -> Unit)? = null,
+    isPlayerOwnedByPip: (DirectMemoryVideoPlayer) -> Boolean = { false },
+    fromContinueWatching: Boolean = false,
+    initialDurationMs: Long = 0L,
     onBack: () -> Unit
 ) {
+    val latestOnActivePlayerChanged by rememberUpdatedState(onActivePlayerChanged)
+    val latestIsPlayerOwnedByPip by rememberUpdatedState(isPlayerOwnedByPip)
     var currentPlayingMovie by remember(initialMovie.id) { mutableStateOf(initialMovie) }
+    val currentMediaItem = remember(currentPlayingMovie) {
+        DesktopMediaItem(
+            id = currentPlayingMovie.id,
+            title = currentPlayingMovie.title,
+            durationMs = currentPlayingMovie.durationMs,
+            genre = currentPlayingMovie.genres,
+            thumbnailUrl = currentPlayingMovie.thumbnailUrl,
+            streamUrl = currentPlayingMovie.streamUrl
+        )
+    }
     var maxObservedPositionMs by remember(currentPlayingMovie.id) { mutableLongStateOf(0L) }
     var lastKnownDurationMs by remember(currentPlayingMovie.id) { mutableLongStateOf(0L) }
     var nextSequenceMovie by remember(currentPlayingMovie.id) { mutableStateOf<DesktopMovieItem?>(null) }
@@ -194,6 +214,22 @@ fun DesktopMoviePlayerScreen(
     }
     var isFetchingRichDetails by remember(currentPlayingMovie.id, currentPlayingMovie.title) {
         mutableStateOf(true)
+    }
+    var pauseMetadata by remember(currentPlayingMovie.id) {
+        mutableStateOf(
+            PauseScreenMetadata(
+                title = currentPlayingMovie.title,
+                isSeries = false
+            )
+        )
+    }
+
+    LaunchedEffect(currentPlayingMovie.id) {
+        pauseMetadata = DesktopOnlineMetadataResolver.resolvePauseMetadata(
+            cacheKey = currentPlayingMovie.id,
+            title = currentPlayingMovie.title,
+            isSeries = false
+        )
     }
 
     LaunchedEffect(currentPlayingMovie.id, currentPlayingMovie.title) {
@@ -241,40 +277,90 @@ fun DesktopMoviePlayerScreen(
 
     fun movieRequiresDriveSync(movieId: String): Boolean {
         if (!DesktopAppSettings.state.resumePlayback || userEmail.isBlank() || movieId.isBlank()) return false
-        val hasExplicitSeek = initialSeekMs >= 1000L
-        return hasExplicitSeek || DesktopWatchHistoryManager.hasSavedWatchProgress(userEmail, movieId)
+        val isTargetInitialMovie = (movieId == initialMovie.id)
+        return !DesktopWatchHistorySync.hasCompletedInitialSync ||
+            (fromContinueWatching && isTargetInitialMovie) ||
+            (isTargetInitialMovie && initialSeekMs >= 1000L) ||
+            DesktopWatchHistoryManager.hasSavedWatchProgress(userEmail, movieId)
     }
 
-    val needsDriveHistorySync = movieRequiresDriveSync(currentPlayingMovie.id)
-    var isDriveTimestampLoaded by remember(currentPlayingMovie.id) { mutableStateOf(!needsDriveHistorySync) }
+    val isReusingValidPlayer = reusedPlayer != null &&
+        (reusedPlayer.boundMediaId.isEmpty() || reusedPlayer.boundMediaId == currentPlayingMovie.id)
+    val needsDriveHistorySync = !isReusingValidPlayer && movieRequiresDriveSync(currentPlayingMovie.id)
+    var isDriveTimestampLoaded by remember(currentPlayingMovie.id) {
+        mutableStateOf(isReusingValidPlayer || !needsDriveHistorySync)
+    }
     var resolvedInitialSeekMs by remember(currentPlayingMovie.id) { mutableLongStateOf(0L) }
-    var resolvedInitialDurationMs by remember(currentPlayingMovie.id) { mutableLongStateOf(currentPlayingMovie.durationMs.coerceAtLeast(0L)) }
+    var resolvedInitialDurationMs by remember(currentPlayingMovie.id) {
+        mutableLongStateOf(
+            if (currentPlayingMovie.id == initialMovie.id && initialDurationMs > 0L) {
+                initialDurationMs
+            } else {
+                currentPlayingMovie.durationMs.coerceAtLeast(0L)
+            }
+        )
+    }
 
-    LaunchedEffect(currentPlayingMovie.id, userEmail) {
-        if (!movieRequiresDriveSync(currentPlayingMovie.id)) {
+    LaunchedEffect(currentPlayingMovie.id, userEmail, reusedPlayer) {
+        val targetMovieId = currentPlayingMovie.id
+        if (reusedPlayer != null && (reusedPlayer.boundMediaId.isEmpty() || reusedPlayer.boundMediaId == targetMovieId)) {
+            isDriveTimestampLoaded = true
+            return@LaunchedEffect
+        }
+        if (!movieRequiresDriveSync(targetMovieId)) {
             resolvedInitialSeekMs = 0L
-            resolvedInitialDurationMs = currentPlayingMovie.durationMs.coerceAtLeast(0L)
+            resolvedInitialDurationMs = if (targetMovieId == initialMovie.id && initialDurationMs > 0L) {
+                initialDurationMs
+            } else {
+                currentPlayingMovie.durationMs.coerceAtLeast(0L)
+            }
             isDriveTimestampLoaded = true
             return@LaunchedEffect
         }
 
         isDriveTimestampLoaded = false
+        val wasAlreadySynced = DesktopWatchHistorySync.hasCompletedInitialSync
+        val hadSavedProgressBefore = DesktopWatchHistoryManager.hasSavedWatchProgress(userEmail, targetMovieId)
+        val isTargetInitialMovie = (targetMovieId == initialMovie.id)
         val (targetSeek, targetDur) = withContext(Dispatchers.IO) {
-            if (accessToken.isNotBlank() && DesktopWatchHistorySync.isInternetAvailable()) {
+            val initialOk = DesktopWatchHistorySync.awaitOrTriggerInitialSync(
+                email = userEmail,
+                accessToken = accessToken,
+                timeoutMs = 4500L
+            )
+            if (wasAlreadySynced &&
+                (hadSavedProgressBefore || DesktopWatchHistoryManager.hasSavedWatchProgress(userEmail, targetMovieId)) &&
+                accessToken.isNotBlank() &&
+                DesktopWatchHistorySync.isInternetAvailable()
+            ) {
                 withTimeoutOrNull(4000L) {
                     DesktopWatchHistorySync.pullAndMerge(userEmail, accessToken)
                 }
             }
-            val syncedPos = DesktopWatchHistoryManager.getPlaybackPosition(userEmail, currentPlayingMovie.id)
-            val syncedDur = DesktopWatchHistoryManager.getPlaybackDuration(userEmail, currentPlayingMovie.id)
-            val finalPos = if (syncedPos > 1500L) syncedPos else initialSeekMs.coerceAtLeast(0L)
-            val finalDur = if (syncedDur > 0L) syncedDur else currentPlayingMovie.durationMs.coerceAtLeast(0L)
+            val syncedPos = DesktopWatchHistoryManager.getPlaybackPosition(userEmail, targetMovieId)
+            val syncedDur = DesktopWatchHistoryManager.getPlaybackDuration(userEmail, targetMovieId)
+            val isExplicitlyCompleted = DesktopWatchHistoryManager.isEpisodeWatched(userEmail, targetMovieId)
+            val fallbackSeek = if (isTargetInitialMovie && initialSeekMs >= 1000L) initialSeekMs else 0L
+            val finalPos = when {
+                syncedPos >= 1000L -> syncedPos
+                initialOk && DesktopWatchHistorySync.hasCompletedInitialSync -> {
+                    if (!isExplicitlyCompleted) fallbackSeek else 0L
+                }
+                else -> fallbackSeek
+            }
+            val finalDur = when {
+                syncedDur > 0L -> syncedDur
+                isTargetInitialMovie && initialDurationMs > 0L -> initialDurationMs
+                else -> currentPlayingMovie.durationMs.coerceAtLeast(0L)
+            }
             finalPos to finalDur
         }
 
-        resolvedInitialSeekMs = targetSeek
-        resolvedInitialDurationMs = targetDur
-        isDriveTimestampLoaded = true
+        if (currentPlayingMovie.id == targetMovieId) {
+            resolvedInitialSeekMs = targetSeek
+            resolvedInitialDurationMs = targetDur
+            isDriveTimestampLoaded = true
+        }
     }
 
     val activeStreamUrl = currentPlayingMovie.streamUrl.ifBlank {
@@ -282,10 +368,16 @@ fun DesktopMoviePlayerScreen(
     }
 
     var player by remember(currentPlayingMovie.id, activeStreamUrl, cinemaColor) {
-        mutableStateOf<DirectMemoryVideoPlayer?>(null)
+        mutableStateOf<DirectMemoryVideoPlayer?>(if (isReusingValidPlayer) reusedPlayer else null)
     }
+    var handedOffToPip by remember(currentPlayingMovie.id) { mutableStateOf(false) }
 
-    LaunchedEffect(currentPlayingMovie.id, activeStreamUrl, isDriveTimestampLoaded, cinemaColor) {
+    LaunchedEffect(currentPlayingMovie.id, activeStreamUrl, isDriveTimestampLoaded, cinemaColor, reusedPlayer) {
+        if (reusedPlayer != null && (reusedPlayer.boundMediaId.isEmpty() || reusedPlayer.boundMediaId == currentPlayingMovie.id)) {
+            player = reusedPlayer
+            isDriveTimestampLoaded = true
+            return@LaunchedEffect
+        }
         if (!isDriveTimestampLoaded || activeStreamUrl.isBlank()) return@LaunchedEffect
         if (player != null) return@LaunchedEffect
         delay(50L)
@@ -298,6 +390,13 @@ fun DesktopMoviePlayerScreen(
     }
 
     val activePlayer = player
+
+    LaunchedEffect(activePlayer, currentPlayingMovie.id) {
+        val p = activePlayer ?: return@LaunchedEffect
+        if (p.boundMediaId.isEmpty() || p.boundMediaId == currentPlayingMovie.id) {
+            latestOnActivePlayerChanged?.invoke(currentMediaItem, p)
+        }
+    }
     val isVideoFrameReady = isDriveTimestampLoaded &&
         activePlayer != null &&
         activePlayer.isTargetFrameReady &&
@@ -492,8 +591,11 @@ fun DesktopMoviePlayerScreen(
             if (latestCanRecordPlaybackProgress) {
                 latestSaveMovieProgress()
             }
-            DesktopWatchHistorySync.pushHistoryAsync(force = true)
-            p?.release()
+            val ownedByPip = p != null && latestIsPlayerOwnedByPip(p)
+            if (!handedOffToPip && !ownedByPip) {
+                DesktopWatchHistorySync.pushHistoryAsync(force = true)
+                p?.release()
+            }
         }
     }
 
@@ -537,12 +639,50 @@ fun DesktopMoviePlayerScreen(
         }
     }
 
+    var isPointerOverPlayer by remember { mutableStateOf(false) }
+    val currentIsFullscreen by rememberUpdatedState(isFullscreen)
+
+    LaunchedEffect(isFullscreen) {
+        if (!isFullscreen) {
+            isPointerOverPlayer = false
+        }
+    }
+
     // Auto-hide controls timer (paused if a menu is open or scrubbing, only active once video frame is ready)
     LaunchedEffect(controlsVisible, activePlayer?.isPlaying, isScrubbing, activePopup, areVideoControlsReady, isVideoFrameReady) {
         val isPlaying = activePlayer?.isPlaying == true
         if (areVideoControlsReady && isVideoFrameReady && controlsVisible && isPlaying && !isScrubbing && activePopup == PlayerPopupType.NONE) {
             delay(3500L)
             controlsVisible = false
+        }
+    }
+
+    // Enforce immediate hide in normal mode when the pointer is outside the player viewport
+    LaunchedEffect(isFullscreen, isPointerOverPlayer, isVideoFrameReady, isScrubbing, activePopup) {
+        if (!isFullscreen && isVideoFrameReady && !isPointerOverPlayer && !isScrubbing && activePopup == PlayerPopupType.NONE) {
+            controlsVisible = false
+        }
+    }
+
+    var showPauseOverlay by remember(currentPlayingMovie.id) { mutableStateOf(false) }
+
+    LaunchedEffect(
+        currentPlayingMovie.id,
+        activePlayer?.isPlaying,
+        isVideoFrameReady,
+        isScrubbing,
+        activePopup
+    ) {
+        if (activePlayer != null &&
+            isVideoFrameReady &&
+            !activePlayer.isPlaying &&
+            !isScrubbing &&
+            activePopup == PlayerPopupType.NONE
+        ) {
+            delay(2000L)
+            showPauseOverlay = true
+        } else {
+            showPauseOverlay = false
         }
     }
 
@@ -558,7 +698,8 @@ fun DesktopMoviePlayerScreen(
         !controlsVisible &&
         (activePlayer?.isPlaying == true) &&
         !isScrubbing &&
-        activePopup == PlayerPopupType.NONE
+        activePopup == PlayerPopupType.NONE &&
+        (isFullscreen || isPointerOverPlayer)
 
     LaunchedEffect(isCursorHidden, isFullscreen) {
         applyPlayerWindowCursor(if (isCursorHidden) invisibleCursor else defaultCursor)
@@ -575,6 +716,7 @@ fun DesktopMoviePlayerScreen(
         var lastX = Int.MIN_VALUE
         var lastY = Int.MIN_VALUE
         val awtMouseListener = AWTEventListener { event ->
+            if (!currentIsFullscreen) return@AWTEventListener
             if (event is MouseEvent) {
                 when (event.id) {
                     MouseEvent.MOUSE_MOVED, MouseEvent.MOUSE_DRAGGED -> {
@@ -614,8 +756,11 @@ fun DesktopMoviePlayerScreen(
     // =========================================================================
     DisposableEffect(activePlayer, isFullscreen, activePopup, seekStepMs, areVideoControlsReady) {
         val dispatcher = KeyEventDispatcher { e ->
+            val p = activePlayer
+            if (handedOffToPip || (p != null && latestIsPlayerOwnedByPip(p))) {
+                return@KeyEventDispatcher false
+            }
             if (e.id == KeyEvent.KEY_PRESSED) {
-                val p = activePlayer
                 if (areVideoControlsReady && p != null) {
                     // Any key interaction makes controls and cursor visible
                     wakeControlsAndCursor()
@@ -670,6 +815,7 @@ fun DesktopMoviePlayerScreen(
                                 true
                             } else {
                                 saveMovieProgress()
+                                latestOnActivePlayerChanged?.invoke(currentMediaItem, null)
                                 p.release()
                                 onBack()
                                 true
@@ -683,6 +829,7 @@ fun DesktopMoviePlayerScreen(
                             onToggleFullscreen()
                             true
                         } else {
+                            latestOnActivePlayerChanged?.invoke(currentMediaItem, null)
                             onBack()
                             true
                         }
@@ -717,17 +864,6 @@ fun DesktopMoviePlayerScreen(
                     else -> ClotubeStudioTokens.VoidCanvas
                 }
             )
-            .pointerHoverIcon(if (isCursorHidden) hiddenPointerIcon else PointerIcon.Default)
-            .pointerInput(isFullscreen, currentPlayingMovie.id) {
-                awaitPointerEventScope {
-                    while (true) {
-                        val event = awaitPointerEvent(PointerEventPass.Initial)
-                        if (event.type == PointerEventType.Move || event.type == PointerEventType.Press) {
-                            wakeControlsAndCursor()
-                        }
-                    }
-                }
-            }
             .onCtrlScrollSubtitleScale(
                 currentPercent = subtitleScalePercent,
                 onScaleStep = { nextPercent ->
@@ -742,10 +878,22 @@ fun DesktopMoviePlayerScreen(
             // ========================================================
             // FULLSCREEN CINEMA VIEW
             // ========================================================
-            Box(modifier = Modifier.fillMaxSize().background(Color.Black)) {
-                val tick = activePlayer?.frameTick ?: 0
-                val frame = tick.let { activePlayer?.currentFrame }
-
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color.Black)
+                    .pointerHoverIcon(if (isCursorHidden) hiddenPointerIcon else PointerIcon.Default)
+                    .pointerInput(isFullscreen, currentPlayingMovie.id) {
+                        awaitPointerEventScope {
+                            while (true) {
+                                val event = awaitPointerEvent(PointerEventPass.Initial)
+                                if (event.type == PointerEventType.Move || event.type == PointerEventType.Press) {
+                                    wakeControlsAndCursor()
+                                }
+                            }
+                        }
+                    }
+            ) {
                 Canvas(
                     modifier = Modifier
                         .fillMaxSize()
@@ -762,15 +910,17 @@ fun DesktopMoviePlayerScreen(
                             )
                         }
                 ) {
-                    if (frame != null) {
-                        val scale = min(
-                            size.width / frame.width.toFloat(),
-                            size.height / frame.height.toFloat()
-                        )
-                        val targetW = (frame.width * scale).toInt()
-                        val targetH = (frame.height * scale).toInt()
-                        val offsetX = ((size.width - targetW) / 2f).toInt()
-                        val offsetY = ((size.height - targetH) / 2f).toInt()
+                    val tick = activePlayer?.frameTick ?: 0
+                    val frame = if (tick >= 0) activePlayer?.currentFrame else null
+                    if (frame != null && size.width > 0f && size.height > 0f) {
+                        val frameRatio = activePlayer?.videoAspectRatio
+                            ?.takeIf { it.isFinite() && it > 0.1f }
+                            ?: (frame.width.toFloat() / frame.height.toFloat())
+                        val scale = min(size.width / frameRatio, size.height)
+                        val targetW = (frameRatio * scale).roundToInt()
+                        val targetH = scale.roundToInt()
+                        val offsetX = ((size.width - targetW) / 2f).roundToInt()
+                        val offsetY = ((size.height - targetH) / 2f).roundToInt()
 
                         drawImage(
                             image = frame,
@@ -780,6 +930,14 @@ fun DesktopMoviePlayerScreen(
                         )
                     }
                 }
+
+                DesktopPauseOverlay(
+                    visible = showPauseOverlay,
+                    metadata = pauseMetadata,
+                    accessToken = accessToken,
+                    isCompact = !isFullscreen,
+                    modifier = Modifier.fillMaxSize()
+                )
 
                 // 1. Initial Load Overlay (Instant pure-black mount, smooth 320ms fade-out into first frame)
                 AnimatedVisibility(
@@ -860,28 +1018,32 @@ fun DesktopMoviePlayerScreen(
                                 )
                         ) {
                             // Top Bar
-                            Row(
+                            Box(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .padding(horizontal = 24.dp, vertical = 20.dp)
-                                    .align(Alignment.TopCenter),
-                                verticalAlignment = Alignment.CenterVertically
+                                    .align(Alignment.TopCenter)
                             ) {
                                 IconButton(
                                     onClick = onToggleFullscreen,
                                     modifier = Modifier
                                         .size(38.dp)
+                                        .align(Alignment.CenterStart)
                                         .background(Color.Black.copy(alpha = 0.5f), CircleShape)
                                         .pointerHoverIcon(PointerIcon.Hand)
                                 ) {
                                     Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Exit Fullscreen", tint = Color.White)
                                 }
-                                Spacer(modifier = Modifier.width(16.dp))
                                 Text(
                                     text = currentPlayingMovie.title,
                                     color = Color.White,
                                     fontSize = 17.sp,
-                                    fontWeight = FontWeight.SemiBold
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier
+                                        .align(Alignment.Center)
+                                        .padding(horizontal = 56.dp)
                                 )
                             }
 
@@ -910,6 +1072,23 @@ fun DesktopMoviePlayerScreen(
                                     activePopup = if (activePopup == popup) PlayerPopupType.NONE else popup
                                 },
                                 onToggleFullscreen = onToggleFullscreen,
+                                onEnterPip = if (onEnterPip != null && activePlayer != null) {
+                                    {
+                                        if (isFullscreen) {
+                                            onToggleFullscreen()
+                                        }
+                                        handedOffToPip = true
+                                        val mediaItem = DesktopMediaItem(
+                                            id = currentPlayingMovie.id,
+                                            title = currentPlayingMovie.title,
+                                            durationMs = currentPlayingMovie.durationMs,
+                                            genre = currentPlayingMovie.genres,
+                                            thumbnailUrl = currentPlayingMovie.thumbnailUrl,
+                                            streamUrl = currentPlayingMovie.streamUrl
+                                        )
+                                        onEnterPip(mediaItem, activePlayer)
+                                    }
+                                } else null,
                                 onSeek = { targetMs ->
                                     resolvedInitialSeekMs = targetMs
                                     val liveDur = activePlayer?.totalDurationMs ?: 0L
@@ -1031,6 +1210,7 @@ fun DesktopMoviePlayerScreen(
                                 indication = null,
                                 onClick = {
                                     saveMovieProgress()
+                                    latestOnActivePlayerChanged?.invoke(currentMediaItem, null)
                                     activePlayer?.release()
                                     player = null
                                     onBack()
@@ -1085,58 +1265,131 @@ fun DesktopMoviePlayerScreen(
                 ) {
                     // LEFT COLUMN: Viewport + Controls + Metadata (Vertically scrollable in normal mode)
                     val leftScrollState = rememberScrollState()
-                    Column(
+                    val targetAspectRatio = activePlayer?.videoAspectRatio
+                        ?.takeIf { it.isFinite() && it in 0.5f..3.0f }
+                        ?: (16f / 9f)
+                    val animatedAspectRatio by animateFloatAsState(
+                        targetValue = targetAspectRatio,
+                        animationSpec = tween(durationMillis = 220, easing = FastOutSlowInEasing),
+                        label = "MovieAdaptiveAspectRatio"
+                    )
+
+                    BoxWithConstraints(
                         modifier = Modifier
                             .weight(0.68f)
                             .fillMaxHeight()
-                            .verticalScroll(leftScrollState)
-                            .padding(end = 6.dp)
                     ) {
-                        Card(
-                            shape = RoundedCornerShape(12.dp),
-                            backgroundColor = Color.Black,
-                            elevation = 12.dp,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .aspectRatio(16f / 9f)
-                                .onGloballyPositioned { viewportBounds = it.boundsInRoot() }
-                        ) {
-                            Box(modifier = Modifier.fillMaxSize().background(Color.Black)) {
-                                val tick = activePlayer?.frameTick ?: 0
-                                val frame = tick.let { activePlayer?.currentFrame }
+                        val reservedMetaHeight = 148.dp
+                        val maxViewportHeight = if (maxHeight.value.isFinite()) {
+                            (maxHeight - reservedMetaHeight).coerceAtLeast(240.dp)
+                        } else {
+                            560.dp
+                        }
 
-                                Canvas(
+                        Column(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .verticalScroll(leftScrollState)
+                                .padding(end = 6.dp)
+                        ) {
+                            BoxWithConstraints(
+                                modifier = Modifier.fillMaxWidth(),
+                                contentAlignment = Alignment.TopCenter
+                            ) {
+                                val safeRatio = animatedAspectRatio.coerceIn(0.5f, 3.0f)
+                                val viewportWidth = minOf(maxWidth, maxViewportHeight * safeRatio)
+                                val viewportHeight = viewportWidth / safeRatio
+
+                                Card(
+                                    shape = RoundedCornerShape(14.dp),
+                                    backgroundColor = Color.Black,
+                                    elevation = 12.dp,
                                     modifier = Modifier
-                                        .fillMaxSize()
-                                        .pointerInput(Unit) {
-                                            detectTapGestures(
-                                                onDoubleTap = { onToggleFullscreen() },
-                                                onTap = {
-                                                    if (activePopup != PlayerPopupType.NONE) {
-                                                        activePopup = PlayerPopupType.NONE
+                                        .width(viewportWidth)
+                                        .height(viewportHeight)
+                                        .onGloballyPositioned { viewportBounds = it.boundsInRoot() }
+                                        .pointerHoverIcon(if (isCursorHidden) hiddenPointerIcon else PointerIcon.Default)
+                                        .pointerInput(currentPlayingMovie.id) {
+                                            awaitPointerEventScope {
+                                                while (true) {
+                                                    val event = awaitPointerEvent(PointerEventPass.Initial)
+                                                    when (event.type) {
+                                                        PointerEventType.Enter,
+                                                        PointerEventType.Move,
+                                                        PointerEventType.Press -> {
+                                                            isPointerOverPlayer = true
+                                                            wakeControlsAndCursor()
+                                                        }
+                                                        PointerEventType.Exit -> {
+                                                            isPointerOverPlayer = false
+                                                            if (isVideoFrameReady && !isScrubbing && activePopup == PlayerPopupType.NONE) {
+                                                                controlsVisible = false
+                                                            }
+                                                        }
                                                     }
                                                 }
-                                            )
+                                            }
                                         }
                                 ) {
-                                    if (frame != null) {
-                                        val scale = min(
-                                            size.width / frame.width.toFloat(),
-                                            size.height / frame.height.toFloat()
-                                        )
-                                        val targetW = (frame.width * scale).toInt()
-                                        val targetH = (frame.height * scale).toInt()
-                                        val offsetX = ((size.width - targetW) / 2f).toInt()
-                                        val offsetY = ((size.height - targetH) / 2f).toInt()
+                                    Box(modifier = Modifier.fillMaxSize().background(Color.Black)) {
+                                        Canvas(
+                                            modifier = Modifier
+                                                .fillMaxSize()
+                                                .pointerInput(Unit) {
+                                                    detectTapGestures(
+                                                        onDoubleTap = { onToggleFullscreen() },
+                                                        onTap = {
+                                                            if (activePopup != PlayerPopupType.NONE) {
+                                                                activePopup = PlayerPopupType.NONE
+                                                            }
+                                                        }
+                                                    )
+                                                }
+                                        ) {
+                                            val tick = activePlayer?.frameTick ?: 0
+                                            val frame = if (tick >= 0) activePlayer?.currentFrame else null
+                                            if (frame != null && size.width > 0f && size.height > 0f) {
+                                                val canvasRatio = size.width / size.height
+                                                val frameRatio = activePlayer?.videoAspectRatio
+                                                    ?.takeIf { it.isFinite() && it > 0.1f }
+                                                    ?: (frame.width.toFloat() / frame.height.toFloat())
 
-                                        drawImage(
-                                            image = frame,
-                                            dstOffset = IntOffset(offsetX, offsetY),
-                                            dstSize = IntSize(targetW, targetH),
-                                            colorFilter = activeColorFilter
-                                        )
-                                    }
-                                }
+                                                if (abs(canvasRatio - frameRatio) < 0.02f) {
+                                                    // Flush edge-to-edge draw when adaptive viewport matches video DAR
+                                                    drawImage(
+                                                        image = frame,
+                                                        dstOffset = IntOffset.Zero,
+                                                        dstSize = IntSize(size.width.roundToInt(), size.height.roundToInt()),
+                                                        colorFilter = activeColorFilter
+                                                    )
+                                                } else {
+                                                    // During the brief 220ms transition animation, preserve aspect using DAR and roundToInt
+                                                    val scaleW = size.width
+                                                    val scaleH = size.width / frameRatio
+                                                    val (targetW, targetH) = if (scaleH <= size.height) {
+                                                        scaleW.roundToInt() to scaleH.roundToInt()
+                                                    } else {
+                                                        (size.height * frameRatio).roundToInt() to size.height.roundToInt()
+                                                    }
+                                                    val offsetX = ((size.width - targetW) / 2f).roundToInt()
+                                                    val offsetY = ((size.height - targetH) / 2f).roundToInt()
+                                                    drawImage(
+                                                        image = frame,
+                                                        dstOffset = IntOffset(offsetX, offsetY),
+                                                        dstSize = IntSize(targetW, targetH),
+                                                        colorFilter = activeColorFilter
+                                                    )
+                                                }
+                                            }
+                                        }
+
+                                DesktopPauseOverlay(
+                                    visible = showPauseOverlay,
+                                    metadata = pauseMetadata,
+                                    accessToken = accessToken,
+                                    isCompact = !isFullscreen,
+                                    modifier = Modifier.fillMaxSize()
+                                )
 
                                 // 1. Initial Load Overlay (Instant pure-black mount, smooth 320ms fade-out into first frame)
                                 androidx.compose.animation.AnimatedVisibility(
@@ -1198,64 +1451,89 @@ fun DesktopMoviePlayerScreen(
                                     )
 
                                     // Docked Bottom Transport Controls
-                                    Box(
+                                    androidx.compose.animation.AnimatedVisibility(
+                                        visible = areVideoControlsReady && (controlsVisible || isScrubbing || activePopup != PlayerPopupType.NONE),
+                                        enter = fadeIn(tween(150)),
+                                        exit = fadeOut(tween(180)),
                                         modifier = Modifier
                                             .fillMaxWidth()
                                             .align(Alignment.BottomCenter)
-                                            .background(
-                                                Brush.verticalGradient(
-                                                    listOf(Color.Transparent, Color(0xCC05070B), Color(0xF205070B))
-                                                )
-                                            )
-                                            .padding(horizontal = 16.dp, vertical = 10.dp)
                                     ) {
-                                        BottomTransportBar(
-                                            player = activePlayer,
-                                            timeMsProvider = effectiveCurrentTimeMs,
-                                            durationMsProvider = effectiveTotalDurationMs,
-                                            showRemainingTime = showRemainingTime,
-                                            onToggleRemainingTime = { showRemainingTime = !showRemainingTime },
-                                            onScrubbingStateChange = { isScrubbing = it },
-                                            isFullscreen = false,
-                                            currentSpeed = currentSpeed,
-                                            activePopup = activePopup,
-                                            onTogglePopup = { popup ->
-                                                val p = activePlayer
-                                                if (p != null) {
-                                                    if (popup == PlayerPopupType.SUBTITLES) {
-                                                        if (currentSubtitleId != -99) {
-                                                            currentSubtitleId = try { p.mediaPlayer.subpictures().track() } catch (_: Throwable) { -1 }
-                                                        }
-                                                    } else if (popup == PlayerPopupType.AUDIO) {
-                                                        currentAudioId = try { p.mediaPlayer.audio().track() } catch (_: Throwable) { -1 }
-                                                    }
-                                                }
-                                                activePopup = if (activePopup == popup) PlayerPopupType.NONE else popup
-                                            },
-                                            onToggleFullscreen = onToggleFullscreen,
-                                            onSeek = { targetMs ->
-                                                resolvedInitialSeekMs = targetMs
-                                                val liveDur = activePlayer?.totalDurationMs ?: 0L
-                                                if (liveDur > 0L && resolvedInitialDurationMs <= 0L) {
-                                                    resolvedInitialDurationMs = liveDur
-                                                }
-                                                activePlayer?.seekToTime(targetMs)
-                                                val effDur = if (liveDur > 0L) liveDur else lastKnownDurationMs
-                                                if (userEmail.isNotBlank()) {
-                                                    DesktopWatchHistoryManager.recordPlaybackProgress(
-                                                        email = userEmail,
-                                                        fileId = currentPlayingMovie.id,
-                                                        title = currentPlayingMovie.title,
-                                                        positionMs = targetMs,
-                                                        durationMs = effDur,
-                                                        isSeries = false,
-                                                        allowZeroOverwrite = true
+                                        Box(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .background(
+                                                    Brush.verticalGradient(
+                                                        listOf(Color.Transparent, Color(0xCC05070B), Color(0xF205070B))
                                                     )
-                                                    DesktopWatchHistorySync.pushHistoryAsync(force = true)
-                                                }
-                                            },
-                                            modifier = Modifier.fillMaxWidth()
-                                        )
+                                                )
+                                                .padding(horizontal = 16.dp, vertical = 10.dp)
+                                        ) {
+                                            BottomTransportBar(
+                                                player = activePlayer,
+                                                timeMsProvider = effectiveCurrentTimeMs,
+                                                durationMsProvider = effectiveTotalDurationMs,
+                                                showRemainingTime = showRemainingTime,
+                                                onToggleRemainingTime = { showRemainingTime = !showRemainingTime },
+                                                onScrubbingStateChange = { isScrubbing = it },
+                                                isFullscreen = false,
+                                                currentSpeed = currentSpeed,
+                                                activePopup = activePopup,
+                                                onTogglePopup = { popup ->
+                                                    val p = activePlayer
+                                                    if (p != null) {
+                                                        if (popup == PlayerPopupType.SUBTITLES) {
+                                                            if (currentSubtitleId != -99) {
+                                                                currentSubtitleId = try { p.mediaPlayer.subpictures().track() } catch (_: Throwable) { -1 }
+                                                            }
+                                                        } else if (popup == PlayerPopupType.AUDIO) {
+                                                            currentAudioId = try { p.mediaPlayer.audio().track() } catch (_: Throwable) { -1 }
+                                                        }
+                                                    }
+                                                    activePopup = if (activePopup == popup) PlayerPopupType.NONE else popup
+                                                },
+                                                onToggleFullscreen = onToggleFullscreen,
+                                                onEnterPip = if (onEnterPip != null && activePlayer != null) {
+                                                    {
+                                                        if (isFullscreen) {
+                                                            onToggleFullscreen()
+                                                        }
+                                                        handedOffToPip = true
+                                                        val mediaItem = DesktopMediaItem(
+                                                            id = currentPlayingMovie.id,
+                                                            title = currentPlayingMovie.title,
+                                                            durationMs = currentPlayingMovie.durationMs,
+                                                            genre = currentPlayingMovie.genres,
+                                                            thumbnailUrl = currentPlayingMovie.thumbnailUrl,
+                                                            streamUrl = currentPlayingMovie.streamUrl
+                                                        )
+                                                        onEnterPip(mediaItem, activePlayer)
+                                                    }
+                                                } else null,
+                                                onSeek = { targetMs ->
+                                                    resolvedInitialSeekMs = targetMs
+                                                    val liveDur = activePlayer?.totalDurationMs ?: 0L
+                                                    if (liveDur > 0L && resolvedInitialDurationMs <= 0L) {
+                                                        resolvedInitialDurationMs = liveDur
+                                                    }
+                                                    activePlayer?.seekToTime(targetMs)
+                                                    val effDur = if (liveDur > 0L) liveDur else lastKnownDurationMs
+                                                    if (userEmail.isNotBlank()) {
+                                                        DesktopWatchHistoryManager.recordPlaybackProgress(
+                                                            email = userEmail,
+                                                            fileId = currentPlayingMovie.id,
+                                                            title = currentPlayingMovie.title,
+                                                            positionMs = targetMs,
+                                                            durationMs = effDur,
+                                                            isSeries = false,
+                                                            allowZeroOverwrite = true
+                                                        )
+                                                        DesktopWatchHistorySync.pushHistoryAsync(force = true)
+                                                    }
+                                                },
+                                                modifier = Modifier.fillMaxWidth()
+                                            )
+                                        }
                                     }
 
                                     // IN-PLAYER FLOATING SETTINGS MENU (Renders strictly inside the 16:9.5 viewport above transport bar)
@@ -1317,11 +1595,12 @@ fun DesktopMoviePlayerScreen(
                                                 .align(Alignment.BottomEnd)
                                                 .padding(end = 16.dp, bottom = if (controlsVisible) 76.dp else 18.dp)
                                         )
+                                        }
                                     }
                                 }
                             }
+                            }
                         }
-                    }
 
                         Spacer(modifier = Modifier.height(18.dp))
 
@@ -1464,6 +1743,7 @@ fun DesktopMoviePlayerScreen(
                                 }
                             }
                             Spacer(modifier = Modifier.height(24.dp))
+                        }
                         }
                     }
 
@@ -2432,35 +2712,32 @@ private fun BottomTransportBar(
     activePopup: PlayerPopupType,
     onTogglePopup: (PlayerPopupType) -> Unit,
     onToggleFullscreen: () -> Unit,
+    onEnterPip: (() -> Unit)? = null,
     onSeek: ((Long) -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
-    Column(modifier = modifier) {
-        // Scrubber Bar
-        IsolatedPlayerScrubber(
-            player = player,
-            timeMsProvider = timeMsProvider,
-            durationMsProvider = durationMsProvider,
-            onScrubbingStateChange = onScrubbingStateChange,
-            onSeek = onSeek
-        )
+    BoxWithConstraints(modifier = modifier) {
+        val isCompact = !isFullscreen && maxWidth < 540.dp
+        val isUltraCompact = !isFullscreen && maxWidth < 400.dp
 
-        Spacer(modifier = Modifier.height(2.dp))
+        Column(modifier = Modifier.fillMaxWidth()) {
+            // Scrubber Bar
+            IsolatedPlayerScrubber(
+                player = player,
+                timeMsProvider = timeMsProvider,
+                durationMsProvider = durationMsProvider,
+                onScrubbingStateChange = onScrubbingStateChange,
+                onSeek = onSeek,
+                modifier = Modifier.fillMaxWidth()
+            )
 
-        // Transport Controls Row
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween
-        ) {
-            // Left Controls: [Rewind] -> [Play/Pause] -> [Forward] -> [Volume Group] -> [Timer Block]
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                val seekSec = DesktopAppSettings.state.seekStepSeconds
-                val stepMs = seekSec * 1000L
+            Spacer(modifier = Modifier.height(2.dp))
 
+            val seekSec = DesktopAppSettings.state.seekStepSeconds
+            val stepMs = seekSec * 1000L
+
+            @Composable
+            fun renderLeftButtons(showVolumeSlider: Boolean) {
                 // Rewind Button
                 FluidMovieTransportIconButton(
                     onClick = {
@@ -2569,29 +2846,18 @@ private fun BottomTransportBar(
                         )
                     }
 
-                    SlickVolumeSlider(
-                        volume = if (player?.isMuted == true) 0 else (player?.volume ?: 100),
-                        onVolumeChange = { newVol -> player?.setVolumeLevel(newVol) },
-                        modifier = Modifier.padding(end = 4.dp)
-                    )
+                    if (showVolumeSlider) {
+                        SlickVolumeSlider(
+                            volume = if (player?.isMuted == true) 0 else (player?.volume ?: 100),
+                            onVolumeChange = { newVol -> player?.setVolumeLevel(newVol) },
+                            modifier = Modifier.padding(end = 4.dp)
+                        )
+                    }
                 }
-
-                Spacer(modifier = Modifier.width(4.dp))
-
-                InteractivePlayerTimecode(
-                    player = player,
-                    timeMsProvider = timeMsProvider,
-                    durationMsProvider = durationMsProvider,
-                    showRemainingTime = showRemainingTime,
-                    onToggleRemainingTime = onToggleRemainingTime
-                )
             }
 
-            // Right Controls: [Ambient Mode] -> [Caption] -> [Audio Track] -> [Speed] -> [Fullscreen]
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
+            @Composable
+            fun renderRightButtons() {
                 val ambientEnabled = DesktopAppSettings.state.ambientModeEnabled
                 IconButton(
                     onClick = {
@@ -2673,7 +2939,18 @@ private fun BottomTransportBar(
                     )
                 }
 
-                // 4. Fullscreen Toggle
+                // 4. Picture-in-Picture Toggle
+                if (onEnterPip != null) {
+                    FluidMovieTransportIconButton(
+                        onClick = onEnterPip,
+                        icon = Icons.Rounded.PictureInPictureAlt,
+                        contentDescription = "Picture in Picture",
+                        size = 30.dp,
+                        iconSize = 18.dp
+                    )
+                }
+
+                // 5. Fullscreen Toggle
                 FluidMovieTransportIconButton(
                     onClick = onToggleFullscreen,
                     icon = if (isFullscreen) Icons.Default.FullscreenExit else Icons.Default.Fullscreen,
@@ -2681,6 +2958,72 @@ private fun BottomTransportBar(
                     size = 30.dp,
                     iconSize = 20.dp
                 )
+            }
+
+            if (isUltraCompact) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        renderLeftButtons(showVolumeSlider = false)
+                    }
+                    InteractivePlayerTimecode(
+                        player = player,
+                        timeMsProvider = timeMsProvider,
+                        durationMsProvider = durationMsProvider,
+                        showRemainingTime = showRemainingTime,
+                        onToggleRemainingTime = onToggleRemainingTime
+                    )
+                }
+                Spacer(modifier = Modifier.height(2.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.End)
+                ) {
+                    renderRightButtons()
+                }
+            } else {
+                // Transport Controls Row
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    // Left Controls: [Rewind] -> [Play/Pause] -> [Forward] -> [Volume Group] -> [Timer Block]
+                    Row(
+                        modifier = Modifier.weight(1f, fill = false),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(if (isCompact) 4.dp else 10.dp)
+                    ) {
+                        renderLeftButtons(showVolumeSlider = !isCompact)
+
+                        if (!isCompact) {
+                            Spacer(modifier = Modifier.width(4.dp))
+                        }
+
+                        InteractivePlayerTimecode(
+                            player = player,
+                            timeMsProvider = timeMsProvider,
+                            durationMsProvider = durationMsProvider,
+                            showRemainingTime = showRemainingTime,
+                            onToggleRemainingTime = onToggleRemainingTime
+                        )
+                    }
+
+                    // Right Controls: [Ambient Mode] -> [Caption] -> [Audio Track] -> [Speed] -> [Fullscreen]
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(if (isCompact) 4.dp else 8.dp)
+                    ) {
+                        renderRightButtons()
+                    }
+                }
             }
         }
     }
@@ -2756,7 +3099,13 @@ fun DesktopMoviePlayerScreen(
     isFullscreen: Boolean = false,
     onFullscreenToggle: ((Boolean) -> Unit)? = null,
     onToggleFullscreen: (() -> Unit)? = null,
-    modifier: Modifier = Modifier
+    reusedPlayer: DirectMemoryVideoPlayer? = null,
+    onEnterPip: ((DesktopMediaItem, DirectMemoryVideoPlayer) -> Unit)? = null,
+    onActivePlayerChanged: ((DesktopMediaItem, DirectMemoryVideoPlayer?) -> Unit)? = null,
+    isPlayerOwnedByPip: (DirectMemoryVideoPlayer) -> Boolean = { false },
+    modifier: Modifier = Modifier,
+    fromContinueWatching: Boolean = false,
+    initialDurationMs: Long = 0L
 ) {
     val port = remember { LocalStreamServer.start() }
 
@@ -2791,12 +3140,34 @@ fun DesktopMoviePlayerScreen(
         userEmail = userEmail,
         accessToken = accessToken,
         initialSeekMs = initialSeekMs,
+        initialDurationMs = initialDurationMs,
+        fromContinueWatching = fromContinueWatching,
         isFullscreen = isFullscreen,
         onToggleFullscreen = onToggleFullscreen ?: {
             if (onFullscreenToggle != null) {
                 onFullscreenToggle(!isFullscreen)
             }
         },
+        reusedPlayer = reusedPlayer,
+        onEnterPip = onEnterPip?.let { pipCallback ->
+            { handedOffItem, playerInstance ->
+                val originalItem = when {
+                    handedOffItem.id == initialMovie.id -> initialMovie
+                    else -> allMovies.firstOrNull { it.id == handedOffItem.id } ?: handedOffItem
+                }
+                pipCallback(originalItem, playerInstance)
+            }
+        },
+        onActivePlayerChanged = onActivePlayerChanged?.let { callback ->
+            { mediaItem, playerInstance ->
+                val originalItem = when {
+                    mediaItem.id == initialMovie.id -> initialMovie
+                    else -> allMovies.firstOrNull { it.id == mediaItem.id } ?: mediaItem
+                }
+                callback(originalItem, playerInstance)
+            }
+        },
+        isPlayerOwnedByPip = isPlayerOwnedByPip,
         onBack = onBack
     )
 }

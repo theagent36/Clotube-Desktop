@@ -1,6 +1,7 @@
 package com.clotube.desktop.data
 
 import com.clotube.desktop.auth.DesktopAuthManager
+import com.clotube.desktop.network.DesktopNetworkMonitor
 import com.clotube.desktop.ui.state.HeroSlotStateMachine
 import com.google.api.client.googleapis.javanet.GoogleNetHttpTransport
 import com.google.api.client.googleapis.json.GoogleJsonResponseException
@@ -12,6 +13,7 @@ import com.google.gson.JsonArray
 import com.google.gson.JsonElement
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -19,6 +21,7 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -55,6 +58,15 @@ object DesktopWatchHistorySync {
     private val cachedArchiveFileId = AtomicReference<String?>(null)
     private val cachedHistoryFolderId = AtomicReference<String?>(null)
     private val uploadMutex = Mutex()
+    private val initialSyncMutex = Mutex()
+    private val latchLock = Any()
+    private var initialSyncDeferred = CompletableDeferred<Boolean>()
+    @Volatile
+    private var isInitialSyncInFlight = false
+    @Volatile
+    private var configuredEmailForSync = ""
+    val hasCompletedInitialSyncFlow = MutableStateFlow(false)
+    val hasCompletedInitialSync: Boolean get() = hasCompletedInitialSyncFlow.value
     private val lastUploadTime = AtomicLong(0L)
     private val isPullingFromCloud = AtomicBoolean(false)
     private val exitFlushExecuted = AtomicBoolean(false)
@@ -70,6 +82,14 @@ object DesktopWatchHistorySync {
 
     fun configure(userEmail: String, accessToken: String) {
         val normalizedEmail = userEmail.trim()
+        synchronized(latchLock) {
+            if (!normalizedEmail.equals(configuredEmailForSync, ignoreCase = true)) {
+                configuredEmailForSync = normalizedEmail
+                initialSyncDeferred = CompletableDeferred()
+                isInitialSyncInFlight = false
+                hasCompletedInitialSyncFlow.value = false
+            }
+        }
         if (!normalizedEmail.equals(activeUserEmail, ignoreCase = true)) {
             invalidateCache()
             DesktopWatchHistoryManager.bindProfile(normalizedEmail)
@@ -79,6 +99,97 @@ object DesktopWatchHistorySync {
             activeAccessToken = accessToken
         }
         DesktopWatchHistoryManager.purgeAllLocalDiskCaches()
+    }
+
+    suspend fun awaitOrTriggerInitialSync(
+        email: String,
+        accessToken: String,
+        timeoutMs: Long = 4500L
+    ): Boolean {
+        val normalizedEmail = email.trim()
+        if (normalizedEmail.isBlank()) return false
+
+        if (hasCompletedInitialSyncFlow.value && configuredEmailForSync.equals(normalizedEmail, ignoreCase = true)) {
+            return true
+        }
+
+        if (!DesktopNetworkMonitor.isOnline.value) {
+            return false
+        }
+
+        val currentProfileToken = if (activeUserEmail.equals(normalizedEmail, ignoreCase = true)) {
+            activeAccessToken
+        } else {
+            ""
+        }
+        val credentialFallback = if (accessToken.isBlank() && currentProfileToken.isBlank()) {
+            DesktopAuthManager.getCredential(normalizedEmail)
+                ?: if (activeUserEmail.equals(normalizedEmail, ignoreCase = true)) {
+                    DesktopAuthManager.getCredential()
+                } else {
+                    null
+                }
+        } else {
+            null
+        }
+        val resolvedToken = accessToken.ifBlank { currentProfileToken }
+            .ifBlank { credentialFallback?.accessToken.orEmpty() }
+        if (resolvedToken.isBlank() && credentialFallback == null) {
+            return false
+        }
+
+        var fastPathCompleted = false
+        val deferredToAwait = initialSyncMutex.withLock {
+            if (hasCompletedInitialSyncFlow.value && configuredEmailForSync.equals(normalizedEmail, ignoreCase = true)) {
+                fastPathCompleted = true
+                null
+            } else {
+                if (!configuredEmailForSync.equals(normalizedEmail, ignoreCase = true) ||
+                    !activeUserEmail.equals(normalizedEmail, ignoreCase = true) ||
+                    (resolvedToken.isNotBlank() && resolvedToken != activeAccessToken)
+                ) {
+                    configure(normalizedEmail, resolvedToken)
+                }
+                synchronized(latchLock) {
+                    if (hasCompletedInitialSyncFlow.value && configuredEmailForSync.equals(normalizedEmail, ignoreCase = true)) {
+                        fastPathCompleted = true
+                        null
+                    } else {
+                        if (!isInitialSyncInFlight) {
+                            if (initialSyncDeferred.isCompleted) {
+                                initialSyncDeferred = CompletableDeferred()
+                            }
+                            isInitialSyncInFlight = true
+                            val launchedDeferred = initialSyncDeferred
+                            syncScope.launch {
+                                try {
+                                    while (isPullingFromCloud.get() && !launchedDeferred.isCompleted) {
+                                        delay(50)
+                                    }
+                                    if (!launchedDeferred.isCompleted) {
+                                        syncFromCloud(force = true, overrideToken = resolvedToken)
+                                    }
+                                } finally {
+                                    synchronized(latchLock) {
+                                        if (configuredEmailForSync.equals(normalizedEmail, ignoreCase = true) &&
+                                            initialSyncDeferred === launchedDeferred &&
+                                            !launchedDeferred.isCompleted
+                                        ) {
+                                            isInitialSyncInFlight = false
+                                            launchedDeferred.complete(false)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        initialSyncDeferred
+                    }
+                }
+            }
+        }
+
+        if (fastPathCompleted || deferredToAwait == null) return true
+        return withTimeoutOrNull(timeoutMs) { deferredToAwait.await() } ?: false
     }
 
     fun invalidateCache() {
@@ -259,6 +370,10 @@ object DesktopWatchHistorySync {
             return@withContext false
         }
 
+        val (syncStartEmail, syncStartDeferred) = synchronized(latchLock) {
+            configuredEmailForSync to initialSyncDeferred
+        }
+        var succeeded = false
         try {
             val drive = buildDriveService(overrideToken) ?: return@withContext false
             val historyFolderId = resolveHistoryFolderId(drive)
@@ -478,12 +593,24 @@ object DesktopWatchHistorySync {
             }
 
             lastCloudPullTimeMs.set(System.currentTimeMillis())
+            succeeded = true
             true
         } catch (e: Exception) {
             println("[ClotubeSync] Direct Drive pull failed: ${e.message}")
             false
         } finally {
             isPullingFromCloud.set(false)
+            synchronized(latchLock) {
+                if (configuredEmailForSync.equals(syncStartEmail, ignoreCase = true)) {
+                    isInitialSyncInFlight = false
+                    if (succeeded) {
+                        hasCompletedInitialSyncFlow.value = true
+                    }
+                    syncStartDeferred.complete(succeeded)
+                } else {
+                    syncStartDeferred.complete(false)
+                }
+            }
         }
     }
 
