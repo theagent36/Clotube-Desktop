@@ -25,7 +25,7 @@ object DesktopUpdateManager {
         "https://api.github.com/repos/theagent36/Clotube-Desktop/releases/latest"
 
     // Fallback version used only when running via `.\gradlew.bat run` (where jpackage.app-version is null)
-    private const val DEV_FALLBACK_VERSION = "2.2.2"
+    private const val DEV_FALLBACK_VERSION = "2.2.3"
 
     private const val MAX_DOWNLOAD_ATTEMPTS = 5
     private const val CONNECT_TIMEOUT_SEC = 30L
@@ -72,31 +72,18 @@ object DesktopUpdateManager {
     }
 
     private fun getEmbeddedLatestRelease(version: String): CachedReleaseNoteEntry {
-        val targetVersion = if (version.isBlank() || version in listOf("2.0.9", "2.1.1", "2.1.2", "2.1.3", "2.1.4", "2.1.5", "2.1.6", "2.1.7", "2.1.8", "2.2.0", "2.2.1", "2.2.2")) "2.2.2" else version
-        val title = if (targetVersion == "2.2.2") {
-            "Picture-in-Picture Mini-Player, Pause Overlay, Intro Skipper & Sync Fixes"
+        val targetVersion = if (version.isBlank() || version in listOf("2.0.9", "2.1.1", "2.1.2", "2.1.3", "2.1.4", "2.1.5", "2.1.6", "2.1.7", "2.1.8", "2.2.0", "2.2.1", "2.2.2", "2.2.3")) "2.2.3" else version
+        val title = if (targetVersion == "2.2.3") {
+            "Clotube Desktop v2.2.3"
         } else {
             "What's New in Clotube v$targetVersion"
         }
 
-        val body = """
-            ### Picture-in-Picture Mini-Player & Player Controls
-            - **Floating Picture-in-Picture (PiP) Mini-Player:** Added `DesktopMoviePipOverlay` with smooth drag-and-drop positioning, 4-corner aspect-locked resizing, live progress scrubbing, mute/play controls, and seamless player handoff across both movies and TV series episodes.
-            - **Cinematic Pause Overlay:** Added `DesktopPauseOverlay` backed by `resolvePauseMetadata` in `DesktopOnlineMetadataResolver`, displaying title artwork/logos, episode titles, release year, ratings, content certifications, and synopses when playback is paused.
-            - **Responsive Compact Transport Bars:** Added compact and ultra-compact transport bar layouts in both `DesktopMoviePlayerScreen` and `DesktopSeriesPlayerScreen` for smaller window sizes.
-
-            ### Series Intro Skipper & Smart Episode Resume
-            - **Per-Series Intro Skipper:** Added `DesktopSeriesSettingsManager` to persist custom intro-skip durations (`0s–600s`, default `85s`) per profile in `series_settings.json`, paired with an **Intro Skipper** selector pill in Series Detail and a floating **Skip Intro** prompt in the series player.
-            - **Smart Episode & Completion Resolution:** Added `resolveSeriesEntryTarget` to seamlessly resume in-progress episodes, offer **Play Next** prompts after episode completion, or present **Play Again** when a series is completed.
-
-            ### Adaptive Aspect Ratio & Watch History Sync Reliability
-            - **Live Display Aspect Ratio (DAR) Detection:** Added SAR/DAR video track inspection in `DirectMemoryVideoPlayer` with smooth animated viewport sizing and aspect-preserving frame rendering in both movie and series players.
-            - **Initial Watch History Sync Latch:** Added `awaitOrTriggerInitialSync` in `DesktopWatchHistorySync` and `getEpisodeTimestamp` in `DesktopWatchHistoryManager`, wired into `App` and player startup so playback resume waits cleanly for initial Drive watch-history sync without race conditions.
-        """.trimIndent()
+        val body = "Minor performance and bug fixes"
 
         return CachedReleaseNoteEntry(
             version = targetVersion,
-            tagName = if (targetVersion == "2.2.2") "v2.2.2" else "v$targetVersion",
+            tagName = if (targetVersion == "2.2.3") "v2.2.3" else "v$targetVersion",
             title = title,
             body = body
         )

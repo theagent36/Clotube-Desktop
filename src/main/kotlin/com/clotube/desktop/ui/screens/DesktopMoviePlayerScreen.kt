@@ -1,6 +1,7 @@
 package com.clotube.desktop.ui.screens
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.Crossfade
 import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.FastOutLinearInEasing
@@ -31,6 +32,7 @@ import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.*
@@ -363,10 +365,13 @@ fun DesktopMoviePlayerScreen(
         }
     }
 
-    val activeStreamUrl = currentPlayingMovie.streamUrl.ifBlank {
-        "https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/BigBuckBunny.mp4"
+    val activeStreamUrl = when {
+        currentPlayingMovie.streamUrl.isNotBlank() -> currentPlayingMovie.streamUrl
+        accessToken.isNotBlank() -> ""
+        else -> "https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/BigBuckBunny.mp4"
     }
 
+    var hasCompletedEntryTransition by remember { mutableStateOf(false) }
     var player by remember(currentPlayingMovie.id, activeStreamUrl, cinemaColor) {
         mutableStateOf<DirectMemoryVideoPlayer?>(if (isReusingValidPlayer) reusedPlayer else null)
     }
@@ -376,14 +381,25 @@ fun DesktopMoviePlayerScreen(
         if (reusedPlayer != null && (reusedPlayer.boundMediaId.isEmpty() || reusedPlayer.boundMediaId == currentPlayingMovie.id)) {
             player = reusedPlayer
             isDriveTimestampLoaded = true
+            hasCompletedEntryTransition = true
             return@LaunchedEffect
         }
-        if (!isDriveTimestampLoaded || activeStreamUrl.isBlank()) return@LaunchedEffect
+        if (!isDriveTimestampLoaded) return@LaunchedEffect
+        if (activeStreamUrl.isBlank() && accessToken.isBlank()) return@LaunchedEffect
         if (player != null) return@LaunchedEffect
-        delay(50L)
+        delay(if (!hasCompletedEntryTransition) 280L else 50L)
         if (!isActive) return@LaunchedEffect
+        hasCompletedEntryTransition = true
+        val resolvedStreamUrl = if (activeStreamUrl.isNotBlank()) {
+            activeStreamUrl
+        } else {
+            val p = withContext(Dispatchers.IO) { LocalStreamServer.start() }
+            if (!isActive) return@LaunchedEffect
+            if (p > 0) "http://127.0.0.1:$p/stream?id=${currentPlayingMovie.id}&token=$accessToken" else ""
+        }
+        if (resolvedStreamUrl.isBlank()) return@LaunchedEffect
         player = DirectMemoryVideoPlayer(
-            mediaUrl = activeStreamUrl,
+            mediaUrl = resolvedStreamUrl,
             initialSeekMs = resolvedInitialSeekMs,
             boundMediaId = currentPlayingMovie.id
         )
@@ -1303,7 +1319,7 @@ fun DesktopMoviePlayerScreen(
                                 Card(
                                     shape = RoundedCornerShape(14.dp),
                                     backgroundColor = Color.Black,
-                                    elevation = 12.dp,
+                                    elevation = 0.dp,
                                     modifier = Modifier
                                         .width(viewportWidth)
                                         .height(viewportHeight)
@@ -1630,7 +1646,9 @@ fun DesktopMoviePlayerScreen(
                                 Spacer(modifier = Modifier.height(4.dp))
 
                                 Row(
-                                    modifier = Modifier.fillMaxWidth(),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .heightIn(min = 30.dp),
                                     horizontalArrangement = Arrangement.SpaceBetween,
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
@@ -1698,14 +1716,21 @@ fun DesktopMoviePlayerScreen(
                                     style = ClotubeStudioTokens.TabularNumericStyle
                                 )
 
-                                if (displayDirector.isNotBlank()) {
-                                    Spacer(modifier = Modifier.height(4.dp))
-                                    Text(
-                                        text = "Directed by $displayDirector",
-                                        color = Color(0xFF64748B),
-                                        fontSize = 12.sp,
-                                        fontWeight = FontWeight.Normal
-                                    )
+                                Spacer(modifier = Modifier.height(4.dp))
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .heightIn(min = 18.dp),
+                                    contentAlignment = Alignment.CenterStart
+                                ) {
+                                    if (displayDirector.isNotBlank()) {
+                                        Text(
+                                            text = "Directed by $displayDirector",
+                                            color = Color(0xFF64748B),
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.Normal
+                                        )
+                                    }
                                 }
                             }
 
@@ -1719,27 +1744,42 @@ fun DesktopMoviePlayerScreen(
                                     fontWeight = FontWeight.Bold
                                 )
                                 Spacer(modifier = Modifier.height(8.dp))
-                                val summary = richDetails?.plotSummary
-                                if (!summary.isNullOrBlank()) {
-                                    Text(
-                                        text = summary,
-                                        color = Color(0xFFCBD5E1),
-                                        fontSize = 13.sp,
-                                        lineHeight = 20.sp,
-                                        fontWeight = FontWeight.Normal
-                                    )
-                                } else if (isFetchingRichDetails) {
-                                    Text(
-                                        text = "Fetching official details & synopsis from IMDb...",
-                                        color = Color(0xFF64748B),
-                                        fontSize = 12.sp
-                                    )
-                                } else {
-                                    Text(
-                                        text = "No plot summary available for this title.",
-                                        color = Color(0xFF64748B),
-                                        fontSize = 12.sp
-                                    )
+                                val summary = richDetails?.plotSummary?.takeIf { it.isNotBlank() }
+                                val aboutState = when {
+                                    summary != null -> summary
+                                    isFetchingRichDetails -> "__LOADING__"
+                                    else -> "__EMPTY__"
+                                }
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .heightIn(min = 60.dp)
+                                ) {
+                                    Crossfade(
+                                        targetState = aboutState,
+                                        animationSpec = tween(200),
+                                        label = "about_movie_crossfade"
+                                    ) { state ->
+                                        when (state) {
+                                            "__LOADING__" -> Text(
+                                                text = "Fetching official details & synopsis from IMDb...",
+                                                color = Color(0xFF64748B),
+                                                fontSize = 12.sp
+                                            )
+                                            "__EMPTY__" -> Text(
+                                                text = "No plot summary available for this title.",
+                                                color = Color(0xFF64748B),
+                                                fontSize = 12.sp
+                                            )
+                                            else -> Text(
+                                                text = state,
+                                                color = Color(0xFFCBD5E1),
+                                                fontSize = 13.sp,
+                                                lineHeight = 20.sp,
+                                                fontWeight = FontWeight.Normal
+                                            )
+                                        }
+                                    }
                                 }
                             }
                             Spacer(modifier = Modifier.height(24.dp))
@@ -1775,11 +1815,17 @@ fun DesktopMoviePlayerScreen(
                         Spacer(modifier = Modifier.height(14.dp))
 
                         // Scrollable Movie List
+                        val playlistListState = rememberLazyListState()
                         LazyColumn(
+                            state = playlistListState,
                             verticalArrangement = Arrangement.spacedBy(10.dp),
                             modifier = Modifier.fillMaxSize()
                         ) {
-                            items(allMovies) { movie ->
+                            items(
+                                items = allMovies,
+                                key = { it.id },
+                                contentType = { "playlist_movie_row" }
+                            ) { movie ->
                                 val isSelected = movie.id == currentPlayingMovie.id
                                 val interactionSource = remember { MutableInteractionSource() }
                                 val isHovered by interactionSource.collectIsHoveredAsState()
@@ -1862,7 +1908,9 @@ fun DesktopMoviePlayerScreen(
                                                 val railThumbBitmap = rememberCanonicalArtwork(
                                                     canonicalKey = DesktopCanonicalImageCache.moviePosterKey(movie.id),
                                                     candidateUrl = movie.thumbnailUrl.orEmpty(),
-                                                    accessToken = accessToken
+                                                    accessToken = accessToken,
+                                                    deferLoad = playlistListState.isScrollInProgress,
+                                                    allowSyncDiskRead = false
                                                 )
                                                 if (railThumbBitmap != null) {
                                                     Image(
@@ -3107,7 +3155,7 @@ fun DesktopMoviePlayerScreen(
     fromContinueWatching: Boolean = false,
     initialDurationMs: Long = 0L
 ) {
-    val port = remember { LocalStreamServer.start() }
+    val port = remember { LocalStreamServer.serverPort }
 
     fun DesktopMediaItem.toMovieItem(): DesktopMovieItem {
         val totalSec = (durationMs / 1000).coerceAtLeast(0)
@@ -3115,7 +3163,11 @@ fun DesktopMoviePlayerScreen(
         val mins = (totalSec % 3600) / 60
         val durFormatted = if (hrs > 0) "${hrs}h ${mins}m" else "${mins}m"
         val genresFormatted = genre.ifBlank { "Movie • Cinema" }
-        val streamUrl = "http://127.0.0.1:$port/stream?id=$id&token=$accessToken"
+        val streamUrl = if (port > 0 && accessToken.isNotBlank()) {
+            "http://127.0.0.1:$port/stream?id=$id&token=$accessToken"
+        } else {
+            ""
+        }
         return DesktopMovieItem(
             id = id,
             title = title,

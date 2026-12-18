@@ -72,6 +72,10 @@ object DesktopCanonicalImageCache {
         return entries[canonicalKey]?.bitmap
     }
 
+    internal fun getCachedEntry(canonicalKey: String): CanonicalArtworkEntry? {
+        return entries[canonicalKey]
+    }
+
     /**
      * Checks [primaryKey] first, falling back to [secondaryKey] (both memory and disk cache)
      * and linking the decoded bitmap onto [primaryKey] when [primaryKey] has no higher-provenance conflict.
@@ -520,11 +524,12 @@ fun rememberCanonicalArtwork(
     accessToken: String? = null,
     fallbackUrl: String? = null,
     fallbackCanonicalKey: String? = null,
-    deferLoad: Boolean = false
+    deferLoad: Boolean = false,
+    allowSyncDiskRead: Boolean = true
 ): ImageBitmap? {
     var bitmap by remember(canonicalKey, fallbackCanonicalKey) {
         mutableStateOf(
-            if (deferLoad) {
+            if (deferLoad || !allowSyncDiskRead) {
                 DesktopCanonicalImageCache.getCachedBitmap(canonicalKey)
                     ?: fallbackCanonicalKey?.let { DesktopCanonicalImageCache.getCachedBitmap(it) }
             } else {
@@ -536,6 +541,16 @@ fun rememberCanonicalArtwork(
 
     LaunchedEffect(canonicalKey, candidateUrl, fallbackUrl, fallbackCanonicalKey, accessToken, deferLoad) {
         if (deferLoad) return@LaunchedEffect
+        if (bitmap != null) {
+            val incomingProv = DesktopCanonicalImageCache.classifyProvenance(candidateUrl)
+            val existing = DesktopCanonicalImageCache.getCachedEntry(canonicalKey)
+            if (existing != null && existing.bitmap != null &&
+                incomingProv.rank <= existing.provenance.rank &&
+                (candidateUrl.isBlank() || existing.sourceUrl == candidateUrl || incomingProv == ArtworkProvenance.DRIVE_FRAME_CAPTURE)
+            ) {
+                return@LaunchedEffect
+            }
+        }
         val secondaryUrl = fallbackCanonicalKey?.let { DesktopCanonicalImageCache.getCanonicalUrl(it) }
         val effectiveUrl = candidateUrl.ifBlank { secondaryUrl.orEmpty() }
         val effectiveFallback = fallbackUrl ?: secondaryUrl

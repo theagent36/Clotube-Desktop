@@ -2,7 +2,6 @@ package com.clotube.desktop.ui.components
 
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
-import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
@@ -64,6 +63,15 @@ data class HeroCarouselEntry(
     val wideFallbackUrl: String? = item.thumbnailUrl
 )
 
+@Stable
+class HeroCarouselState(initialSeed: Long = System.nanoTime()) {
+    val baseSeed: Long = initialSeed
+    var virtualIndex by mutableIntStateOf(0)
+    var elapsedCountdownMs by mutableLongStateOf(0L)
+    var isTransitioning by mutableStateOf(false)
+    internal val resolvedPosterOverrides = mutableMapOf<String, Pair<String?, String?>>()
+}
+
 @Composable
 fun HeroStackedCarousel(
     entries: List<HeroCarouselEntry>,
@@ -73,13 +81,18 @@ fun HeroStackedCarousel(
     onSecondaryAction: (HeroCarouselEntry) -> Unit = {},
     modifier: Modifier = Modifier,
     cardHeight: Dp = 380.dp,
-    slideDurationMs: Long = 5000L
+    slideDurationMs: Long = 5000L,
+    state: HeroCarouselState? = null,
+    isPaused: Boolean = false,
+    isPausedProvider: () -> Boolean = { isPaused }
 ) {
     val uniqueEntries = remember(entries) { entries.distinctBy { it.item.id } }
     if (uniqueEntries.isEmpty()) return
 
     val count = uniqueEntries.size
-    val baseSeed = remember(uniqueEntries.map { it.item.id }) { System.nanoTime() }
+    val catalogIds = remember(uniqueEntries) { uniqueEntries.map { it.item.id } }
+    val resolvedState = state ?: remember(catalogIds) { HeroCarouselState() }
+    val baseSeed = resolvedState.baseSeed
 
     fun rawCycleList(cycle: Int): List<HeroCarouselEntry> {
         if (count <= 1) return uniqueEntries
@@ -100,39 +113,90 @@ fun HeroStackedCarousel(
         return adjusted[posInCycle]
     }
 
-    var virtualIndex by remember(baseSeed, count) { mutableIntStateOf(0) }
+    val latestIsPausedProvider by rememberUpdatedState(isPausedProvider)
+    val virtualIndex = resolvedState.virtualIndex
+    fun updateVirtualIndex(nextIndex: Int) {
+        resolvedState.elapsedCountdownMs = 0L
+        resolvedState.virtualIndex = nextIndex
+    }
     val activeIndex = Math.floorMod(virtualIndex, count)
 
-    val animatedPosition by animateFloatAsState(
-        targetValue = virtualIndex.toFloat(),
-        animationSpec = tween(durationMillis = 650, easing = FastOutSlowInEasing),
-        label = "stacked_vertical_to_wide_carousel"
-    )
+    val positionAnim = remember(resolvedState) { Animatable(virtualIndex.toFloat()) }
+    LaunchedEffect(resolvedState, virtualIndex) {
+        val target = virtualIndex.toFloat()
+        if (positionAnim.value != target) {
+            if (latestIsPausedProvider() || AppLifecycleManager.isEcoSuspended) {
+                resolvedState.isTransitioning = false
+                positionAnim.snapTo(target)
+            } else {
+                resolvedState.isTransitioning = true
+                try {
+                    positionAnim.animateTo(
+                        targetValue = target,
+                        animationSpec = tween(durationMillis = 650, easing = FastOutSlowInEasing)
+                    )
+                } finally {
+                    resolvedState.isTransitioning = false
+                }
+            }
+        }
+    }
+    val animatedPosition = positionAnim.value
 
-    // 5-second Royal Blue timer progress (GPU draw-phase isolated, never paused by hover)
-    val timerProgress = remember { Animatable(0f) }
+    // 5-second Royal Blue timer progress (GPU draw-phase isolated, paused when off-screen or eco-suspended)
+    val timerProgress = remember(resolvedState) {
+        Animatable((resolvedState.elapsedCountdownMs.toFloat() / slideDurationMs.toFloat()).coerceIn(0f, 1f))
+    }
 
-    LaunchedEffect(virtualIndex, count, baseSeed) {
+    LaunchedEffect(resolvedState, count, slideDurationMs) {
         if (count <= 1) {
+            resolvedState.elapsedCountdownMs = 0L
             timerProgress.snapTo(0f)
             return@LaunchedEffect
         }
 
-        timerProgress.snapTo(0f)
-        var elapsedMs = 0L
+        var lastObservedVirtualIndex = resolvedState.virtualIndex
+        timerProgress.snapTo((resolvedState.elapsedCountdownMs.toFloat() / slideDurationMs.toFloat()).coerceIn(0f, 1f))
 
-        while (elapsedMs < slideDurationMs) {
-            if (AppLifecycleManager.isEcoSuspended) {
-                delay(250L)
+        while (true) {
+            if (resolvedState.virtualIndex != lastObservedVirtualIndex) {
+                lastObservedVirtualIndex = resolvedState.virtualIndex
+                resolvedState.elapsedCountdownMs = 0L
+                timerProgress.snapTo(0f)
+            }
+
+            if (latestIsPausedProvider() || AppLifecycleManager.isEcoSuspended) {
+                if (positionAnim.isRunning || resolvedState.isTransitioning) {
+                    positionAnim.snapTo(resolvedState.virtualIndex.toFloat())
+                    resolvedState.isTransitioning = false
+                }
+                delay(200L)
                 continue
             }
+
+            if (resolvedState.elapsedCountdownMs >= slideDurationMs) {
+                val nextIndex = resolvedState.virtualIndex + 1
+                resolvedState.elapsedCountdownMs = 0L
+                lastObservedVirtualIndex = nextIndex
+                timerProgress.snapTo(0f)
+                resolvedState.virtualIndex = nextIndex
+                continue
+            }
+
             val step = DesktopFramePacer.targetFrameDelayMs
             delay(step)
-            elapsedMs += step
-            timerProgress.snapTo((elapsedMs.toFloat() / slideDurationMs.toFloat()).coerceIn(0f, 1f))
+            if (latestIsPausedProvider() || AppLifecycleManager.isEcoSuspended) {
+                continue
+            }
+            if (resolvedState.virtualIndex != lastObservedVirtualIndex) {
+                lastObservedVirtualIndex = resolvedState.virtualIndex
+                resolvedState.elapsedCountdownMs = 0L
+                timerProgress.snapTo(0f)
+                continue
+            }
+            resolvedState.elapsedCountdownMs = (resolvedState.elapsedCountdownMs + step).coerceAtMost(slideDurationMs)
+            timerProgress.snapTo((resolvedState.elapsedCountdownMs.toFloat() / slideDurationMs.toFloat()).coerceIn(0f, 1f))
         }
-
-        virtualIndex += 1
     }
 
     BoxWithConstraints(
@@ -238,13 +302,14 @@ fun HeroStackedCarousel(
                     entry = entry,
                     userEmail = userEmail,
                     accessToken = accessToken,
+                    carouselState = resolvedState,
                     morphT = morphT,
                     isPeekingVerticalCard = isPeekingVerticalCard,
                     depthScrimAlpha = depthScrimAlpha,
                     timerProgress = if (isForeground && count > 1) timerProgress else null,
                     onSelectCard = {
                         val stepsForward = diff.roundToInt().coerceAtLeast(1)
-                        virtualIndex += stepsForward
+                        updateVirtualIndex(virtualIndex + stepsForward)
                     },
                     onPrimaryAction = { onPrimaryAction(entry) },
                     onSecondaryAction = { onSecondaryAction(entry) },
@@ -282,7 +347,7 @@ fun HeroStackedCarousel(
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     IconButton(
-                        onClick = { virtualIndex -= 1 },
+                        onClick = { updateVirtualIndex(virtualIndex - 1) },
                         modifier = Modifier
                             .size(32.dp)
                             .pointerHoverIcon(PointerIcon.Hand)
@@ -309,7 +374,7 @@ fun HeroStackedCarousel(
                                     .background(if (isSelected) Color(0xFF42A5F5) else Color(0x66FFFFFF))
                                     .clickable {
                                         val delta = (dotIdx - activeDot + dotCount) % dotCount
-                                        if (delta > 0) virtualIndex += delta
+                                        if (delta > 0) updateVirtualIndex(virtualIndex + delta)
                                     }
                                     .pointerHoverIcon(PointerIcon.Hand)
                             )
@@ -317,7 +382,7 @@ fun HeroStackedCarousel(
                     }
 
                     IconButton(
-                        onClick = { virtualIndex += 1 },
+                        onClick = { updateVirtualIndex(virtualIndex + 1) },
                         modifier = Modifier
                             .size(32.dp)
                             .pointerHoverIcon(PointerIcon.Hand)
@@ -340,6 +405,7 @@ private fun StackedMorphingHeroCard(
     entry: HeroCarouselEntry,
     userEmail: String,
     accessToken: String,
+    carouselState: HeroCarouselState,
     morphT: Float,
     isPeekingVerticalCard: Boolean,
     depthScrimAlpha: Float,
@@ -350,12 +416,13 @@ private fun StackedMorphingHeroCard(
     modifier: Modifier = Modifier
 ) {
     val item = entry.item
+    val cachedOverride = carouselState.resolvedPosterOverrides[item.id]
 
-    var resolvedPortraitPrimary by remember(item.id, entry.portraitPosterUrl) {
-        mutableStateOf(entry.portraitPosterUrl)
+    var resolvedPortraitPrimary by remember(item.id, entry.portraitPosterUrl, cachedOverride?.first) {
+        mutableStateOf(cachedOverride?.first ?: entry.portraitPosterUrl)
     }
-    var resolvedPortraitFallback by remember(item.id, entry.portraitFallbackUrl) {
-        mutableStateOf(entry.portraitFallbackUrl)
+    var resolvedPortraitFallback by remember(item.id, entry.portraitFallbackUrl, cachedOverride?.second) {
+        mutableStateOf(cachedOverride?.second ?: entry.portraitFallbackUrl)
     }
 
     // Load vertical 2:3 theatrical poster for stacked state
@@ -384,8 +451,10 @@ private fun StackedMorphingHeroCard(
             if (newPrimary != null && newPrimary != resolvedPortraitPrimary) {
                 resolvedPortraitPrimary = newPrimary
                 resolvedPortraitFallback = newFallback ?: resolvedPortraitFallback
+                carouselState.resolvedPosterOverrides[item.id] = resolvedPortraitPrimary to resolvedPortraitFallback
             } else if (newFallback != null && newFallback != resolvedPortraitPrimary && portraitBitmap == null) {
                 resolvedPortraitPrimary = newFallback
+                carouselState.resolvedPosterOverrides[item.id] = resolvedPortraitPrimary to resolvedPortraitFallback
             }
         }
     }

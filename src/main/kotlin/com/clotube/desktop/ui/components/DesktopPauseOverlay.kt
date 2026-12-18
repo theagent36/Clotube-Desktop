@@ -81,9 +81,9 @@ fun DesktopPauseOverlay(
             Column(
                 modifier = Modifier
                     .align(Alignment.CenterStart)
-                    .fillMaxWidth(if (isCompact) 0.62f else 0.48f)
-                    .padding(start = if (isCompact) 24.dp else 48.dp),
-                verticalArrangement = Arrangement.spacedBy(if (isCompact) 6.dp else 10.dp)
+                    .fillMaxWidth(if (isCompact) 0.64f else 0.50f)
+                    .padding(start = if (isCompact) 28.dp else 56.dp),
+                verticalArrangement = Arrangement.spacedBy(if (isCompact) 8.dp else 13.dp)
             ) {
                 val logoBitmap = rememberThumbnailBitmap(
                     primaryUrl = metadata.logoUrl,
@@ -97,16 +97,16 @@ fun DesktopPauseOverlay(
                         contentScale = ContentScale.Fit,
                         alignment = Alignment.CenterStart,
                         modifier = Modifier
-                            .widthIn(max = if (isCompact) 220.dp else 380.dp)
-                            .heightIn(max = if (isCompact) 54.dp else 92.dp)
+                            .widthIn(max = if (isCompact) 300.dp else 500.dp)
+                            .heightIn(max = if (isCompact) 74.dp else 130.dp)
                     )
                 } else {
                     Text(
                         text = metadata.title.uppercase(Locale.US),
                         color = Color.White,
-                        fontSize = if (isCompact) 24.sp else 40.sp,
+                        fontSize = if (isCompact) 30.sp else 54.sp,
                         fontWeight = FontWeight.Black,
-                        letterSpacing = 1.5.sp,
+                        letterSpacing = 2.sp,
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis
                     )
@@ -116,14 +116,14 @@ fun DesktopPauseOverlay(
                     Text(
                         text = metadata.episodeTitle,
                         color = Color.White,
-                        fontSize = if (isCompact) 15.sp else 22.sp,
+                        fontSize = if (isCompact) 19.sp else 28.sp,
                         fontWeight = FontWeight.Bold,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
                 }
 
-                val metaFontSize = if (isCompact) 11.5.sp else 13.5.sp
+                val metaFontSize = if (isCompact) 13.sp else 16.sp
                 val metadataSegments = buildList<@Composable () -> Unit> {
                     if (metadata.year.isNotBlank()) {
                         add {
@@ -145,7 +145,7 @@ fun DesktopPauseOverlay(
                                     imageVector = Icons.Rounded.Star,
                                     contentDescription = null,
                                     tint = Color(0xFFF5C518),
-                                    modifier = Modifier.size(if (isCompact) 13.dp else 15.dp)
+                                    modifier = Modifier.size(if (isCompact) 15.dp else 18.dp)
                                 )
                                 Text(
                                     text = String.format(Locale.US, "%.1f", metadata.rating),
@@ -166,9 +166,12 @@ fun DesktopPauseOverlay(
                                 Text(
                                     text = metadata.contentRating.uppercase(Locale.US),
                                     color = Color(0xFFE2E8F0),
-                                    fontSize = if (isCompact) 9.5.sp else 11.sp,
+                                    fontSize = if (isCompact) 11.sp else 13.sp,
                                     fontWeight = FontWeight.SemiBold,
-                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                    modifier = Modifier.padding(
+                                        horizontal = if (isCompact) 6.dp else 8.dp,
+                                        vertical = if (isCompact) 2.dp else 3.dp
+                                    )
                                 )
                             }
                         }
@@ -188,7 +191,7 @@ fun DesktopPauseOverlay(
                 if (metadataSegments.isNotEmpty()) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        horizontalArrangement = Arrangement.spacedBy(if (isCompact) 8.dp else 10.dp)
                     ) {
                         metadataSegments.forEachIndexed { index, renderSegment ->
                             if (index > 0) {
@@ -207,8 +210,8 @@ fun DesktopPauseOverlay(
                     Text(
                         text = metadata.synopsis,
                         color = Color(0xFFCBD5E1),
-                        fontSize = if (isCompact) 11.5.sp else 13.5.sp,
-                        lineHeight = if (isCompact) 16.sp else 20.sp,
+                        fontSize = if (isCompact) 13.5.sp else 17.sp,
+                        lineHeight = if (isCompact) 19.sp else 25.sp,
                         maxLines = if (isCompact) 3 else 4,
                         overflow = TextOverflow.Ellipsis
                     )

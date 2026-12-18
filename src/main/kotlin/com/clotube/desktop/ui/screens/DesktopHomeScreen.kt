@@ -119,6 +119,7 @@ import com.clotube.desktop.model.DesktopMediaItem
 import com.clotube.desktop.model.GlobalSearchResult
 import com.clotube.desktop.ui.components.ExternalTitlePreviewModal
 import com.clotube.desktop.ui.components.HeroCarouselEntry
+import com.clotube.desktop.ui.components.HeroCarouselState
 import com.clotube.desktop.ui.components.HeroStackedCarousel
 import com.clotube.desktop.ui.components.ImdbStyleTitleDetailScreen
 import com.clotube.desktop.ui.components.YouTubeAmbientWorkspaceOverlay
@@ -871,12 +872,12 @@ fun DesktopHomeScreen(
                         (scaleIn(
                             initialScale = originScale,
                             transformOrigin = originPivot,
-                            animationSpec = tween(360, easing = FluidMotionKit.CinemaDecel)
+                            animationSpec = tween(240, easing = FluidMotionKit.CinemaDecel)
                         ) + fadeIn(
-                            animationSpec = tween(160, easing = FluidMotionKit.CinemaDecel)
+                            animationSpec = tween(140, easing = FluidMotionKit.CinemaDecel)
                         )).togetherWith(
                             fadeOut(
-                                animationSpec = tween(180)
+                                animationSpec = tween(150)
                             )
                         )
                     } else if (exitingToLibrary) {
@@ -1497,7 +1498,7 @@ fun DesktopHomeScreen(
             val activeHeightPx = activeWidthPx / PIP_ASPECT_RATIO
             val maxX = (containerW - activeWidthPx - marginPx).coerceAtLeast(marginPx)
             val maxY = (containerH - activeHeightPx - marginPx).coerceAtLeast(marginPx)
-            val defaultOffset = Offset(marginPx, maxY)
+            val defaultOffset = Offset(maxX, maxY)
 
             fun resolveClampedOffset(): Offset = (pipOffsetPx ?: defaultOffset).let { o ->
                 Offset(o.x.coerceIn(marginPx, maxX), o.y.coerceIn(marginPx, maxY))
@@ -3150,6 +3151,7 @@ private fun FigmaHomeContent(
     val homeCatalogKey = remember(effectiveMovies, effectiveSeries) {
         (effectiveMovies.map { it.id } + effectiveSeries.map { it.id }).toSet()
     }
+    val homeHeroState = remember(homeCatalogKey) { HeroCarouselState() }
     val randomHomeHeroEntries = remember(homeCatalogKey) {
         val combined = (effectiveMovies + effectiveSeries)
             .distinctBy { it.id }
@@ -3179,6 +3181,14 @@ private fun FigmaHomeContent(
         }
     }
 
+    val topPaddingPx = with(LocalDensity.current) { 8.dp.roundToPx() }
+    var heroHeightPx by remember { mutableIntStateOf(0) }
+    val isHomeHeroVisible by remember(scrollState, topPaddingPx) {
+        derivedStateOf {
+            heroHeightPx == 0 || scrollState.value < (topPaddingPx + heroHeightPx)
+        }
+    }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -3192,6 +3202,9 @@ private fun FigmaHomeContent(
                 userEmail = userEmail,
                 accessToken = accessToken,
                 cardHeight = 380.dp,
+                state = homeHeroState,
+                isPausedProvider = { !isHomeHeroVisible },
+                modifier = Modifier.onSizeChanged { heroHeightPx = it.height },
                 onPrimaryAction = { entry ->
                     if (entry.isSeries) onSeriesClick(entry.item)
                     else onMovieClick(entry.item)
@@ -3360,27 +3373,30 @@ private fun FigmaMoviesContent(
 
     val heroScope = rememberCoroutineScope()
     val moviesCatalogKey = remember(movies) { movies.map { it.id }.toSet() }
-    val randomMovieHeroEntries = remember(moviesCatalogKey, lastWatchedMovie) {
-        movies
-            .distinctBy { it.id }
-            .shuffled(kotlin.random.Random(System.nanoTime()))
-            .map { movie ->
-                val resume = lastWatchedMovie?.takeIf { it.mediaId == movie.id && it.positionMs > 0L }
-                HeroCarouselEntry(
-                    item = movie,
-                    isSeries = false,
-                    overlineLabel = if (resume != null) "RESUME WATCHING" else "FEATURED MOVIE",
-                    primaryCtaLabel = if (resume != null) "Resume watching" else "Watch now",
-                    secondaryCtaLabel = "My list",
-                    resumeItem = resume,
-                    portraitPosterUrl = movie.thumbnailUrl,
-                    portraitFallbackUrl = movie.fallbackThumbnailUrl,
-                    wideBackdropUrl = resume?.thumbnailUrl?.takeIf { it.isNotBlank() }
-                        ?: movie.fallbackThumbnailUrl?.takeIf { it.isNotBlank() }
-                        ?: movie.thumbnailUrl,
-                    wideFallbackUrl = movie.thumbnailUrl
-                )
-            }
+    val moviesHeroState = remember(moviesCatalogKey) { HeroCarouselState() }
+    val shuffledMovieIds = remember(moviesCatalogKey) {
+        movies.map { it.id }.distinct().shuffled(kotlin.random.Random(System.nanoTime()))
+    }
+    val randomMovieHeroEntries = remember(shuffledMovieIds, movies, lastWatchedMovie) {
+        val moviesById = movies.associateBy { it.id }
+        shuffledMovieIds.mapNotNull { id ->
+            val movie = moviesById[id] ?: return@mapNotNull null
+            val resume = lastWatchedMovie?.takeIf { it.mediaId == movie.id && it.positionMs > 0L }
+            HeroCarouselEntry(
+                item = movie,
+                isSeries = false,
+                overlineLabel = if (resume != null) "RESUME WATCHING" else "FEATURED MOVIE",
+                primaryCtaLabel = if (resume != null) "Resume watching" else "Watch now",
+                secondaryCtaLabel = "My list",
+                resumeItem = resume,
+                portraitPosterUrl = movie.thumbnailUrl,
+                portraitFallbackUrl = movie.fallbackThumbnailUrl,
+                wideBackdropUrl = resume?.thumbnailUrl?.takeIf { it.isNotBlank() }
+                    ?: movie.fallbackThumbnailUrl?.takeIf { it.isNotBlank() }
+                    ?: movie.thumbnailUrl,
+                wideFallbackUrl = movie.thumbnailUrl
+            )
+        }
     }
 
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
@@ -3393,13 +3409,35 @@ private fun FigmaMoviesContent(
             calculateLandscapeColumns(contentWidth, minCardWidth = 260.dp, spacing = spacing)
         }
         val movieRows = remember(displayMovies, columns) { displayMovies.chunked(columns) }
+        val shelvesByLanguage = remember(movies, detectedLanguages, columns) {
+            detectedLanguages
+                .asSequence()
+                .filter { it != "All" }
+                .mapNotNull { lang ->
+                    val shelfMovies = movies.filter {
+                        it.language.ifBlank { "English" }.equals(lang, ignoreCase = true)
+                    }
+                    if (shelfMovies.isEmpty()) null
+                    else Triple(lang, shelfMovies.size, shelfMovies.chunked(columns))
+                }
+                .toList()
+        }
         val listState = rememberLazyListState()
+        val isMoviesHeroVisible by remember(listState) {
+            derivedStateOf {
+                val info = listState.layoutInfo
+                if (info.visibleItemsInfo.isEmpty()) return@derivedStateOf true
+                val hero = info.visibleItemsInfo.firstOrNull { it.key == "movies_stacked_hero_carousel" }
+                    ?: return@derivedStateOf false
+                (hero.offset + hero.size) > info.viewportStartOffset &&
+                    hero.offset < info.viewportEndOffset
+            }
+        }
 
         LazyColumn(
             state = listState,
             modifier = Modifier.fillMaxSize(),
-            contentPadding = PaddingValues(start = 28.dp, end = 28.dp, top = 12.dp, bottom = 64.dp),
-            verticalArrangement = Arrangement.spacedBy(24.dp)
+            contentPadding = PaddingValues(start = 28.dp, end = 28.dp, top = 12.dp, bottom = 64.dp)
         ) {
         item(key = "movies_header_row") {
             Row(
@@ -3433,36 +3471,42 @@ private fun FigmaMoviesContent(
         }
 
         if (randomMovieHeroEntries.isNotEmpty()) {
-            item(key = "movies_stacked_hero_carousel") {
-                HeroStackedCarousel(
-                    entries = randomMovieHeroEntries,
-                    userEmail = userEmail,
-                    accessToken = accessToken,
-                    cardHeight = 350.dp,
-                    onPrimaryAction = { entry -> onMovieClick(entry.item) },
-                    onSecondaryAction = { entry ->
-                        if (userEmail.isNotBlank()) {
-                            heroScope.launch {
-                                DesktopWatchlistManager.upsertEntry(
-                                    email = userEmail,
-                                    title = entry.item.title,
-                                    mediaType = WatchlistMediaType.MOVIE,
-                                    status = WatchlistStatus.WATCH_LATER,
-                                    driveId = entry.item.id,
-                                    posterUrl = entry.item.thumbnailUrl,
-                                    year = entry.item.releaseYear
-                                )
-                                DesktopWatchlistSync.pushLocalWatchlist(userEmail, accessToken)
+            item(key = "movies_stacked_hero_carousel", contentType = "hero_carousel") {
+                Box(modifier = Modifier.padding(top = 24.dp)) {
+                    HeroStackedCarousel(
+                        entries = randomMovieHeroEntries,
+                        userEmail = userEmail,
+                        accessToken = accessToken,
+                        cardHeight = 350.dp,
+                        state = moviesHeroState,
+                        isPausedProvider = { !isMoviesHeroVisible },
+                        onPrimaryAction = { entry -> onMovieClick(entry.item) },
+                        onSecondaryAction = { entry ->
+                            if (userEmail.isNotBlank()) {
+                                heroScope.launch {
+                                    DesktopWatchlistManager.upsertEntry(
+                                        email = userEmail,
+                                        title = entry.item.title,
+                                        mediaType = WatchlistMediaType.MOVIE,
+                                        status = WatchlistStatus.WATCH_LATER,
+                                        driveId = entry.item.id,
+                                        posterUrl = entry.item.thumbnailUrl,
+                                        year = entry.item.releaseYear
+                                    )
+                                    DesktopWatchlistSync.pushLocalWatchlist(userEmail, accessToken)
+                                }
                             }
                         }
-                    }
-                )
+                    )
+                }
             }
         }
 
         item(key = "movies_filter_chips") {
             Row(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 24.dp),
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
@@ -3525,81 +3569,59 @@ private fun FigmaMoviesContent(
         }
 
         if (groupMoviesByLanguage && selectedLanguage == "All") {
-            val languagesToRender = detectedLanguages.filter { it != "All" }
-            languagesToRender.forEach { lang ->
-                val shelfMovies = movies.filter { it.language.ifBlank { "English" }.equals(lang, ignoreCase = true) }
-                if (shelfMovies.isNotEmpty()) {
-                    item(key = "ott_shelf_$lang") {
-                        OttLanguageMovieShelf(
-                            language = lang,
-                            movies = shelfMovies,
-                            isPortraitLayout = true,
-                            userEmail = userEmail,
-                            accessToken = accessToken,
-                            onViewAllClick = { selectedLanguage = lang },
-                            onMovieClick = onMovieClick,
-                            isScrollInProgress = listState.isScrollInProgress
-                        )
-                    }
-                }
+            shelvesByLanguage.forEach { (lang, count, shelfRows) ->
+                OttLanguageMovieShelf(
+                    language = lang,
+                    movieCount = count,
+                    shelfRows = shelfRows,
+                    columns = columns,
+                    spacing = spacing,
+                    userEmail = userEmail,
+                    accessToken = accessToken,
+                    onMovieClick = onMovieClick,
+                    isScrollInProgress = { listState.isScrollInProgress }
+                )
             }
         } else {
             // Dynamic Movies Grid: responsive auto-fit columns
-            itemsIndexed(movieRows, key = { rowIndex, row -> "${columns}_${rowIndex}_${row.joinToString(",") { it.id }}" }) { rowIndex, rowItems ->
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(spacing)
-                ) {
-                    for (i in 0 until columns) {
-                        val item = rowItems.getOrNull(i)
-                        if (item != null) {
-                            val index = rowIndex * columns + i
-                            FluidEntranceContainer(
-                                index = index,
-                                modifier = Modifier.weight(1f)
-                            ) {
-                                MediaCardContextMenuBox(
-                                    item = item,
-                                    userEmail = userEmail,
-                                    accessToken = accessToken
-                                ) {
-                                    DesktopSeriesGridCard(
-                                        seriesItem = item,
-                                        userEmail = userEmail,
-                                        accessToken = accessToken,
-                                        onClick = { onMovieClick(item) },
-                                        modifier = Modifier.fillMaxWidth(),
-                                        isSeries = false,
-                                        isScrollInProgress = listState.isScrollInProgress
-                                    )
-                                }
-                            }
-                        } else {
-                            Spacer(modifier = Modifier.weight(1f))
-                        }
-                    }
-                }
+            items(
+                items = movieRows,
+                key = { row -> "movies_row_${columns}_${row.joinToString(",") { it.id }}" },
+                contentType = { "movie_grid_row" }
+            ) { rowItems ->
+                MovieGridRow(
+                    rowItems = rowItems,
+                    columns = columns,
+                    spacing = spacing,
+                    userEmail = userEmail,
+                    accessToken = accessToken,
+                    onMovieClick = onMovieClick,
+                    isScrollInProgress = listState.isScrollInProgress,
+                    modifier = Modifier.padding(top = 24.dp)
+                )
             }
         }
     }
     }
 }
 
-@Composable
-private fun OttLanguageMovieShelf(
+private fun androidx.compose.foundation.lazy.LazyListScope.OttLanguageMovieShelf(
     language: String,
-    movies: List<DesktopMediaItem>,
-    isPortraitLayout: Boolean,
+    movieCount: Int,
+    shelfRows: List<List<DesktopMediaItem>>,
+    columns: Int,
+    spacing: Dp,
     userEmail: String,
     accessToken: String,
-    onViewAllClick: () -> Unit,
     onMovieClick: (DesktopMediaItem) -> Unit,
-    isScrollInProgress: Boolean = false
+    isScrollInProgress: () -> Boolean
 ) {
-    Column(modifier = Modifier.fillMaxWidth()) {
+    item(key = "ott_shelf_header_$language", contentType = "movie_shelf_header") {
         // Header: title + count pill only (no scroll arrows or "View all")
         Row(
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(top = 24.dp),
             horizontalArrangement = Arrangement.Start,
             verticalAlignment = Alignment.CenterVertically
         ) {
@@ -3618,7 +3640,7 @@ private fun OttLanguageMovieShelf(
                     .padding(horizontal = 8.dp, vertical = 2.dp)
             ) {
                 Text(
-                    text = "${movies.size}",
+                    text = "$movieCount",
                     color = ClotubeStudioTokens.TextSecondary,
                     fontSize = 11.sp,
                     fontWeight = FontWeight.Bold,
@@ -3626,54 +3648,62 @@ private fun OttLanguageMovieShelf(
                 )
             }
         }
+    }
 
-        Spacer(modifier = Modifier.height(14.dp))
+    itemsIndexed(
+        items = shelfRows,
+        key = { _, row -> "ott_row_${language}_${row.joinToString(",") { it.id }}" },
+        contentType = { _, _ -> "movie_grid_row" }
+    ) { rowIndex, rowItems ->
+        MovieGridRow(
+            rowItems = rowItems,
+            columns = columns,
+            spacing = spacing,
+            userEmail = userEmail,
+            accessToken = accessToken,
+            onMovieClick = onMovieClick,
+            isScrollInProgress = isScrollInProgress(),
+            modifier = Modifier.padding(top = if (rowIndex == 0) 14.dp else 24.dp)
+        )
+    }
+}
 
-        // Responsive wrapped grid with borderless 2:3 poster cards
-        BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
-            val spacing = 16.dp
-            val columns = if (isPortraitLayout) {
-                calculatePortraitColumns(maxWidth, minCardWidth = 185.dp, spacing = spacing)
-            } else {
-                calculateLandscapeColumns(maxWidth, minCardWidth = 260.dp, spacing = spacing)
-            }
-            val rows = remember(movies, columns) { movies.chunked(columns) }
-            Column(verticalArrangement = Arrangement.spacedBy(24.dp)) {
-                rows.forEachIndexed { rowIndex, rowItems ->
-                    Row(
+@Composable
+private fun MovieGridRow(
+    rowItems: List<DesktopMediaItem>,
+    columns: Int,
+    spacing: Dp,
+    userEmail: String,
+    accessToken: String,
+    onMovieClick: (DesktopMediaItem) -> Unit,
+    isScrollInProgress: Boolean,
+    modifier: Modifier = Modifier
+) {
+    Row(
+        modifier = modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(spacing)
+    ) {
+        for (i in 0 until columns) {
+            val item = rowItems.getOrNull(i)
+            if (item != null) {
+                MediaCardContextMenuBox(
+                    item = item,
+                    userEmail = userEmail,
+                    accessToken = accessToken,
+                    modifier = Modifier.weight(1f)
+                ) {
+                    DesktopSeriesGridCard(
+                        seriesItem = item,
+                        userEmail = userEmail,
+                        accessToken = accessToken,
+                        onClick = { onMovieClick(item) },
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(spacing)
-                    ) {
-                        for (i in 0 until columns) {
-                            val item = rowItems.getOrNull(i)
-                            if (item != null) {
-                                val index = rowIndex * columns + i
-                                FluidEntranceContainer(
-                                    index = index,
-                                    modifier = Modifier.weight(1f)
-                                ) {
-                                    MediaCardContextMenuBox(
-                                        item = item,
-                                        userEmail = userEmail,
-                                        accessToken = accessToken
-                                    ) {
-                                        DesktopSeriesGridCard(
-                                            seriesItem = item,
-                                            userEmail = userEmail,
-                                            accessToken = accessToken,
-                                            onClick = { onMovieClick(item) },
-                                            modifier = Modifier.fillMaxWidth(),
-                                            isSeries = false,
-                                            isScrollInProgress = isScrollInProgress
-                                        )
-                                    }
-                                }
-                            } else {
-                                Spacer(modifier = Modifier.weight(1f))
-                            }
-                        }
-                    }
+                        isSeries = false,
+                        isScrollInProgress = isScrollInProgress
+                    )
                 }
+            } else {
+                Spacer(modifier = Modifier.weight(1f))
             }
         }
     }
@@ -3870,31 +3900,34 @@ private fun FigmaSeriesContent(
     }
 
     val seriesCatalogKey = remember(series) { series.map { it.id }.toSet() }
-    val randomSeriesHeroEntries = remember(seriesCatalogKey, lastWatchedSeries) {
-        series
-            .distinctBy { it.id }
-            .shuffled(kotlin.random.Random(System.nanoTime()))
-            .map { show ->
-                val resume = lastWatchedSeries?.takeIf { it.seriesId == show.id && it.mediaId.isNotBlank() }
-                HeroCarouselEntry(
-                    item = show,
-                    isSeries = true,
-                    overlineLabel = if (resume != null) "RESUME EPISODE" else "FEATURED SERIES",
-                    primaryCtaLabel = if (resume != null) "Resume S${resume.seasonNumber}E${resume.episodeNumber}" else "View Episodes",
-                    secondaryCtaLabel = "All Episodes",
-                    episodeSubtitle = resume?.let { r ->
-                        val code = "S${r.seasonNumber}E${r.episodeNumber}"
-                        if (r.episodeTitle.isNotBlank()) "$code • ${r.episodeTitle}" else code
-                    },
-                    resumeItem = resume,
-                    portraitPosterUrl = show.thumbnailUrl,
-                    portraitFallbackUrl = show.fallbackThumbnailUrl,
-                    wideBackdropUrl = resume?.thumbnailUrl?.takeIf { it.isNotBlank() }
-                        ?: show.fallbackThumbnailUrl?.takeIf { it.isNotBlank() }
-                        ?: show.thumbnailUrl,
-                    wideFallbackUrl = show.thumbnailUrl
-                )
-            }
+    val seriesHeroState = remember(seriesCatalogKey) { HeroCarouselState() }
+    val shuffledSeriesIds = remember(seriesCatalogKey) {
+        series.map { it.id }.distinct().shuffled(kotlin.random.Random(System.nanoTime()))
+    }
+    val randomSeriesHeroEntries = remember(shuffledSeriesIds, series, lastWatchedSeries) {
+        val seriesById = series.associateBy { it.id }
+        shuffledSeriesIds.mapNotNull { id ->
+            val show = seriesById[id] ?: return@mapNotNull null
+            val resume = lastWatchedSeries?.takeIf { it.seriesId == show.id && it.mediaId.isNotBlank() }
+            HeroCarouselEntry(
+                item = show,
+                isSeries = true,
+                overlineLabel = if (resume != null) "RESUME EPISODE" else "FEATURED SERIES",
+                primaryCtaLabel = if (resume != null) "Resume S${resume.seasonNumber}E${resume.episodeNumber}" else "View Episodes",
+                secondaryCtaLabel = "All Episodes",
+                episodeSubtitle = resume?.let { r ->
+                    val code = "S${r.seasonNumber}E${r.episodeNumber}"
+                    if (r.episodeTitle.isNotBlank()) "$code • ${r.episodeTitle}" else code
+                },
+                resumeItem = resume,
+                portraitPosterUrl = show.thumbnailUrl,
+                portraitFallbackUrl = show.fallbackThumbnailUrl,
+                wideBackdropUrl = resume?.thumbnailUrl?.takeIf { it.isNotBlank() }
+                    ?: show.fallbackThumbnailUrl?.takeIf { it.isNotBlank() }
+                    ?: show.thumbnailUrl,
+                wideFallbackUrl = show.thumbnailUrl
+            )
+        }
     }
 
     val genreFilters = remember(series) {
@@ -3920,8 +3953,20 @@ private fun FigmaSeriesContent(
         val contentWidth = (maxWidth - 56.dp).coerceAtLeast(200.dp)
         val columns = calculatePortraitColumns(contentWidth, minCardWidth = 185.dp, spacing = spacing)
         val seriesRows = remember(filteredSeries, columns) { filteredSeries.chunked(columns) }
+        val listState = rememberLazyListState()
+        val isSeriesHeroVisible by remember(listState) {
+            derivedStateOf {
+                val info = listState.layoutInfo
+                if (info.visibleItemsInfo.isEmpty()) return@derivedStateOf true
+                val hero = info.visibleItemsInfo.firstOrNull { it.key == "series_stacked_hero_carousel" }
+                    ?: return@derivedStateOf false
+                (hero.offset + hero.size) > info.viewportStartOffset &&
+                    hero.offset < info.viewportEndOffset
+            }
+        }
 
         LazyColumn(
+            state = listState,
             modifier = Modifier.fillMaxSize(),
             contentPadding = PaddingValues(start = 28.dp, end = 28.dp, top = 12.dp, bottom = 64.dp),
             verticalArrangement = Arrangement.spacedBy(24.dp)
@@ -3958,12 +4003,14 @@ private fun FigmaSeriesContent(
         }
 
         if (randomSeriesHeroEntries.isNotEmpty()) {
-            item(key = "series_stacked_hero_carousel") {
+            item(key = "series_stacked_hero_carousel", contentType = "hero_carousel") {
                 HeroStackedCarousel(
                     entries = randomSeriesHeroEntries,
                     userEmail = userEmail,
                     accessToken = accessToken,
                     cardHeight = 350.dp,
+                    state = seriesHeroState,
+                    isPausedProvider = { !isSeriesHeroVisible },
                     onPrimaryAction = { entry ->
                         val epId = entry.resumeItem?.mediaId
                         onSeriesClick(entry.item, epId)
@@ -4684,11 +4731,13 @@ fun DesktopSeriesGridCard(
         canonicalKey = posterKey,
         candidateUrl = seriesItem.thumbnailUrl.orEmpty(),
         accessToken = accessToken,
-        fallbackUrl = seriesItem.fallbackThumbnailUrl
+        fallbackUrl = seriesItem.fallbackThumbnailUrl,
+        deferLoad = isScrollInProgress,
+        allowSyncDiskRead = false
     )
 
-    val cachedSeries = remember(seriesItem.id, userEmail) {
-        DesktopSeriesCache.get(userEmail, seriesItem.id)
+    val cachedSeries = remember(seriesItem.id, userEmail, isSeries) {
+        if (isSeries) DesktopSeriesCache.get(userEmail, seriesItem.id) else null
     }
     val seasonCount = cachedSeries?.seasons?.size ?: 0
 
