@@ -151,6 +151,21 @@ class DirectMemoryVideoPlayer(
         get() = isReleased.get()
     private val hasAppliedPreferences = AtomicBoolean(false)
     private val hasAppliedInitialSeek = AtomicBoolean(false)
+    @Volatile
+    private var desiredPlayingState: Boolean? = null
+    val intendedPlayingState: Boolean?
+        get() = desiredPlayingState
+    @Volatile
+    var onUserTogglePlayPause: ((targetIsPlaying: Boolean, posMs: Long) -> Unit)? = null
+    @Volatile
+    private var userSelectedAudioTrackId: Int = -1
+    @Volatile
+    private var selectedAudioTrackId: Int = -1
+    @Volatile
+    var lastTrackSwitchEpochMs: Long = 0L
+        private set
+    @Volatile
+    var onLocalTrackSwitchStart: (() -> Unit)? = null
     private val asyncExecutor = Executors.newScheduledThreadPool(2) { r ->
         Thread(r, "Clotube-VLC-Async").apply { isDaemon = true }
     }
@@ -426,6 +441,19 @@ class DirectMemoryVideoPlayer(
         mediaPlayer.events().addMediaPlayerEventListener(object : MediaPlayerEventAdapter() {
             override fun playing(mp: MediaPlayer) {
                 if (isReleased.get()) return
+                if (desiredPlayingState == false) {
+                    updatePlayingState(false)
+                    try {
+                        asyncExecutor.execute {
+                            if (isReleased.get() || desiredPlayingState != false) return@execute
+                            synchronized(nativeLifecycleLock) {
+                                if (isReleased.get() || desiredPlayingState != false) return@synchronized
+                                try { mp.controls().setPause(true) } catch (_: Throwable) {}
+                            }
+                        }
+                    } catch (_: Throwable) {}
+                    return
+                }
                 syncDurationFromPlayer(mp)
                 refreshAspectRatioFromPlayer(mp)
                 updatePlayingState(true)
@@ -442,14 +470,20 @@ class DirectMemoryVideoPlayer(
                 if (hasAppliedPreferences.compareAndSet(false, true)) {
                     try {
                         asyncExecutor.schedule({
-                            if (!isDisposed) {
+                            if (!isDisposed && userSelectedAudioTrackId == -1) {
                                 DesktopTrackPreferences.applyStickyPreferences(mp)
+                            } else if (!isDisposed && userSelectedAudioTrackId != -1) {
+                                restoreAudioTrackIfReverted(userSelectedAudioTrackId)
                             }
                         }, 400, TimeUnit.MILLISECONDS)
                     } catch (_: Throwable) {}
                 }
 
+                val preScaleAudio = if (userSelectedAudioTrackId != -1) userSelectedAudioTrackId else -1
                 LibVlcLiveSubScale.applyLiveScale(mp, currentSubtitleScalePercent)
+                if (preScaleAudio != -1) {
+                    schedulePostSubtitleAudioGuard(preScaleAudio)
+                }
 
                 checkAndApplyInitialSeek(mp)
             }
@@ -475,16 +509,19 @@ class DirectMemoryVideoPlayer(
 
             override fun stopped(mp: MediaPlayer) {
                 if (isReleased.get()) return
+                desiredPlayingState = null
                 updatePlayingState(false)
             }
 
             override fun finished(mp: MediaPlayer) {
                 if (isReleased.get()) return
+                desiredPlayingState = null
                 updatePlayingState(false)
             }
 
             override fun error(mp: MediaPlayer) {
                 if (isReleased.get()) return
+                desiredPlayingState = null
                 hasPlaybackError = true
                 isBuffering = false
                 updatePlayingState(false)
@@ -631,31 +668,63 @@ class DirectMemoryVideoPlayer(
 
     fun play() {
         if (isDisposed) return
+        desiredPlayingState = true
+        updatePlayingState(true)
         try {
-            mediaPlayer.controls().play()
-            updatePlayingState(true)
+            asyncExecutor.execute {
+                if (isReleased.get()) return@execute
+                synchronized(nativeLifecycleLock) {
+                    if (isReleased.get() || desiredPlayingState != true) return@synchronized
+                    try {
+                        if (!mediaPlayer.status().isPlaying) {
+                            mediaPlayer.controls().setPause(false)
+                            val stateName = mediaPlayer.status().state().name
+                            if (!mediaPlayer.status().isPlaying &&
+                                (stateName == "STOPPED" || stateName == "NOTHING_SPECIAL" || stateName == "ENDED")
+                            ) {
+                                mediaPlayer.controls().play()
+                            }
+                        }
+                    } catch (_: Throwable) {
+                        try { mediaPlayer.controls().play() } catch (_: Throwable) {}
+                    }
+                }
+            }
         } catch (_: Throwable) {}
     }
 
     fun pause() {
         if (isDisposed) return
+        desiredPlayingState = false
+        updatePlayingState(false)
         try {
-            mediaPlayer.controls().pause()
-            updatePlayingState(false)
+            asyncExecutor.execute {
+                if (isReleased.get()) return@execute
+                synchronized(nativeLifecycleLock) {
+                    if (isReleased.get() || desiredPlayingState != false) return@synchronized
+                    try {
+                        // Unconditional setPause(true) — never gate behind status().isPlaying because
+                        // opening/buffering streams report false and then auto-resume playing.
+                        mediaPlayer.controls().setPause(true)
+                    } catch (_: Throwable) {}
+                }
+            }
         } catch (_: Throwable) {}
     }
 
+    fun togglePlayPauseAndReturnTarget(notifyCallback: Boolean = false): Boolean {
+        if (isDisposed) return false
+        val targetPlay = !(desiredPlayingState ?: isPlaying)
+        val curPos = currentTimeMs
+        if (targetPlay) play() else pause()
+        if (notifyCallback) {
+            onUserTogglePlayPause?.invoke(targetPlay, curPos)
+        }
+        return targetPlay
+    }
+
     fun togglePlayPause() {
-        if (isDisposed) return
-        try {
-            if (mediaPlayer.status().isPlaying) {
-                mediaPlayer.controls().pause()
-                updatePlayingState(false)
-            } else {
-                mediaPlayer.controls().play()
-                updatePlayingState(true)
-            }
-        } catch (_: Throwable) {}
+        togglePlayPauseAndReturnTarget(notifyCallback = true)
     }
 
     @JvmName("changeMuted")
@@ -717,22 +786,69 @@ class DirectMemoryVideoPlayer(
         }
     }
 
+    private fun markTrackSwitchStarting() {
+        lastTrackSwitchEpochMs = System.currentTimeMillis()
+        try {
+            onLocalTrackSwitchStart?.invoke()
+        } catch (_: Throwable) {}
+    }
+
+    private fun restoreAudioTrackIfReverted(targetAudioId: Int) {
+        if (isDisposed || targetAudioId == -1) return
+        try {
+            val actual = mediaPlayer.audio().track()
+            if (actual != -1 && actual != targetAudioId) {
+                mediaPlayer.audio().setTrack(targetAudioId)
+                selectedAudioTrackId = targetAudioId
+                println("[DirectMemoryVideoPlayer] Restored audio track $targetAudioId after silent LibVLC revert (was $actual)")
+            }
+        } catch (_: Throwable) {}
+    }
+
+    private fun schedulePostSubtitleAudioGuard(targetAudioId: Int) {
+        if (isDisposed || targetAudioId == -1) return
+        try {
+            asyncExecutor.schedule({
+                restoreAudioTrackIfReverted(targetAudioId)
+            }, 200L, TimeUnit.MILLISECONDS)
+        } catch (_: Throwable) {}
+    }
+
     fun setAudioTrack(trackId: Int, description: String = "") {
         if (isDisposed) return
         try {
+            val currentNative = if (selectedAudioTrackId != -1) selectedAudioTrackId else getActiveAudioTrackId()
+            userSelectedAudioTrackId = trackId
+            if (trackId == currentNative) {
+                if (description.isNotBlank()) {
+                    DesktopTrackPreferences.saveAudioTrack(description)
+                }
+                return
+            }
+            selectedAudioTrackId = trackId
+            markTrackSwitchStarting()
             mediaPlayer.audio().setTrack(trackId)
             if (description.isNotBlank()) {
                 DesktopTrackPreferences.saveAudioTrack(description)
             }
+            // Defer track verification so we do not compete while LibVLC flushes audio buffers.
+            asyncExecutor.schedule({
+                if (!isDisposed && userSelectedAudioTrackId == trackId) {
+                    selectedAudioTrackId = getActiveAudioTrackId().takeIf { it != -1 } ?: trackId
+                }
+            }, 250L, TimeUnit.MILLISECONDS)
         } catch (_: Throwable) {}
     }
 
     fun setSubtitleTrack(trackId: Int, description: String = "", isOff: Boolean = (trackId == -1)) {
         if (isDisposed) return
         try {
+            val targetAudio = if (userSelectedAudioTrackId != -1) userSelectedAudioTrackId else getActiveAudioTrackId()
+            markTrackSwitchStarting()
             externalSubtitleCues = emptyList()
             externalSubtitleName = null
             mediaPlayer.subtitles().setTrack(trackId)
+            schedulePostSubtitleAudioGuard(targetAudio)
             DesktopTrackPreferences.saveSubtitleTrack(description, isOff)
         } catch (_: Throwable) {}
     }
@@ -744,20 +860,25 @@ class DirectMemoryVideoPlayer(
             if (!file.exists()) return false
 
             val parsedCues = com.clotube.desktop.ui.components.SubtitleParser.parseFile(file)
+            val targetAudio = if (userSelectedAudioTrackId != -1) userSelectedAudioTrackId else getActiveAudioTrackId()
             if (parsedCues.isNotEmpty()) {
+                markTrackSwitchStarting()
                 externalSubtitleCues = parsedCues
                 externalSubtitlePath = file.absolutePath
                 externalSubtitleName = file.name
                 try {
                     mediaPlayer.subpictures().setTrack(-1)
                 } catch (_: Throwable) {}
+                schedulePostSubtitleAudioGuard(targetAudio)
                 println("[DirectMemoryVideoPlayer] Loaded external subtitle (Compose canvas overlay): ${file.name} (${parsedCues.size} cues)")
                 true
             } else {
+                markTrackSwitchStarting()
                 val success = mediaPlayer.subpictures().setSubTitleFile(file.absolutePath)
                 externalSubtitlePath = file.absolutePath
                 externalSubtitleName = file.name
                 externalSubtitleCues = emptyList()
+                schedulePostSubtitleAudioGuard(targetAudio)
                 println("[DirectMemoryVideoPlayer] Loaded external subtitle (LibVLC fallback): ${file.name} (success=$success)")
                 success
             }
@@ -796,7 +917,11 @@ class DirectMemoryVideoPlayer(
             subScaleExecutor.schedule({
                 val targetScale = pendingSubtitleScalePercent.get()
                 if (!isDisposed) {
+                    val targetAudio = if (userSelectedAudioTrackId != -1) userSelectedAudioTrackId else getActiveAudioTrackId()
                     LibVlcLiveSubScale.applyLiveScale(mediaPlayer, targetScale)
+                    if (targetAudio != -1) {
+                        schedulePostSubtitleAudioGuard(targetAudio)
+                    }
                 }
             }, 30L, java.util.concurrent.TimeUnit.MILLISECONDS)
         } catch (_: Throwable) {
@@ -827,6 +952,7 @@ class DirectMemoryVideoPlayer(
 
     fun release() {
         if (!isReleased.compareAndSet(false, true)) return
+        desiredPlayingState = null
         synchronized(nativeLifecycleLock) {
             WindowsScreenWakeLock.setPlaybackActive(this, false)
         }

@@ -71,6 +71,9 @@ import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.clotube.desktop.media.DirectMemoryVideoPlayer
+import com.clotube.desktop.media.SharedFanOutBuffer
+import com.clotube.desktop.media.WatchPartyMediaMetadata
+import com.clotube.desktop.media.WatchPartySyncController
 import com.clotube.desktop.model.DesktopMediaItem
 import java.awt.Cursor
 import kotlin.math.min
@@ -94,19 +97,98 @@ data class SeriesPipMetadata(
     val thumbnailUrl: String? = null
 )
 
+class WatchPartyCallbackBridge(
+    @Volatile var listener: WatchPartySyncController.Listener? = null,
+    @Volatile var stateProvider: (() -> WatchPartySyncController.PlaybackSnapshot)? = null,
+    @Volatile var onMetadataUpdated: ((WatchPartyMediaMetadata) -> Unit)? = null,
+    @Volatile var onHostClosedSession: ((reason: String) -> Unit)? = null,
+    @Volatile var onPipMetadataUpdated: ((WatchPartyMediaMetadata) -> Unit)? = null,
+    @Volatile var onPipGuestCountChanged: ((Int) -> Unit)? = null
+) : WatchPartySyncController.Listener {
+    override fun onJoinState(posMs: Long, isPlaying: Boolean, seq: Long) {
+        listener?.onJoinState(posMs, isPlaying, seq)
+    }
+
+    override fun onRemotePlay(posMs: Long, seq: Long, origin: String) {
+        listener?.onRemotePlay(posMs, seq, origin)
+    }
+
+    override fun onRemotePause(posMs: Long, seq: Long, origin: String) {
+        listener?.onRemotePause(posMs, seq, origin)
+    }
+
+    override fun onRemoteSeek(posMs: Long, seq: Long, origin: String) {
+        listener?.onRemoteSeek(posMs, seq, origin)
+    }
+
+    override fun onRemoteBuffering(posMs: Long, seq: Long, origin: String) {
+        listener?.onRemoteBuffering(posMs, seq, origin)
+    }
+
+    override fun onRemoteReady(posMs: Long, seq: Long, origin: String) {
+        listener?.onRemoteReady(posMs, seq, origin)
+    }
+
+    override fun onAdjustPlaybackRate(rate: Float) {
+        listener?.onAdjustPlaybackRate(rate)
+    }
+
+    override fun onDriftCorrection(targetPosMs: Long, hostIsPlaying: Boolean, driftMs: Long) {
+        listener?.onDriftCorrection(targetPosMs, hostIsPlaying, driftMs)
+    }
+
+    override fun onPeerCountChanged(connectedGuests: Int) {
+        onPipGuestCountChanged?.invoke(connectedGuests)
+        listener?.onPeerCountChanged(connectedGuests)
+    }
+
+    override fun onDisconnected(reason: String) {
+        listener?.onDisconnected(reason)
+    }
+}
+
+data class WatchPartyPipSnapshot(
+    val controller: WatchPartySyncController? = null,
+    val metadata: WatchPartyMediaMetadata? = null,
+    val isHost: Boolean = false,
+    val hostShareUrl: String = "",
+    val hostSyncUrl: String = "",
+    val hostToken: String = "",
+    val hostGuestCount: Int = 0,
+    val fanOutBuffer: SharedFanOutBuffer? = null,
+    val callbackBridge: WatchPartyCallbackBridge? = null
+)
+
 data class MoviePipSession(
     val movie: DesktopMediaItem,
     val player: DirectMemoryVideoPlayer,
-    val seriesMeta: SeriesPipMetadata? = null
+    val seriesMeta: SeriesPipMetadata? = null,
+    val guestWatchPartySession: Any? = null,
+    val watchPartySyncController: WatchPartySyncController? = null,
+    val watchPartyMetadata: WatchPartyMediaMetadata? = null,
+    val isWatchPartyHost: Boolean = false,
+    val watchPartyHostShareUrl: String = "",
+    val watchPartyHostSyncUrl: String = "",
+    val watchPartyHostToken: String = "",
+    val watchPartyHostGuestCount: Int = 0,
+    val watchPartyFanOutBuffer: SharedFanOutBuffer? = null,
+    val watchPartyCallbackBridge: WatchPartyCallbackBridge? = null
 ) {
     val isSeries: Boolean get() = seriesMeta != null
+    val isGuestWatchParty: Boolean get() = guestWatchPartySession != null
     val mediaId: String get() = seriesMeta?.episodeId ?: movie.id
     val compactEpisodeTag: String?
         get() = seriesMeta?.let { "S%02dE%02d".format(it.seasonNumber, it.episodeNumber) }
     val displayTitle: String
-        get() = seriesMeta?.let { meta ->
-            if (meta.episodeTitle.isNotBlank()) "${meta.seriesTitle} · ${meta.episodeTitle}" else meta.seriesTitle
-        } ?: movie.title
+        get() {
+            val wpTitle = watchPartyMetadata?.title?.takeIf {
+                it.isNotBlank() && !WatchPartyMediaMetadata.isPlaceholderWatchPartyTitle(it)
+            }
+            if (wpTitle != null) return wpTitle
+            return seriesMeta?.let { meta ->
+                if (meta.episodeTitle.isNotBlank()) "${meta.seriesTitle} · ${meta.episodeTitle}" else meta.seriesTitle
+            } ?: movie.title
+        }
 }
 
 @Composable
@@ -293,7 +375,25 @@ fun DesktopMoviePipOverlay(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         val epTag = session.compactEpisodeTag
-                        if (epTag != null && pipWidth >= 250.dp) {
+                        if ((session.isGuestWatchParty || session.isWatchPartyHost) && pipWidth >= 240.dp) {
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(4.dp))
+                                    .background(Color(0x335B9BF8))
+                                    .border(1.dp, Color(0x555B9BF8), RoundedCornerShape(4.dp))
+                                    .pointerHoverIcon(PointerIcon.Hand)
+                                    .padding(horizontal = 5.dp, vertical = 1.dp)
+                            ) {
+                                Text(
+                                    text = if (session.isWatchPartyHost) "LIVE" else "WP",
+                                    color = Color(0xFF5B9BF8),
+                                    fontSize = 9.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1
+                                )
+                            }
+                            Spacer(modifier = Modifier.width(6.dp))
+                        } else if (epTag != null && pipWidth >= 250.dp) {
                             Box(
                                 modifier = Modifier
                                     .clip(RoundedCornerShape(4.dp))
