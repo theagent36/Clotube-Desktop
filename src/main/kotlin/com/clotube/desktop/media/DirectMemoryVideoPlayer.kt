@@ -583,6 +583,18 @@ class DirectMemoryVideoPlayer(
         } catch (_: Throwable) {}
     }
 
+    /**
+     * Applies a transient rate directly to LibVLC (e.g., Watch Party PLL drift nudging)
+     * without mutating [playbackSpeed] or persisted `DesktopAppSettings.state.defaultSpeed`.
+     */
+    fun applyTemporarySyncRate(rate: Float) {
+        if (isDisposed) return
+        val clamped = rate.coerceIn(0.5f, 2.0f)
+        try {
+            mediaPlayer.controls().setRate(clamped)
+        } catch (_: Throwable) {}
+    }
+
     fun seekToFraction(fraction: Float, isUserScrub: Boolean = true) {
         if (isDisposed || !isFirstFrameRendered) return
         if (isUserScrub) {

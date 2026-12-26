@@ -25,7 +25,7 @@ object DesktopUpdateManager {
         "https://api.github.com/repos/theagent36/Clotube-Desktop/releases/latest"
 
     // Fallback version used only when running via `.\gradlew.bat run` (where jpackage.app-version is null)
-    private const val DEV_FALLBACK_VERSION = "2.2.3"
+    private const val DEV_FALLBACK_VERSION = "2.3.0"
 
     private const val MAX_DOWNLOAD_ATTEMPTS = 5
     private const val CONNECT_TIMEOUT_SEC = 30L
@@ -72,18 +72,40 @@ object DesktopUpdateManager {
     }
 
     private fun getEmbeddedLatestRelease(version: String): CachedReleaseNoteEntry {
-        val targetVersion = if (version.isBlank() || version in listOf("2.0.9", "2.1.1", "2.1.2", "2.1.3", "2.1.4", "2.1.5", "2.1.6", "2.1.7", "2.1.8", "2.2.0", "2.2.1", "2.2.2", "2.2.3")) "2.2.3" else version
-        val title = if (targetVersion == "2.2.3") {
-            "Clotube Desktop v2.2.3"
+        val targetVersion = if (version.isBlank() || version in listOf("2.0.9", "2.1.1", "2.1.2", "2.1.3", "2.1.4", "2.1.5", "2.1.6", "2.1.7", "2.1.8", "2.2.0", "2.2.1", "2.2.2", "2.2.3", "2.3.0")) "2.3.0" else version
+        val title = if (targetVersion == "2.3.0") {
+            "Watch Together, 1x LAN Relay & Low-Latency Sync"
         } else {
             "What's New in Clotube v$targetVersion"
         }
 
-        val body = "Minor performance and bug fixes"
+        val body = """
+## What's New in Clotube Desktop v2.3.0
+
+### Watch Together — 1x LAN HTTP Chunk Relay
+- **Watch Movies & Episodes Together on Local Wi-Fi:** Added an opt-in **Watch Together** mode that streams the Host's Google Drive video directly to Guests over local Wi-Fi, Ethernet, or Mobile Hotspot at original quality (4K/HEVC/HDR10, all audio tracks, and embedded subtitles) with zero re-encoding and zero full-movie downloads.
+- **1x ISP Download Fan-Out:** Buffers video chunks in an ephemeral bounded off-heap sliding window (`SharedFanOutBuffer`) with 2 MB header/footer side caches so the Host fetches each byte from Google Drive once and tees it in RAM to Guests.
+- **Non-Blocking Relay & RFC 9110 HTTP 206 Stability:** Decoupled Host loopback writes with producer-generation ownership so mid-movie joins, lagging Guests, or rapid scrubs never pause or stall Host playback; added dynamic OAuth byte-range fallback returning exact `206 Partial Content`, `Content-Range`, `Content-Length`, and container MIME headers.
+- **Zero Credential Exposure:** Keeps `127.0.0.1` private while LAN Guests connect solely via an ephemeral 192-bit `/share/<sessionToken>` route—never exposing Google Drive file IDs or OAuth tokens.
+
+### Low-Latency Bidirectional Sync & Drift Control
+- **Real-Time WebSocket Control Channel (`/sync`):** Pure-JDK RFC 6455 control server and Guest client synchronize **Play**, **Pause**, **Seek**, and mid-movie `JOIN_STATE` with host-authoritative sequencing and `runApplyingRemoteAction` echo-loop prevention.
+- **Two-Tier Smooth Drift Correction:** Combines gentle playback-rate nudging (`0.92x–1.08x` relative to normal speed with `120–200 ms` hysteresis) and `JOIN_STATE` buffer-time compensation with hard-seek fallback above `2.5s`, bringing steady-state sync down from `~1.8s` to `~100–250 ms` without stalling or altering the user's saved speed setting.
+
+### Watch Party UI, Single-URL Join & Guest Isolation
+- **One-Click Watch Party Dialog:** Added a borderless Studio Obsidian **Watch Party** pill in the top bar next to the Online/Offline badge opening `JoinWatchPartyDialog` with inline validation.
+- **Single-URL Join (`?sync=<port>`):** Share URLs now embed the sync port automatically (`http://<host>:<sharePort>/share/<token>?sync=<syncPort>`), auto-deriving the WebSocket `/sync` connection without requiring Guests to open **Advanced**.
+- **Live Adapter Picker & Safe Teardown:** Choose between available network adapters (`Ethernet` -> `Hotspot` -> `Wi-Fi` -> `Tailscale`) right inside **Watch Together Live** with clean 4-step teardown (`WatchPartySyncController` -> `LanShareServer` -> `LocalStreamServer.detachFanOutBuffer` -> `buffer.close()`). **Tailscale Mesh VPN Support:** Allowlists Tailscale `100.64.0.0/10` interfaces so friends on different home Wi-Fi networks can join securely when connected over Tailscale.
+- **Isolated Guest Playback:** Guests watch inside an isolated session that keeps their own Google Drive watch history, Continue Watching, Recents, and Watchlist untouched.
+
+### Diagnostics & Logging
+- **Rolling Session Logs:** Restored UTF-8 rolling file logging at `%APPDATA%\Clotube\logs\clotube.log` (5 MB rotation to `clotube.prev.log`) capturing both Gradle console and packaged `.msi` GUI runs.
+- **Secret-Free Relay Telemetry:** Added concise `[LanShareServer]` and `[WatchPartySync]` logs detailing HTTP range sources, drift nudges, and handshake status codes without logging tokens, OAuth credentials, or Drive file IDs.
+        """.trimIndent()
 
         return CachedReleaseNoteEntry(
             version = targetVersion,
-            tagName = if (targetVersion == "2.2.3") "v2.2.3" else "v$targetVersion",
+            tagName = if (targetVersion == "2.3.0") "v2.3.0" else "v$targetVersion",
             title = title,
             body = body
         )

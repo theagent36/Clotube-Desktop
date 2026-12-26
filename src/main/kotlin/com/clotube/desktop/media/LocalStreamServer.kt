@@ -3,6 +3,7 @@ package com.clotube.desktop.media
 import com.clotube.desktop.auth.DesktopAuthManager
 import com.sun.net.httpserver.HttpExchange
 import com.sun.net.httpserver.HttpServer
+import java.io.FilterInputStream
 import java.io.InputStream
 import java.io.OutputStream
 import java.net.HttpURLConnection
@@ -15,11 +16,180 @@ import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
 object LocalStreamServer {
+    data class DriveStreamMetadata(
+        val totalSize: Long,
+        val contentType: String?
+    )
+
+    class DriveRangeInputStream(
+        inputStream: InputStream,
+        val statusCode: Int,
+        val totalSize: Long,
+        val contentType: String?,
+        private val connection: HttpURLConnection
+    ) : FilterInputStream(inputStream) {
+        private val closed = AtomicBoolean(false)
+
+        override fun close() {
+            if (!closed.compareAndSet(false, true)) return
+            try { super.close() } catch (_: Exception) {}
+            try { connection.disconnect() } catch (_: Exception) {}
+        }
+    }
+
+    private data class CachedStreamMetadata(
+        val fileId: String,
+        val totalSize: Long,
+        val contentType: String?
+    )
+
+    private const val MAX_PROBE_TEE_BYTES = 2L * 1024L * 1024L
+
     private var server: HttpServer? = null
     private var workerExecutor: java.util.concurrent.ExecutorService? = null
     private val shutdownHookRegistered = AtomicBoolean(false)
+    @Volatile
+    private var fanOutBuffer: SharedFanOutBuffer? = null
+    @Volatile
+    private var lastStreamMetadata: CachedStreamMetadata? = null
+
     var serverPort: Int = 0
         private set
+
+    /**
+     * Attaches an externally owned [SharedFanOutBuffer] so incoming 64 KB Google Drive chunks
+     * matching [SharedFanOutBuffer.fileId] are teed off-heap while sharing is active.
+     * Immediately seeds known `totalSize`/`contentType` if playback for this file is already open.
+     */
+    fun attachFanOutBuffer(buffer: SharedFanOutBuffer) {
+        if (buffer.isClosed()) return
+        val cached = lastStreamMetadata
+        if (cached != null && cached.fileId == buffer.fileId &&
+            (cached.totalSize > 0L || !cached.contentType.isNullOrBlank())
+        ) {
+            buffer.updateMetadata(cached.totalSize, cached.contentType)
+        }
+        fanOutBuffer = buffer
+    }
+
+    /**
+     * Performs a lightweight `Range: bytes=0-0` metadata probe against Google Drive using a
+     * fresh OAuth credential so [LanShareServer] can commit exact HTTP `206` headers before
+     * sending any body bytes. Never logs tokens or `fileId`.
+     */
+    fun probeDriveMetadata(fileId: String, fallbackToken: String = ""): DriveStreamMetadata? {
+        if (fileId.isBlank()) return null
+        val freshToken = resolveFreshAccessToken(fallbackToken)
+        if (freshToken.isBlank()) return null
+
+        var conn: HttpURLConnection? = null
+        return try {
+            conn = openDriveConnection(fileId, freshToken, "bytes=0-0", "GET")
+            val code = conn.responseCode
+            if (code !in 200..299) {
+                return null
+            }
+            val contentRangeHeader = conn.getHeaderField("Content-Range")
+            val contentTypeHeader = conn.getHeaderField("Content-Type")
+            val (_, crTotal) = parseContentRangeBounds(contentRangeHeader)
+            val totalSize = when {
+                crTotal > 0L -> crTotal
+                code == 200 && conn.contentLengthLong > 0L -> conn.contentLengthLong
+                else -> -1L
+            }
+            if (totalSize > 0L || !contentTypeHeader.isNullOrBlank()) {
+                lastStreamMetadata = CachedStreamMetadata(fileId, totalSize, contentTypeHeader)
+            }
+            DriveStreamMetadata(totalSize = totalSize, contentType = contentTypeHeader)
+        } catch (_: Exception) {
+            null
+        } finally {
+            try { conn?.inputStream?.close() } catch (_: Exception) {}
+            try { conn?.disconnect() } catch (_: Exception) {}
+        }
+    }
+
+    /**
+     * Opens a direct bounded Google Drive `Range` stream for Watch Together fallback probes
+     * (e.g., mid-movie header/footer misses). The returned stream disconnects its underlying
+     * [HttpURLConnection] on `close()`. Never logs tokens or `fileId`.
+     */
+    fun openDriveRangeStream(
+        fileId: String,
+        startOffset: Long,
+        endInclusive: Long,
+        fallbackToken: String = ""
+    ): DriveRangeInputStream? {
+        if (fileId.isBlank() || startOffset < 0L) return null
+        val freshToken = resolveFreshAccessToken(fallbackToken)
+        if (freshToken.isBlank()) return null
+
+        val rangeHeader = if (endInclusive in startOffset until Long.MAX_VALUE) {
+            "bytes=$startOffset-$endInclusive"
+        } else {
+            "bytes=$startOffset-"
+        }
+
+        var conn: HttpURLConnection? = null
+        return try {
+            conn = openDriveConnection(fileId, freshToken, rangeHeader, "GET")
+            val code = conn.responseCode
+            if (code !in 200..299) {
+                conn.disconnect()
+                return null
+            }
+            val contentRangeHeader = conn.getHeaderField("Content-Range")
+            val contentTypeHeader = conn.getHeaderField("Content-Type")
+            val (crStart, crTotal) = parseContentRangeBounds(contentRangeHeader)
+            // Guard against upstream ignoring Range header when a non-zero offset was requested.
+            if (startOffset > 0L && ((crStart >= 0L && crStart != startOffset) || code == 200)) {
+                conn.disconnect()
+                return null
+            }
+            val totalSize = when {
+                crTotal > 0L -> crTotal
+                code == 200 && conn.contentLengthLong > 0L -> conn.contentLengthLong
+                else -> -1L
+            }
+            if (totalSize > 0L || !contentTypeHeader.isNullOrBlank()) {
+                lastStreamMetadata = CachedStreamMetadata(fileId, totalSize, contentTypeHeader)
+            }
+            val stream = conn.inputStream
+            val wrapped = DriveRangeInputStream(
+                inputStream = stream,
+                statusCode = code,
+                totalSize = totalSize,
+                contentType = contentTypeHeader,
+                connection = conn
+            )
+            conn = null
+            wrapped
+        } catch (_: Exception) {
+            try { conn?.disconnect() } catch (_: Exception) {}
+            null
+        }
+    }
+
+    private fun resolveFreshAccessToken(fallbackToken: String): String {
+        return try {
+            DesktopAuthManager.getCredential()?.accessToken?.takeIf { it.isNotBlank() }
+                ?: fallbackToken
+        } catch (_: Exception) {
+            fallbackToken
+        }
+    }
+
+    /**
+     * Detaches the active fan-out buffer reference without closing it (ownership remains with
+     * the share session / caller). When [expected] is non-null, detaches only if it matches.
+     */
+    fun detachFanOutBuffer(expected: SharedFanOutBuffer? = null) {
+        if (expected == null || fanOutBuffer === expected) {
+            fanOutBuffer = null
+        }
+    }
+
+    fun attachedFanOutBuffer(): SharedFanOutBuffer? = fanOutBuffer
 
     @Synchronized
     fun start(): Int {
@@ -64,6 +234,8 @@ object LocalStreamServer {
 
     @Synchronized
     fun stop() {
+        // Detach only; do not close SharedFanOutBuffer because ownership belongs to the share session.
+        detachFanOutBuffer()
         try {
             val activeServer = server ?: return
             activeServer.stop(0)
@@ -179,27 +351,69 @@ object LocalStreamServer {
             // Always announce byte-range support to LibVLC
             exchange.responseHeaders.set("Accept-Ranges", "bytes")
 
-            conn.getHeaderField("Content-Range")?.let { cr ->
+            val contentRangeHeader = conn.getHeaderField("Content-Range")
+            contentRangeHeader?.let { cr ->
                 exchange.responseHeaders.set("Content-Range", cr)
             }
-            conn.getHeaderField("Content-Type")?.let { ct ->
+            val contentTypeHeader = conn.getHeaderField("Content-Type")
+            contentTypeHeader?.let { ct ->
                 exchange.responseHeaders.set("Content-Type", ct)
             }
 
             val contentLength = conn.contentLengthLong
+            val isHeadRequest = exchange.requestMethod.equals("HEAD", ignoreCase = true)
 
-            if (exchange.requestMethod.equals("HEAD", ignoreCase = true)) {
+            if (isHeadRequest) {
                 exchange.sendResponseHeaders(if (responseCode in 200..299) 200 else responseCode, -1)
                 exchange.close()
                 conn.disconnect()
                 return
             }
 
-            val responseStatus = if (responseCode in 200..299 && !clientRange.isNullOrBlank()) 206 else responseCode
+            val isValidMediaResponse = responseCode in 200..299
+            val (parsedRangeStart, parsedTotalSize) = parseContentRangeBounds(contentRangeHeader)
+            val baseStartOffset = when {
+                parsedRangeStart >= 0L -> parsedRangeStart
+                !clientRange.isNullOrBlank() -> parseSimpleRangeStart(clientRange)
+                else -> 0L
+            }
+            val resolvedTotalSize = when {
+                parsedTotalSize > 0L -> parsedTotalSize
+                responseCode == 200 && contentLength > 0L -> contentLength
+                else -> -1L
+            }
+            if (isValidMediaResponse && (resolvedTotalSize > 0L || !contentTypeHeader.isNullOrBlank())) {
+                lastStreamMetadata = CachedStreamMetadata(fileId, resolvedTotalSize, contentTypeHeader)
+            }
+
+            // Fast @Volatile lookup: zero overhead when Watch Party sharing is inactive.
+            var teeAligned = isValidMediaResponse && baseStartOffset >= 0L
+            var isSideCacheOnlyProbe = false
+            var myProducerGen = -1L
+            var activeTee: SharedFanOutBuffer? = if (teeAligned) {
+                fanOutBuffer?.takeIf { !it.isClosed() && it.fileId == fileId }
+            } else {
+                null
+            }
+            if (activeTee != null) {
+                activeTee.updateMetadata(resolvedTotalSize, contentTypeHeader)
+                isSideCacheOnlyProbe = isSideCacheOnlyRequest(
+                    buffer = activeTee,
+                    baseStartOffset = baseStartOffset,
+                    contentLength = contentLength,
+                    totalSize = resolvedTotalSize,
+                    hasRangeHeader = !clientRange.isNullOrBlank()
+                )
+                if (!isSideCacheOnlyProbe) {
+                    myProducerGen = activeTee.claimProducerGeneration()
+                }
+            }
+
+            val responseStatus = if (isValidMediaResponse && !clientRange.isNullOrBlank()) 206 else responseCode
             exchange.sendResponseHeaders(responseStatus, if (contentLength > 0) contentLength else 0)
 
             output = exchange.responseBody
-            currentInput = if (responseCode in 200..299) conn.inputStream else conn.errorStream
+            currentInput = if (isValidMediaResponse) conn.inputStream else conn.errorStream
 
             val buffer = ByteArray(64 * 1024)
             var bytesWritten = 0L
@@ -216,6 +430,8 @@ object LocalStreamServer {
                 if (read == -1) {
                     break
                 } else if (read > 0) {
+                    val chunkStartOffset = baseStartOffset + bytesWritten
+                    // Always flush to the Host's 127.0.0.1 loopback socket FIRST before teeing.
                     try {
                         output.write(buffer, 0, read)
                         bytesWritten += read
@@ -225,22 +441,67 @@ object LocalStreamServer {
                     } catch (_: Exception) {
                         break
                     }
+
+                    // Support attaching Watch Together mid-stream on an already-open Host connection.
+                    var tee = activeTee
+                    if (tee == null && teeAligned) {
+                        val candidate = fanOutBuffer
+                        if (candidate != null && !candidate.isClosed() && candidate.fileId == fileId) {
+                            candidate.updateMetadata(resolvedTotalSize, contentTypeHeader)
+                            isSideCacheOnlyProbe = isSideCacheOnlyRequest(
+                                buffer = candidate,
+                                baseStartOffset = baseStartOffset,
+                                contentLength = contentLength,
+                                totalSize = resolvedTotalSize,
+                                hasRangeHeader = !clientRange.isNullOrBlank()
+                            )
+                            if (!isSideCacheOnlyProbe) {
+                                myProducerGen = candidate.claimProducerGeneration()
+                            }
+                            activeTee = candidate
+                            tee = candidate
+                        }
+                    }
+                    if (tee != null) {
+                        if (tee.isClosed() || fanOutBuffer !== tee) {
+                            activeTee = null
+                            teeAligned = false
+                        } else {
+                            try {
+                                if (isSideCacheOnlyProbe) {
+                                    tee.writeSideCache(chunkStartOffset, buffer, 0, read)
+                                } else {
+                                    val writeStatus = tee.write(
+                                        fileOffset = chunkStartOffset,
+                                        data = buffer,
+                                        dataOffset = 0,
+                                        length = read,
+                                        producerGeneration = myProducerGen,
+                                        allowBackpressure = false
+                                    )
+                                    if (writeStatus == SharedFanOutBuffer.WriteStatus.CLOSED ||
+                                        writeStatus == SharedFanOutBuffer.WriteStatus.SUPERSEDED
+                                    ) {
+                                        activeTee = null
+                                        teeAligned = false
+                                    }
+                                }
+                            } catch (_: InterruptedException) {
+                                Thread.currentThread().interrupt()
+                                break
+                            } catch (_: Exception) {
+                                // Never let tee failures disrupt Host loopback playback.
+                                activeTee = null
+                                teeAligned = false
+                            }
+                        }
+                    }
                 } else if (read == -2) {
                     // Try to reconnect if network dropped mid-stream
                     try { currentInput?.close() } catch (_: Exception) {}
-                    val retryToken = try {
-                        DesktopAuthManager.getCredential()?.accessToken?.takeIf { it.isNotBlank() }
-                            ?: queryToken
-                    } catch (_: Exception) {
-                        queryToken
-                    }
-                    val startOffset = if (!clientRange.isNullOrBlank()) {
-                        val start = clientRange.removePrefix("bytes=").substringBefore('-').toLongOrNull() ?: 0L
-                        start + bytesWritten
-                    } else {
-                        bytesWritten
-                    }
-                    val resumeRange = "bytes=$startOffset-"
+                    val retryToken = resolveFreshAccessToken(queryToken)
+                    val resumeStartOffset = if (baseStartOffset >= 0L) baseStartOffset + bytesWritten else bytesWritten
+                    val resumeRange = "bytes=$resumeStartOffset-"
 
                     var reconnected = false
                     for (attempt in 1..20) {
@@ -249,7 +510,19 @@ object LocalStreamServer {
                         try {
                             Thread.sleep(1500L)
                             retryConn = openDriveConnection(fileId, retryToken, resumeRange, exchange.requestMethod)
-                            if (retryConn.responseCode in 200..299) {
+                            val retryStatus = retryConn.responseCode
+                            if (retryStatus in 200..299) {
+                                val (retryStart, _) = parseContentRangeBounds(retryConn.getHeaderField("Content-Range"))
+                                val retryAligned = when {
+                                    retryStart >= 0L -> retryStart == resumeStartOffset
+                                    retryStatus == 200 -> resumeStartOffset == 0L
+                                    else -> true
+                                }
+                                if (!retryAligned) {
+                                    // Avoid corrupting the shared ring window if upstream ignored the resume offset.
+                                    teeAligned = false
+                                    activeTee = null
+                                }
                                 val nextInput = retryConn.inputStream
                                 try { conn?.disconnect() } catch (_: Exception) {}
                                 currentInput = nextInput
@@ -279,6 +552,47 @@ object LocalStreamServer {
             try { conn?.disconnect() } catch (_: Exception) {}
             try { exchange.close() } catch (_: Exception) {}
         }
+    }
+
+    private fun isSideCacheOnlyRequest(
+        buffer: SharedFanOutBuffer,
+        baseStartOffset: Long,
+        contentLength: Long,
+        totalSize: Long,
+        hasRangeHeader: Boolean
+    ): Boolean {
+        val headerCap = buffer.headerCacheCapacityBytes.toLong()
+        val footerCap = buffer.footerCacheCapacityBytes.toLong()
+        val endExclusive = if (contentLength > 0L) baseStartOffset + contentLength else -1L
+        val strictlyInHeader = headerCap > 0L && baseStartOffset < headerCap && endExclusive in 1L..headerCap
+        val strictlyInFooter = totalSize > 0L && footerCap > 0L && baseStartOffset >= maxOf(0L, totalSize - footerCap)
+        val shortBoundedProbe = hasRangeHeader && contentLength in 1L..MAX_PROBE_TEE_BYTES
+        return strictlyInHeader || strictlyInFooter || shortBoundedProbe
+    }
+
+    private fun parseContentRangeBounds(header: String?): Pair<Long, Long> {
+        if (header.isNullOrBlank()) return -1L to -1L
+        val trimmed = header.trim()
+        if (!trimmed.startsWith("bytes ", ignoreCase = true)) return -1L to -1L
+        val body = trimmed.substring(6).trim()
+        val slashIdx = body.indexOf('/')
+        val rangePart = if (slashIdx >= 0) body.substring(0, slashIdx).trim() else body
+        val totalPart = if (slashIdx >= 0) body.substring(slashIdx + 1).trim() else "*"
+        val total = if (totalPart == "*") -1L else (totalPart.toLongOrNull() ?: -1L)
+        val start = if (rangePart == "*") {
+            -1L
+        } else {
+            rangePart.substringBefore('-').trim().toLongOrNull() ?: -1L
+        }
+        return start to total
+    }
+
+    private fun parseSimpleRangeStart(rangeHeader: String): Long {
+        val trimmed = rangeHeader.trim()
+        if (!trimmed.startsWith("bytes=", ignoreCase = true)) return -1L
+        val spec = trimmed.substring(6).trim()
+        if (spec.startsWith("-")) return -1L // Suffix range requires upstream Content-Range
+        return spec.substringBefore('-').trim().toLongOrNull() ?: -1L
     }
 
     private fun parseRawQueryParams(rawQuery: String?): Map<String, String> {

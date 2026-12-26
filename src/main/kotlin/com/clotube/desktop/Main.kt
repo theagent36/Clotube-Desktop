@@ -44,6 +44,11 @@ import uk.co.caprica.vlcj.factory.discovery.NativeDiscovery
 import java.awt.Color as AwtColor
 import java.awt.GraphicsEnvironment
 import java.io.File
+import java.io.FileOutputStream
+import java.io.OutputStream
+import java.io.PrintStream
+import java.nio.charset.StandardCharsets
+import java.time.LocalDateTime
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
@@ -163,7 +168,77 @@ fun setupLibVlcEnvironment() {
     }
 }
 
+private const val MAX_LOG_FILE_BYTES = 5L * 1024L * 1024L
+
+private class TeeOutputStream(
+    private val console: OutputStream,
+    private val fileOut: OutputStream,
+    private val fileLock: Any
+) : OutputStream() {
+    override fun write(b: Int) {
+        console.write(b)
+        synchronized(fileLock) {
+            try {
+                fileOut.write(b)
+            } catch (_: Throwable) {}
+        }
+    }
+
+    override fun write(b: ByteArray, off: Int, len: Int) {
+        console.write(b, off, len)
+        synchronized(fileLock) {
+            try {
+                fileOut.write(b, off, len)
+            } catch (_: Throwable) {}
+        }
+    }
+
+    override fun flush() {
+        try { console.flush() } catch (_: Throwable) {}
+        synchronized(fileLock) {
+            try { fileOut.flush() } catch (_: Throwable) {}
+        }
+    }
+}
+
+private fun installRollingFileLogger() {
+    val originalOut = System.out
+    val originalErr = System.err
+    try {
+        val appData = System.getenv("APPDATA")?.trim().orEmpty()
+        val logsDir = if (appData.isNotEmpty()) {
+            File(appData, "Clotube/logs")
+        } else {
+            File(System.getProperty("user.home"), ".clotube/logs")
+        }
+        if (!logsDir.exists() && !logsDir.mkdirs()) {
+            originalErr.println("[Clotube] Warning: Could not create logs directory at ${logsDir.absolutePath}")
+            return
+        }
+
+        val logFile = File(logsDir, "clotube.log")
+        val prevLogFile = File(logsDir, "clotube.prev.log")
+        if (logFile.exists() && logFile.length() > MAX_LOG_FILE_BYTES) {
+            if (prevLogFile.exists()) {
+                prevLogFile.delete()
+            }
+            if (!logFile.renameTo(prevLogFile)) {
+                originalErr.println("[Clotube] Warning: Failed to rotate ${logFile.name} to ${prevLogFile.name}")
+            }
+        }
+
+        val fileOut = FileOutputStream(logFile, true)
+        val fileLock = Any()
+        System.setOut(PrintStream(TeeOutputStream(originalOut, fileOut, fileLock), true, StandardCharsets.UTF_8))
+        System.setErr(PrintStream(TeeOutputStream(originalErr, fileOut, fileLock), true, StandardCharsets.UTF_8))
+        println("=== Clotube Session Started (${LocalDateTime.now()}) ===")
+    } catch (t: Throwable) {
+        originalErr.println("[Clotube] Warning: Failed to initialize rolling file logger: ${t.message}")
+    }
+}
+
 fun main() {
+    installRollingFileLogger()
     System.setProperty("skiko.renderApi", "DIRECT3D")
     System.setProperty("skiko.vsync.enabled", "true")
 

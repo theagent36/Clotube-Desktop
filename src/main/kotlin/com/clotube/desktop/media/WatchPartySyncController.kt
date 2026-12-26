@@ -1,0 +1,1694 @@
+package com.clotube.desktop.media
+
+import java.io.BufferedInputStream
+import java.io.BufferedOutputStream
+import java.io.ByteArrayOutputStream
+import java.io.IOException
+import java.io.InputStream
+import java.io.OutputStream
+import java.net.InetSocketAddress
+import java.net.ServerSocket
+import java.net.Socket
+import java.net.SocketTimeoutException
+import java.net.URLDecoder
+import java.net.URLEncoder
+import java.security.MessageDigest
+import java.security.SecureRandom
+import java.util.Base64
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledExecutorService
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+
+/**
+ * Bidirectional LAN WebSocket (RFC 6455) control-plane controller for Watch Together.
+ *
+ * Uses pure JDK sockets so zero external dependencies or Gradle edits are required.
+ *
+ * Protocol messages (compact JSON, ~100-200 bytes):
+ * - `PLAY` / `PAUSE`: `{"type":"PAUSE","posMs":1423500,"seq":12,"origin":"guest"}`
+ * - `SEEK`: `{"type":"SEEK","posMs":1800000,"seq":13,"origin":"guest"}`
+ * - `BUFFERING` / `READY`: `{"type":"READY","posMs":1800000,"seq":13,"origin":"host"}`
+ * - `HEARTBEAT`: `{"type":"HEARTBEAT","posMs":1425600,"isPlaying":true,"seq":13,"ts":...}`
+ * - `JOIN_STATE`: initial live playback snapshot sent to a Guest immediately on upgrade.
+ *
+ * Safeguards:
+ * - Constant-time session token validation matching [LanShareServer]'s `sessionToken`.
+ * - Host-authoritative monotonically increasing `seq` numbers.
+ * - Echo-loop guard (`runApplyingRemoteAction`) so remote playback commands never ping-pong.
+ * - Seek-drag filtering (only final seeks emit) and ready-gate resume after synced seeks.
+ * - Drift-tolerance reconciliation (default `1800 ms`) with cooldown.
+ * - Strict frame size caps, header caps, bounded peer count, and clean daemon shutdown.
+ */
+class WatchPartySyncController(
+    private val listener: Listener,
+    private val stateProvider: () -> PlaybackSnapshot,
+    private val driftToleranceMs: Long = DEFAULT_HARD_SEEK_DRIFT_MS,
+    private val heartbeatIntervalMs: Long = DEFAULT_HEARTBEAT_INTERVAL_MS
+) : AutoCloseable {
+
+    init {
+        require(driftToleranceMs >= 500L) { "driftToleranceMs must be >= 500, got $driftToleranceMs" }
+        require(heartbeatIntervalMs >= 500L) { "heartbeatIntervalMs must be >= 500, got $heartbeatIntervalMs" }
+    }
+
+    enum class Role { NONE, HOST, GUEST }
+
+    enum class MessageType {
+        JOIN_STATE,
+        PLAY,
+        PAUSE,
+        SEEK,
+        BUFFERING,
+        READY,
+        HEARTBEAT
+    }
+
+    data class PlaybackSnapshot(
+        val posMs: Long,
+        val isPlaying: Boolean,
+        val isBuffering: Boolean = false,
+        val isScrubbing: Boolean = false,
+        val isFrameReady: Boolean = true,
+        val baseRate: Float = 1.0f
+    )
+
+    data class SyncMessage(
+        val type: MessageType,
+        val posMs: Long,
+        val seq: Long = 0L,
+        val origin: String = "",
+        val isPlaying: Boolean? = null,
+        val ts: Long = System.currentTimeMillis(),
+        val clientEchoTs: Long = 0L
+    )
+
+    interface Listener {
+        fun onJoinState(posMs: Long, isPlaying: Boolean, seq: Long) {}
+        fun onRemotePlay(posMs: Long, seq: Long, origin: String) {}
+        fun onRemotePause(posMs: Long, seq: Long, origin: String) {}
+        fun onRemoteSeek(posMs: Long, seq: Long, origin: String) {}
+        fun onRemoteBuffering(posMs: Long, seq: Long, origin: String) {}
+        fun onRemoteReady(posMs: Long, seq: Long, origin: String) {}
+        fun onAdjustPlaybackRate(rate: Float) {}
+        fun onDriftCorrection(targetPosMs: Long, hostIsPlaying: Boolean, driftMs: Long) {}
+        fun onPeerCountChanged(connectedGuests: Int) {}
+        fun onDisconnected(reason: String) {}
+    }
+
+    data class HostEndpoint(
+        val bindAddress: String,
+        val port: Int,
+        val syncUrl: String
+    )
+
+    private class WsConnection(
+        val id: String,
+        val socket: Socket,
+        val input: BufferedInputStream,
+        val output: BufferedOutputStream,
+        val isServerSide: Boolean
+    ) : AutoCloseable {
+        val writeLock = Any()
+        val closed = AtomicBoolean(false)
+        @Volatile
+        var lastReadySeq: Long = -1L
+
+        fun sendText(payload: String): Boolean {
+            if (closed.get()) return false
+            val bytes = payload.toByteArray(Charsets.UTF_8)
+            return writeFrame(OPCODE_TEXT, bytes)
+        }
+
+        fun sendPong(payload: ByteArray): Boolean {
+            if (closed.get() || payload.size > MAX_CONTROL_PAYLOAD_BYTES) return false
+            return writeFrame(OPCODE_PONG, payload)
+        }
+
+        fun sendPing(): Boolean {
+            if (closed.get()) return false
+            return writeFrame(OPCODE_PING, EMPTY_BYTES)
+        }
+
+        fun writeFrame(opcode: Int, payload: ByteArray): Boolean {
+            if (closed.get()) return false
+            val maskOutput = !isServerSide
+            val len = payload.size
+            if (len > MAX_FRAME_BYTES) return false
+
+            return try {
+                synchronized(writeLock) {
+                    if (closed.get()) return false
+                    output.write(0x80 or (opcode and 0x0F))
+                    val maskBit = if (maskOutput) 0x80 else 0x00
+                    when {
+                        len <= 125 -> output.write(maskBit or len)
+                        len <= 65535 -> {
+                            output.write(maskBit or 126)
+                            output.write((len ushr 8) and 0xFF)
+                            output.write(len and 0xFF)
+                        }
+                        else -> {
+                            output.write(maskBit or 127)
+                            val longLen = len.toLong()
+                            for (shift in 56 downTo 0 step 8) {
+                                output.write(((longLen ushr shift) and 0xFFL).toInt())
+                            }
+                        }
+                    }
+                    if (maskOutput) {
+                        val maskKey = ByteArray(4)
+                        FRAME_RANDOM.nextBytes(maskKey)
+                        output.write(maskKey)
+                        if (len > 0) {
+                            val masked = ByteArray(len)
+                            for (i in 0 until len) {
+                                masked[i] = (payload[i].toInt() xor maskKey[i and 3].toInt()).toByte()
+                            }
+                            output.write(masked)
+                        }
+                    } else if (len > 0) {
+                        output.write(payload)
+                    }
+                    output.flush()
+                }
+                true
+            } catch (_: IOException) {
+                close()
+                false
+            }
+        }
+
+        fun readFrame(): Pair<Int, ByteArray>? {
+            val b0 = input.read()
+            if (b0 == -1) return null
+            val b1 = input.read()
+            if (b1 == -1) return null
+
+            // Reject RSV bits (no negotiated extensions) and unexpected fragmentation.
+            val fin = (b0 and 0x80) != 0
+            val rsv = b0 and 0x70
+            val opcode = b0 and 0x0F
+            if (rsv != 0 || !fin) {
+                sendCloseAndDrop(1002)
+                return null
+            }
+
+            val masked = (b1 and 0x80) != 0
+            // RFC 6455: client->server frames MUST be masked; server->client MUST NOT be masked.
+            if (isServerSide && !masked) {
+                sendCloseAndDrop(1002)
+                return null
+            }
+            if (!isServerSide && masked) {
+                sendCloseAndDrop(1002)
+                return null
+            }
+
+            var payloadLen = (b1 and 0x7F).toLong()
+            if (payloadLen == 126L) {
+                val hi = input.read()
+                val lo = input.read()
+                if (hi == -1 || lo == -1) return null
+                payloadLen = ((hi shl 8) or lo).toLong()
+            } else if (payloadLen == 127L) {
+                payloadLen = 0L
+                for (i in 0 until 8) {
+                    val v = input.read()
+                    if (v == -1) return null
+                    payloadLen = (payloadLen shl 8) or v.toLong()
+                }
+                if (payloadLen < 0L) {
+                    sendCloseAndDrop(1002)
+                    return null
+                }
+            }
+
+            val isControl = opcode >= 0x08
+            if (isControl && payloadLen > MAX_CONTROL_PAYLOAD_BYTES.toLong()) {
+                sendCloseAndDrop(1002)
+                return null
+            }
+            if (payloadLen > MAX_FRAME_BYTES.toLong()) {
+                sendCloseAndDrop(1009)
+                return null
+            }
+
+            val maskKey = if (masked) {
+                val mk = ByteArray(4)
+                if (!readFully(input, mk)) return null
+                mk
+            } else {
+                EMPTY_BYTES
+            }
+
+            val payload = ByteArray(payloadLen.toInt())
+            if (payload.isNotEmpty() && !readFully(input, payload)) return null
+            if (masked) {
+                for (i in payload.indices) {
+                    payload[i] = (payload[i].toInt() xor maskKey[i and 3].toInt()).toByte()
+                }
+            }
+            return opcode to payload
+        }
+
+        fun sendCloseAndDrop(code: Int) {
+            if (!closed.get()) {
+                val body = byteArrayOf(((code ushr 8) and 0xFF).toByte(), (code and 0xFF).toByte())
+                writeFrame(OPCODE_CLOSE, body)
+            }
+            close()
+        }
+
+        override fun close() {
+            if (!closed.compareAndSet(false, true)) return
+            try { socket.close() } catch (_: Exception) {}
+            try { input.close() } catch (_: Exception) {}
+            try { output.close() } catch (_: Exception) {}
+        }
+    }
+
+    private val lifecycleLock = Any()
+    private val isApplyingRemoteAction = AtomicBoolean(false)
+    private val running = AtomicBoolean(false)
+    private val authoritativeSeq = AtomicLong(0L)
+    private val lastAppliedSeq = AtomicLong(0L)
+    private val lastDriftCorrectionAtMs = AtomicLong(0L)
+    private val lastSeekSentAtMs = AtomicLong(0L)
+    private val lastSeekSentPosMs = AtomicLong(-1L)
+    private val peerCounter = AtomicLong(0L)
+
+    // Guest-side PLL drift-correction state (purely monotonic RTT; zero wall-clock skew).
+    private val syncRateLock = Any()
+    private var currentNudgeMultiplier: Float = 1.0f
+    private var rttEstimateMs: Double = 0.0
+    private var lastRttProbeSentMonoMs: Long = 0L
+    private var awaitingFirstFrameCatchUp: Boolean = false
+    private var pendingJoinHostPosMs: Long = 0L
+    private var pendingJoinHostIsPlaying: Boolean = false
+    private var pendingJoinReceivedMonoMs: Long = 0L
+
+    // Ready-gate state (Host side only, guarded by readyGateLock).
+    private val readyGateLock = Any()
+    private var pendingReadySeq: Long = -1L
+    private var pendingReadyPosMs: Long = 0L
+    private var pendingReadyShouldResume: Boolean = false
+    private var pendingReadyDeadlineMs: Long = 0L
+    private var hostReadySeq: Long = -1L
+
+    private val guestPeers = ConcurrentHashMap<String, WsConnection>()
+
+    @Volatile
+    private var role: Role = Role.NONE
+
+    @Volatile
+    private var expectedTokenBytes: ByteArray? = null
+
+    @Volatile
+    private var serverSocket: ServerSocket? = null
+
+    @Volatile
+    private var guestConnection: WsConnection? = null
+
+    @Volatile
+    private var workerExecutor: ExecutorService? = null
+
+    @Volatile
+    private var outboundExecutor: ExecutorService? = null
+
+    @Volatile
+    private var heartbeatExecutor: ScheduledExecutorService? = null
+
+    @Volatile
+    private var heartbeatTask: ScheduledFuture<*>? = null
+
+    @Volatile
+    private var currentHostEndpoint: HostEndpoint? = null
+
+    fun currentRole(): Role = role
+
+    fun isRunning(): Boolean = running.get()
+
+    fun currentHostEndpoint(): HostEndpoint? = currentHostEndpoint
+
+    fun connectedGuestCount(): Int = guestPeers.size
+
+    fun currentSeq(): Long = if (role == Role.HOST) authoritativeSeq.get() else lastAppliedSeq.get()
+
+    /**
+     * Executes [block] under the echo-loop guard so remote `play()` / `pause()` / `seek()`
+     * callbacks do not emit another sync event back onto the LAN.
+     */
+    fun runApplyingRemoteAction(block: () -> Unit) {
+        val previous = isApplyingRemoteAction.getAndSet(true)
+        try {
+            block()
+        } finally {
+            isApplyingRemoteAction.set(previous)
+        }
+    }
+
+    /**
+     * Starts the Host RFC 6455 WebSocket server bound to [bindAddress] on an ephemeral port.
+     * Validates every incoming Guest connection against [sessionToken] in constant time.
+     */
+    fun startHost(
+        bindAddress: String,
+        sessionToken: String,
+        port: Int = 0
+    ): HostEndpoint? {
+        require(bindAddress.isNotBlank()) { "bindAddress must not be blank" }
+        require(sessionToken.isNotBlank()) { "sessionToken must not be blank" }
+
+        synchronized(lifecycleLock) {
+            stopLocked()
+
+            var createdServer: ServerSocket? = null
+            var createdWorkers: ExecutorService? = null
+            var createdOutbound: ExecutorService? = null
+            var createdHeartbeat: ScheduledExecutorService? = null
+
+            return try {
+                val ss = ServerSocket().apply {
+                    reuseAddress = true
+                    bind(InetSocketAddress(bindAddress.trim(), port))
+                }
+                createdServer = ss
+
+                val workers = newDaemonCachedPool("WatchPartySync-HostWorker")
+                val outbound = newDaemonSingleExecutor("WatchPartySync-HostOutbound")
+                val heartbeat = newDaemonScheduledExecutor("WatchPartySync-Heartbeat")
+                createdWorkers = workers
+                createdOutbound = outbound
+                createdHeartbeat = heartbeat
+
+                serverSocket = ss
+                workerExecutor = workers
+                outboundExecutor = outbound
+                heartbeatExecutor = heartbeat
+                expectedTokenBytes = sessionToken.toByteArray(Charsets.UTF_8)
+                role = Role.HOST
+                authoritativeSeq.set(0L)
+                lastAppliedSeq.set(0L)
+                resetReadyGate()
+                running.set(true)
+
+                val actualPort = ss.localPort
+                val endpoint = HostEndpoint(
+                    bindAddress = bindAddress.trim(),
+                    port = actualPort,
+                    syncUrl = "ws://${bindAddress.trim()}:$actualPort$SYNC_PATH"
+                )
+                currentHostEndpoint = endpoint
+
+                workers.execute { acceptLoop(ss, workers) }
+                heartbeatTask = heartbeat.scheduleAtFixedRate(
+                    { onHostHeartbeatTick() },
+                    heartbeatIntervalMs,
+                    heartbeatIntervalMs,
+                    TimeUnit.MILLISECONDS
+                )
+
+                println("[WatchPartySync] Host WebSocket listening on ${endpoint.syncUrl}")
+                endpoint
+            } catch (e: Exception) {
+                try { createdServer?.close() } catch (_: Exception) {}
+                try { createdWorkers?.shutdownNow() } catch (_: Exception) {}
+                try { createdOutbound?.shutdownNow() } catch (_: Exception) {}
+                try { createdHeartbeat?.shutdownNow() } catch (_: Exception) {}
+                running.set(false)
+                role = Role.NONE
+                expectedTokenBytes = null
+                currentHostEndpoint = null
+                System.err.println("[WatchPartySync] Failed to start Host server: ${e.message}")
+                null
+            }
+        }
+    }
+
+    /**
+     * Connects as a Guest to the Host's RFC 6455 WebSocket endpoint using [sessionToken].
+     */
+    fun connectGuest(
+        hostAddress: String,
+        port: Int,
+        sessionToken: String,
+        syncPath: String = SYNC_PATH
+    ): Boolean {
+        require(hostAddress.isNotBlank()) { "hostAddress must not be blank" }
+        require(port in 1..65535) { "port must be in 1..65535, got $port" }
+        require(sessionToken.isNotBlank()) { "sessionToken must not be blank" }
+
+        synchronized(lifecycleLock) {
+            stopLocked()
+
+            var socket: Socket? = null
+            var workers: ExecutorService? = null
+            var outbound: ExecutorService? = null
+
+            return try {
+                val normalizedPath = if (syncPath.startsWith("/")) syncPath else "/$syncPath"
+                val encodedToken = URLEncoder.encode(sessionToken, "UTF-8")
+                val targetPath = "$normalizedPath?token=$encodedToken"
+                val safeTarget = "${hostAddress.trim()}:$port$normalizedPath"
+                println("[WatchPartySync] Guest connecting to ws://$safeTarget (attempt 1)")
+
+                val s = Socket()
+                socket = s
+                s.tcpNoDelay = true
+                s.connect(InetSocketAddress(hostAddress.trim(), port), CONNECT_TIMEOUT_MS)
+                s.soTimeout = HANDSHAKE_READ_TIMEOUT_MS
+
+                val input = BufferedInputStream(s.getInputStream())
+                val output = BufferedOutputStream(s.getOutputStream())
+                val nonceBytes = ByteArray(16)
+                FRAME_RANDOM.nextBytes(nonceBytes)
+                val wsKey = Base64.getEncoder().encodeToString(nonceBytes)
+
+                val request = buildString {
+                    append("GET ").append(targetPath).append(" HTTP/1.1\r\n")
+                    append("Host: ").append(hostAddress.trim()).append(':').append(port).append("\r\n")
+                    append("Upgrade: websocket\r\n")
+                    append("Connection: Upgrade\r\n")
+                    append("Sec-WebSocket-Key: ").append(wsKey).append("\r\n")
+                    append("Sec-WebSocket-Version: 13\r\n")
+                    append("\r\n")
+                }
+                output.write(request.toByteArray(Charsets.US_ASCII))
+                output.flush()
+
+                val handshake = readHttpHead(input) ?: throw IOException("Empty upgrade response")
+                val statusLine = handshake.firstOrNull().orEmpty()
+                if (!statusLine.startsWith("HTTP/1.1 101") && !statusLine.startsWith("HTTP/1.0 101")) {
+                    println("[WatchPartySync] Guest upgrade rejected by $safeTarget: $statusLine")
+                    throw IOException("Rejected upgrade: $statusLine")
+                }
+                println("[WatchPartySync] Guest upgrade status 101 from $safeTarget")
+                val headers = parseHeaders(handshake.drop(1))
+                val expectedAccept = computeAcceptKey(wsKey)
+                val actualAccept = headers["sec-websocket-accept"]
+                if (actualAccept == null ||
+                    !MessageDigest.isEqual(
+                        actualAccept.trim().toByteArray(Charsets.US_ASCII),
+                        expectedAccept.toByteArray(Charsets.US_ASCII)
+                    )
+                ) {
+                    println("[WatchPartySync] Guest upgrade failed: invalid Sec-WebSocket-Accept from $safeTarget")
+                    throw IOException("Invalid Sec-WebSocket-Accept header")
+                }
+
+                s.soTimeout = SOCKET_READ_TIMEOUT_MS
+                val conn = WsConnection(
+                    id = "host",
+                    socket = s,
+                    input = input,
+                    output = output,
+                    isServerSide = false
+                )
+                workers = newDaemonSingleExecutor("WatchPartySync-GuestReader")
+                outbound = newDaemonSingleExecutor("WatchPartySync-GuestOutbound")
+
+                guestConnection = conn
+                workerExecutor = workers
+                outboundExecutor = outbound
+                role = Role.GUEST
+                authoritativeSeq.set(0L)
+                lastAppliedSeq.set(0L)
+                lastDriftCorrectionAtMs.set(0L)
+                resetGuestDriftState(notifyReset = false)
+                running.set(true)
+
+                workers.execute { guestReadLoop(conn) }
+                println("[WatchPartySync] Guest connected to Host WebSocket.")
+                true
+            } catch (e: Exception) {
+                try { socket?.close() } catch (_: Exception) {}
+                try { workers?.shutdownNow() } catch (_: Exception) {}
+                try { outbound?.shutdownNow() } catch (_: Exception) {}
+                guestConnection = null
+                running.set(false)
+                role = Role.NONE
+                System.err.println("[WatchPartySync] Guest connection failed: ${e.message}")
+                false
+            }
+        }
+    }
+
+    fun sendPlay(posMs: Long) {
+        if (isApplyingRemoteAction.get() || !running.get()) return
+        val safePos = maxOf(0L, posMs)
+        when (role) {
+            Role.HOST -> {
+                val seq = authoritativeSeq.incrementAndGet()
+                resetReadyGate()
+                val msg = SyncMessage(MessageType.PLAY, safePos, seq = seq, origin = ORIGIN_HOST, isPlaying = true)
+                broadcastToGuestsAsync(msg)
+            }
+            Role.GUEST -> {
+                val msg = SyncMessage(MessageType.PLAY, safePos, seq = 0L, origin = ORIGIN_GUEST, isPlaying = true)
+                sendToHostAsync(msg)
+            }
+            Role.NONE -> Unit
+        }
+    }
+
+    fun sendPause(posMs: Long) {
+        if (isApplyingRemoteAction.get() || !running.get()) return
+        val safePos = maxOf(0L, posMs)
+        when (role) {
+            Role.HOST -> {
+                val seq = authoritativeSeq.incrementAndGet()
+                resetReadyGate()
+                val msg = SyncMessage(MessageType.PAUSE, safePos, seq = seq, origin = ORIGIN_HOST, isPlaying = false)
+                broadcastToGuestsAsync(msg)
+            }
+            Role.GUEST -> {
+                resetGuestDriftState(notifyReset = true)
+                val msg = SyncMessage(MessageType.PAUSE, safePos, seq = 0L, origin = ORIGIN_GUEST, isPlaying = false)
+                sendToHostAsync(msg)
+            }
+            Role.NONE -> Unit
+        }
+    }
+
+    /**
+     * Emits a `SEEK` command. Non-final scrubber drag events (`isFinal = false`) are dropped
+     * so only thumb-release or `-10s`/`+10s` clicks propagate across the LAN.
+     */
+    fun sendSeek(posMs: Long, isFinal: Boolean = true, shouldResumeWhenReady: Boolean? = null) {
+        if (!isFinal || isApplyingRemoteAction.get() || !running.get()) return
+        val safePos = maxOf(0L, posMs)
+        val now = System.currentTimeMillis()
+        if (safePos == lastSeekSentPosMs.get() && now - lastSeekSentAtMs.get() < DUPLICATE_SEEK_WINDOW_MS) {
+            return
+        }
+        lastSeekSentPosMs.set(safePos)
+        lastSeekSentAtMs.set(now)
+
+        when (role) {
+            Role.HOST -> {
+                val seq = authoritativeSeq.incrementAndGet()
+                val resumeFlag = shouldResumeWhenReady ?: stateProvider().isPlaying
+                if (guestPeers.isNotEmpty()) {
+                    armReadyGate(seq, safePos, resumeFlag)
+                } else {
+                    resetReadyGate()
+                }
+                val msg = SyncMessage(MessageType.SEEK, safePos, seq = seq, origin = ORIGIN_HOST, isPlaying = resumeFlag)
+                broadcastToGuestsAsync(msg)
+            }
+            Role.GUEST -> {
+                resetGuestDriftState(notifyReset = true)
+                val msg = SyncMessage(
+                    MessageType.SEEK,
+                    safePos,
+                    seq = 0L,
+                    origin = ORIGIN_GUEST,
+                    isPlaying = shouldResumeWhenReady ?: stateProvider().isPlaying
+                )
+                sendToHostAsync(msg)
+            }
+            Role.NONE -> Unit
+        }
+    }
+
+    fun sendBuffering(posMs: Long) {
+        if (isApplyingRemoteAction.get() || !running.get()) return
+        val safePos = maxOf(0L, posMs)
+        when (role) {
+            Role.HOST -> {
+                val msg = SyncMessage(
+                    MessageType.BUFFERING,
+                    safePos,
+                    seq = authoritativeSeq.get(),
+                    origin = ORIGIN_HOST
+                )
+                broadcastToGuestsAsync(msg)
+            }
+            Role.GUEST -> {
+                resetGuestDriftState(notifyReset = true)
+                val msg = SyncMessage(
+                    MessageType.BUFFERING,
+                    safePos,
+                    seq = lastAppliedSeq.get(),
+                    origin = ORIGIN_GUEST
+                )
+                sendToHostAsync(msg)
+            }
+            Role.NONE -> Unit
+        }
+    }
+
+    fun sendReady(posMs: Long, seq: Long = currentSeq()) {
+        if (!running.get()) return
+        val safePos = maxOf(0L, posMs)
+        when (role) {
+            Role.HOST -> {
+                val effectiveSeq = if (seq > 0L) seq else authoritativeSeq.get()
+                synchronized(readyGateLock) {
+                    if (effectiveSeq > hostReadySeq) hostReadySeq = effectiveSeq
+                }
+                broadcastToGuestsAsync(
+                    SyncMessage(MessageType.READY, safePos, seq = effectiveSeq, origin = ORIGIN_HOST)
+                )
+                evaluateReadyGate()
+            }
+            Role.GUEST -> {
+                val effectiveSeq = if (seq > 0L) seq else lastAppliedSeq.get()
+                sendToHostAsync(
+                    SyncMessage(MessageType.READY, safePos, seq = effectiveSeq, origin = ORIGIN_GUEST)
+                )
+            }
+            Role.NONE -> Unit
+        }
+    }
+
+    /**
+     * Clears any active temporary PLL rate nudge when the user manually selects a playback speed.
+     */
+    fun notifyUserPlaybackRateChanged(newBaseRate: Float) {
+        synchronized(syncRateLock) {
+            currentNudgeMultiplier = 1.0f
+        }
+        if (role == Role.GUEST && running.get()) {
+            val safeRate = newBaseRate.coerceIn(0.5f, 2.0f)
+            println("[WatchPartySync] user speed changed -> reset nudge (${formatRate(safeRate)}x)")
+        }
+    }
+
+    /**
+     * Triggers an immediate extrapolated catch-up evaluation once the Guest renders its first
+     * frame after joining mid-movie so initial buffering lag does not stay baked in.
+     */
+    fun notifyFirstFrameRendered() {
+        if (role != Role.GUEST || !running.get()) return
+        val pendingPos: Long
+        val pendingPlaying: Boolean
+        val elapsedMs: Long
+        synchronized(syncRateLock) {
+            if (!awaitingFirstFrameCatchUp) return
+            awaitingFirstFrameCatchUp = false
+            pendingPos = pendingJoinHostPosMs
+            pendingPlaying = pendingJoinHostIsPlaying
+            elapsedMs = (monotonicNowMs() - pendingJoinReceivedMonoMs).coerceAtLeast(0L)
+        }
+        evaluateGuestDrift(
+            hostPosMs = pendingPos,
+            hostIsPlaying = pendingPlaying,
+            elapsedSinceReceiptMs = elapsedMs,
+            isJoinCatchUp = true
+        )
+    }
+
+    fun stop() {
+        synchronized(lifecycleLock) {
+            stopLocked()
+        }
+    }
+
+    override fun close() {
+        stop()
+    }
+
+    private fun stopLocked() {
+        val wasGuest = (role == Role.GUEST)
+        running.set(false)
+        role = Role.NONE
+        expectedTokenBytes = null
+        currentHostEndpoint = null
+        resetReadyGate()
+        resetGuestDriftState(notifyReset = wasGuest)
+
+        try { heartbeatTask?.cancel(true) } catch (_: Exception) {}
+        heartbeatTask = null
+
+        val ss = serverSocket
+        serverSocket = null
+        if (ss != null) {
+            try { ss.close() } catch (_: Exception) {}
+        }
+
+        val guest = guestConnection
+        guestConnection = null
+        if (guest != null) {
+            try { guest.sendCloseAndDrop(1000) } catch (_: Exception) { guest.close() }
+        }
+
+        for ((_, peer) in guestPeers) {
+            try { peer.sendCloseAndDrop(1000) } catch (_: Exception) { peer.close() }
+        }
+        guestPeers.clear()
+
+        val hb = heartbeatExecutor
+        heartbeatExecutor = null
+        hb?.shutdownNow()
+
+        val ob = outboundExecutor
+        outboundExecutor = null
+        ob?.shutdownNow()
+
+        val wk = workerExecutor
+        workerExecutor = null
+        wk?.shutdownNow()
+    }
+
+    private fun acceptLoop(ss: ServerSocket, workers: ExecutorService) {
+        while (running.get() && !ss.isClosed && !Thread.currentThread().isInterrupted) {
+            val client = try {
+                ss.accept()
+            } catch (_: IOException) {
+                if (!running.get() || ss.isClosed) break
+                continue
+            }
+
+            if (guestPeers.size >= MAX_GUEST_PEERS) {
+                println("[WatchPartySync] Host rejected peer: max peers ($MAX_GUEST_PEERS) reached")
+                try { client.close() } catch (_: Exception) {}
+                continue
+            }
+
+            try {
+                workers.execute { handleIncomingGuest(client) }
+            } catch (_: Exception) {
+                try { client.close() } catch (_: Exception) {}
+                if (!running.get()) break
+            }
+        }
+    }
+
+    private fun handleIncomingGuest(socket: Socket) {
+        var conn: WsConnection? = null
+        var disconnectReason = "closed"
+        try {
+            socket.tcpNoDelay = true
+            socket.soTimeout = HANDSHAKE_READ_TIMEOUT_MS
+            val input = BufferedInputStream(socket.getInputStream())
+            val output = BufferedOutputStream(socket.getOutputStream())
+
+            val headLines = readHttpHead(input) ?: run {
+                println("[WatchPartySync] Host rejected peer: 400 empty/oversized handshake")
+                sendSimpleHttpError(output, 400, "Bad Request")
+                socket.close()
+                return
+            }
+
+            val requestLine = headLines.firstOrNull().orEmpty()
+            val parts = requestLine.split(' ')
+            if (parts.size < 3 || !parts[0].equals("GET", ignoreCase = true)) {
+                println("[WatchPartySync] Host rejected peer: 405 method-not-allowed")
+                sendSimpleHttpError(output, 405, "Method Not Allowed")
+                socket.close()
+                return
+            }
+
+            val rawTarget = parts[1]
+            val path = rawTarget.substringBefore('?')
+            val rawQuery = if (rawTarget.contains('?')) rawTarget.substringAfter('?') else ""
+            if (path != SYNC_PATH) {
+                println("[WatchPartySync] Host rejected peer: 404 invalid-path")
+                sendSimpleHttpError(output, 404, "Not Found")
+                socket.close()
+                return
+            }
+
+            val headers = parseHeaders(headLines.drop(1))
+            val expectedToken = expectedTokenBytes
+            val providedToken = extractToken(rawQuery, headers)
+            if (expectedToken == null ||
+                providedToken.isNullOrEmpty() ||
+                !MessageDigest.isEqual(providedToken.toByteArray(Charsets.UTF_8), expectedToken)
+            ) {
+                println("[WatchPartySync] Host rejected peer: 403 invalid-or-missing-token")
+                sendSimpleHttpError(output, 403, "Forbidden")
+                socket.close()
+                return
+            }
+
+            val upgradeHeader = headers["upgrade"].orEmpty()
+            val connectionHeader = headers["connection"].orEmpty()
+            val versionHeader = headers["sec-websocket-version"].orEmpty().trim()
+            val wsKey = headers["sec-websocket-key"].orEmpty().trim()
+
+            if (!upgradeHeader.equals("websocket", ignoreCase = true) ||
+                !connectionHeader.contains("upgrade", ignoreCase = true) ||
+                versionHeader != "13" ||
+                wsKey.isEmpty()
+            ) {
+                println("[WatchPartySync] Host rejected peer: 400 invalid-websocket-headers")
+                sendSimpleHttpError(output, 400, "Bad Request")
+                socket.close()
+                return
+            }
+
+            val acceptKey = computeAcceptKey(wsKey)
+            val response = buildString {
+                append("HTTP/1.1 101 Switching Protocols\r\n")
+                append("Upgrade: websocket\r\n")
+                append("Connection: Upgrade\r\n")
+                append("Sec-WebSocket-Accept: ").append(acceptKey).append("\r\n")
+                append("\r\n")
+            }
+            output.write(response.toByteArray(Charsets.US_ASCII))
+            output.flush()
+
+            socket.soTimeout = SOCKET_READ_TIMEOUT_MS
+            val peerId = "guest-${peerCounter.incrementAndGet()}"
+            val created = WsConnection(peerId, socket, input, output, isServerSide = true)
+            conn = created
+            guestPeers[peerId] = created
+            val countAfterJoin = guestPeers.size
+            println("[WatchPartySync] Host accepted peer=$peerId (101) connected=$countAfterJoin")
+            listener.onPeerCountChanged(countAfterJoin)
+
+            // Send immediate live state snapshot so the Guest starts synced.
+            val snap = stateProvider()
+            val joinMsg = SyncMessage(
+                type = MessageType.JOIN_STATE,
+                posMs = maxOf(0L, snap.posMs),
+                seq = authoritativeSeq.get(),
+                origin = ORIGIN_HOST,
+                isPlaying = snap.isPlaying
+            )
+            created.sendText(encodeMessage(joinMsg))
+
+            hostPeerReadLoop(created)
+        } catch (_: InterruptedException) {
+            disconnectReason = "interrupted"
+            Thread.currentThread().interrupt()
+        } catch (e: Exception) {
+            disconnectReason = e.javaClass.simpleName
+        } finally {
+            if (conn != null) {
+                guestPeers.remove(conn.id)
+                conn.close()
+                val remaining = guestPeers.size
+                println("[WatchPartySync] Host peer disconnected peer=${conn.id} reason=$disconnectReason connected=$remaining")
+                listener.onPeerCountChanged(remaining)
+                evaluateReadyGate()
+            } else {
+                try { socket.close() } catch (_: Exception) {}
+            }
+        }
+    }
+
+    private fun hostPeerReadLoop(peer: WsConnection) {
+        var timeoutCount = 0
+        while (running.get() && !peer.closed.get() && !Thread.currentThread().isInterrupted) {
+            val frame = try {
+                peer.readFrame()
+            } catch (_: SocketTimeoutException) {
+                timeoutCount++
+                if (timeoutCount >= MAX_READ_TIMEOUTS) break
+                if (!peer.sendPing()) break
+                continue
+            } catch (_: IOException) {
+                break
+            } ?: break
+
+            timeoutCount = 0
+            val (opcode, payload) = frame
+            when (opcode) {
+                OPCODE_TEXT -> {
+                    val decoded = decodeMessage(String(payload, Charsets.UTF_8)) ?: continue
+                    handleHostIncomingMessage(peer, decoded)
+                }
+                OPCODE_PING -> peer.sendPong(payload)
+                OPCODE_PONG -> Unit
+                OPCODE_CLOSE -> {
+                    peer.sendCloseAndDrop(1000)
+                    break
+                }
+                else -> {
+                    peer.sendCloseAndDrop(1003)
+                    break
+                }
+            }
+        }
+    }
+
+    private fun guestReadLoop(conn: WsConnection) {
+        var disconnectReason = "Closed"
+        var timeoutCount = 0
+        try {
+            while (running.get() && !conn.closed.get() && !Thread.currentThread().isInterrupted) {
+                val frame = try {
+                    conn.readFrame()
+                } catch (_: SocketTimeoutException) {
+                    timeoutCount++
+                    if (timeoutCount >= MAX_READ_TIMEOUTS) {
+                        disconnectReason = "Timed out waiting for Host"
+                        break
+                    }
+                    if (!conn.sendPing()) {
+                        disconnectReason = "Host unreachable"
+                        break
+                    }
+                    continue
+                } catch (e: IOException) {
+                    disconnectReason = e.message ?: "Connection lost"
+                    break
+                }
+                if (frame == null) {
+                    disconnectReason = "Host closed connection"
+                    break
+                }
+
+                timeoutCount = 0
+                val (opcode, payload) = frame
+                when (opcode) {
+                    OPCODE_TEXT -> {
+                        val decoded = decodeMessage(String(payload, Charsets.UTF_8)) ?: continue
+                        handleGuestIncomingMessage(decoded)
+                    }
+                    OPCODE_PING -> conn.sendPong(payload)
+                    OPCODE_PONG -> Unit
+                    OPCODE_CLOSE -> {
+                        conn.sendCloseAndDrop(1000)
+                        disconnectReason = "Host ended session"
+                        break
+                    }
+                    else -> {
+                        conn.sendCloseAndDrop(1003)
+                        disconnectReason = "Unsupported WebSocket opcode"
+                        break
+                    }
+                }
+            }
+        } finally {
+            conn.close()
+            if (guestConnection === conn) {
+                guestConnection = null
+            }
+            if (running.compareAndSet(true, false)) {
+                synchronized(lifecycleLock) {
+                    role = Role.NONE
+                    outboundExecutor?.shutdownNow()
+                    outboundExecutor = null
+                    workerExecutor?.shutdown()
+                    workerExecutor = null
+                }
+                println("[WatchPartySync] Guest disconnected reason=$disconnectReason")
+                listener.onDisconnected(disconnectReason)
+            }
+        }
+    }
+
+    private fun handleHostIncomingMessage(peer: WsConnection, msg: SyncMessage) {
+        val safePos = maxOf(0L, msg.posMs)
+        when (msg.type) {
+            MessageType.PLAY -> {
+                val canonicalSeq = authoritativeSeq.incrementAndGet()
+                resetReadyGate()
+                val canonical = SyncMessage(
+                    type = MessageType.PLAY,
+                    posMs = safePos,
+                    seq = canonicalSeq,
+                    origin = ORIGIN_GUEST,
+                    isPlaying = true
+                )
+                broadcastToGuestsAsync(canonical)
+                runApplyingRemoteAction { listener.onRemotePlay(safePos, canonicalSeq, ORIGIN_GUEST) }
+            }
+            MessageType.PAUSE -> {
+                val canonicalSeq = authoritativeSeq.incrementAndGet()
+                resetReadyGate()
+                val canonical = SyncMessage(
+                    type = MessageType.PAUSE,
+                    posMs = safePos,
+                    seq = canonicalSeq,
+                    origin = ORIGIN_GUEST,
+                    isPlaying = false
+                )
+                broadcastToGuestsAsync(canonical)
+                runApplyingRemoteAction { listener.onRemotePause(safePos, canonicalSeq, ORIGIN_GUEST) }
+            }
+            MessageType.SEEK -> {
+                val canonicalSeq = authoritativeSeq.incrementAndGet()
+                val resumeFlag = msg.isPlaying ?: stateProvider().isPlaying
+                armReadyGate(canonicalSeq, safePos, resumeFlag)
+                val canonical = SyncMessage(
+                    type = MessageType.SEEK,
+                    posMs = safePos,
+                    seq = canonicalSeq,
+                    origin = ORIGIN_GUEST,
+                    isPlaying = resumeFlag
+                )
+                broadcastToGuestsAsync(canonical)
+                runApplyingRemoteAction { listener.onRemoteSeek(safePos, canonicalSeq, ORIGIN_GUEST) }
+            }
+            MessageType.BUFFERING -> {
+                val canonical = msg.copy(posMs = safePos, origin = ORIGIN_GUEST)
+                broadcastToGuestsAsync(canonical)
+                runApplyingRemoteAction { listener.onRemoteBuffering(safePos, msg.seq, ORIGIN_GUEST) }
+            }
+            MessageType.READY -> {
+                if (msg.seq > peer.lastReadySeq) {
+                    peer.lastReadySeq = msg.seq
+                }
+                val canonical = msg.copy(posMs = safePos, origin = ORIGIN_GUEST)
+                broadcastToGuestsAsync(canonical)
+                runApplyingRemoteAction { listener.onRemoteReady(safePos, msg.seq, ORIGIN_GUEST) }
+                evaluateReadyGate()
+            }
+            MessageType.HEARTBEAT -> {
+                // Guest RTT echo probe: reply directly to sender with live Host position and echoed monotonic token.
+                if (msg.clientEchoTs > 0L) {
+                    val snap = stateProvider()
+                    val reply = SyncMessage(
+                        type = MessageType.HEARTBEAT,
+                        posMs = maxOf(0L, snap.posMs),
+                        seq = authoritativeSeq.get(),
+                        origin = ORIGIN_HOST,
+                        isPlaying = snap.isPlaying,
+                        clientEchoTs = msg.clientEchoTs
+                    )
+                    val encoded = encodeMessage(reply)
+                    outboundExecutor?.let { ex ->
+                        try {
+                            ex.execute { peer.sendText(encoded) }
+                        } catch (_: Exception) {}
+                    }
+                }
+            }
+            MessageType.JOIN_STATE -> Unit
+        }
+    }
+
+    private fun handleGuestIncomingMessage(msg: SyncMessage) {
+        val safePos = maxOf(0L, msg.posMs)
+        val origin = msg.origin.ifBlank { ORIGIN_HOST }
+        val nowMono = monotonicNowMs()
+
+        when (msg.type) {
+            MessageType.JOIN_STATE -> {
+                if (msg.seq > 0L) lastAppliedSeq.set(msg.seq)
+                val hostPlaying = msg.isPlaying ?: false
+                synchronized(syncRateLock) {
+                    pendingJoinHostPosMs = safePos
+                    pendingJoinHostIsPlaying = hostPlaying
+                    pendingJoinReceivedMonoMs = nowMono
+                    awaitingFirstFrameCatchUp = true
+                    currentNudgeMultiplier = 1.0f
+                }
+                sendGuestRttProbeIfDue(nowMono, force = true)
+                runApplyingRemoteAction {
+                    listener.onJoinState(safePos, hostPlaying, msg.seq)
+                }
+            }
+            MessageType.PLAY -> {
+                if (!acceptGuestSeq(msg.seq)) return
+                resetGuestDriftState(notifyReset = true)
+                runApplyingRemoteAction { listener.onRemotePlay(safePos, msg.seq, origin) }
+            }
+            MessageType.PAUSE -> {
+                if (!acceptGuestSeq(msg.seq)) return
+                resetGuestDriftState(notifyReset = true)
+                runApplyingRemoteAction { listener.onRemotePause(safePos, msg.seq, origin) }
+            }
+            MessageType.SEEK -> {
+                if (!acceptGuestSeq(msg.seq)) return
+                resetGuestDriftState(notifyReset = true)
+                runApplyingRemoteAction { listener.onRemoteSeek(safePos, msg.seq, origin) }
+            }
+            MessageType.BUFFERING -> {
+                resetGuestDriftState(notifyReset = true)
+                runApplyingRemoteAction { listener.onRemoteBuffering(safePos, msg.seq, origin) }
+            }
+            MessageType.READY -> {
+                runApplyingRemoteAction { listener.onRemoteReady(safePos, msg.seq, origin) }
+            }
+            MessageType.HEARTBEAT -> {
+                if (msg.seq > lastAppliedSeq.get()) {
+                    lastAppliedSeq.set(msg.seq)
+                }
+                if (msg.clientEchoTs > 0L) {
+                    val sampleRtt = (nowMono - msg.clientEchoTs).coerceIn(0L, MAX_RTT_SAMPLE_MS)
+                    synchronized(syncRateLock) {
+                        rttEstimateMs = if (rttEstimateMs <= 0.0) {
+                            sampleRtt.toDouble()
+                        } else {
+                            (rttEstimateMs * 0.7) + (sampleRtt * 0.3)
+                        }
+                    }
+                } else {
+                    sendGuestRttProbeIfDue(nowMono, force = false)
+                }
+
+                val hostIsPlaying = msg.isPlaying ?: stateProvider().isPlaying
+                val isJoinPending = synchronized(syncRateLock) {
+                    if (awaitingFirstFrameCatchUp) {
+                        pendingJoinHostPosMs = safePos
+                        pendingJoinHostIsPlaying = hostIsPlaying
+                        pendingJoinReceivedMonoMs = nowMono
+                        true
+                    } else {
+                        false
+                    }
+                }
+                if (isJoinPending && stateProvider().isFrameReady) {
+                    synchronized(syncRateLock) { awaitingFirstFrameCatchUp = false }
+                    evaluateGuestDrift(safePos, hostIsPlaying, elapsedSinceReceiptMs = 0L, isJoinCatchUp = true)
+                } else if (!isJoinPending) {
+                    evaluateGuestDrift(safePos, hostIsPlaying, elapsedSinceReceiptMs = 0L, isJoinCatchUp = false)
+                }
+            }
+        }
+    }
+
+    private fun sendGuestRttProbeIfDue(nowMonoMs: Long, force: Boolean) {
+        val shouldSend = synchronized(syncRateLock) {
+            if (!force && nowMonoMs - lastRttProbeSentMonoMs < RTT_PROBE_INTERVAL_MS) {
+                false
+            } else {
+                lastRttProbeSentMonoMs = nowMonoMs
+                true
+            }
+        }
+        if (!shouldSend) return
+        val local = stateProvider()
+        sendToHostAsync(
+            SyncMessage(
+                type = MessageType.HEARTBEAT,
+                posMs = maxOf(0L, local.posMs),
+                seq = lastAppliedSeq.get(),
+                origin = ORIGIN_GUEST,
+                isPlaying = local.isPlaying,
+                clientEchoTs = nowMonoMs
+            )
+        )
+    }
+
+    private fun evaluateGuestDrift(
+        hostPosMs: Long,
+        hostIsPlaying: Boolean,
+        elapsedSinceReceiptMs: Long,
+        isJoinCatchUp: Boolean
+    ) {
+        val local = stateProvider()
+        val baseRate = local.baseRate.coerceIn(0.5f, 2.0f)
+
+        // Never nudge while paused, buffering, scrubbing, or before the first video frame renders.
+        if (!hostIsPlaying || !local.isPlaying || !local.isFrameReady || local.isBuffering || local.isScrubbing) {
+            resetGuestDriftState(notifyReset = true, explicitBaseRate = baseRate)
+            return
+        }
+
+        val halfRttMs = synchronized(syncRateLock) { (rttEstimateMs / 2.0).toLong().coerceIn(0L, 500L) }
+        val expectedHostPos = hostPosMs + elapsedSinceReceiptMs + halfRttMs
+        val signedDriftMs = expectedHostPos - local.posMs // > 0 means Guest is behind Host
+        val absDriftMs = kotlin.math.abs(signedDriftMs)
+        val driftTag = if (signedDriftMs >= 0L) "+${signedDriftMs}ms" else "${signedDriftMs}ms"
+        val hardSeekThreshold = maxOf(driftToleranceMs, NUDGE_MAX_DRIFT_MS)
+
+        // Tier 2: Hard seek for large drifts or delayed mid-movie joins.
+        if (absDriftMs > hardSeekThreshold) {
+            resetGuestDriftState(notifyReset = true, explicitBaseRate = baseRate)
+            val now = System.currentTimeMillis()
+            if (isJoinCatchUp || now - lastDriftCorrectionAtMs.get() >= DRIFT_CORRECTION_COOLDOWN_MS) {
+                lastDriftCorrectionAtMs.set(now)
+                println("[WatchPartySync] drift=$driftTag -> hard-seek${if (isJoinCatchUp) " (join-catchup)" else ""}")
+                runApplyingRemoteAction {
+                    listener.onDriftCorrection(expectedHostPos, hostIsPlaying, absDriftMs)
+                }
+            }
+            return
+        }
+
+        // Deadzone / Lock-in (<= 120 ms): restore baseRate and stop nudging.
+        if (absDriftMs <= LOCK_IN_DEADZONE_MS) {
+            val shouldLog = synchronized(syncRateLock) {
+                if (currentNudgeMultiplier != 1.0f) {
+                    currentNudgeMultiplier = 1.0f
+                    true
+                } else {
+                    false
+                }
+            }
+            if (shouldLog) {
+                println("[WatchPartySync] drift=$driftTag -> locked ${formatRate(baseRate)}x")
+                runApplyingRemoteAction {
+                    listener.onAdjustPlaybackRate(baseRate)
+                }
+            }
+            return
+        }
+
+        // Hysteresis band (120..200 ms): hold current state to avoid oscillating around the threshold.
+        val targetMultiplier: Float = synchronized(syncRateLock) {
+            if (absDriftMs < NUDGE_ENGAGE_MS) {
+                if (currentNudgeMultiplier == 1.0f) null else currentNudgeMultiplier
+            } else {
+                val magnitude = if (absDriftMs >= NUDGE_STRONG_MS) NUDGE_STRONG_DELTA else NUDGE_GENTLE_DELTA
+                if (signedDriftMs > 0L) 1.0f + magnitude else 1.0f - magnitude
+            }
+        } ?: return
+
+        val changed = synchronized(syncRateLock) {
+            if (targetMultiplier != currentNudgeMultiplier) {
+                currentNudgeMultiplier = targetMultiplier
+                true
+            } else {
+                false
+            }
+        }
+        if (changed) {
+            val targetRate = (baseRate * targetMultiplier).coerceIn(0.5f, 2.0f)
+            println("[WatchPartySync] drift=$driftTag -> nudge ${formatRate(targetRate)}x")
+            runApplyingRemoteAction {
+                listener.onAdjustPlaybackRate(targetRate)
+            }
+        }
+    }
+
+    private fun resetGuestDriftState(notifyReset: Boolean, explicitBaseRate: Float? = null) {
+        val wasNudging = synchronized(syncRateLock) {
+            val active = currentNudgeMultiplier != 1.0f
+            currentNudgeMultiplier = 1.0f
+            active
+        }
+        if (notifyReset && wasNudging) {
+            val baseRate = (explicitBaseRate ?: stateProvider().baseRate).coerceIn(0.5f, 2.0f)
+            runApplyingRemoteAction {
+                listener.onAdjustPlaybackRate(baseRate)
+            }
+        }
+    }
+
+    private fun acceptGuestSeq(incomingSeq: Long): Boolean {
+        if (incomingSeq <= 0L) return true
+        while (true) {
+            val current = lastAppliedSeq.get()
+            if (incomingSeq <= current) return false
+            if (lastAppliedSeq.compareAndSet(current, incomingSeq)) return true
+        }
+    }
+
+    private fun armReadyGate(seq: Long, posMs: Long, shouldResume: Boolean) {
+        synchronized(readyGateLock) {
+            pendingReadySeq = seq
+            pendingReadyPosMs = posMs
+            pendingReadyShouldResume = shouldResume
+            pendingReadyDeadlineMs = System.currentTimeMillis() + READY_GATE_TIMEOUT_MS
+        }
+    }
+
+    private fun resetReadyGate() {
+        synchronized(readyGateLock) {
+            pendingReadySeq = -1L
+            pendingReadyShouldResume = false
+            pendingReadyDeadlineMs = 0L
+        }
+    }
+
+    private fun evaluateReadyGate() {
+        var resumePosMs = -1L
+        var resumeSeq = -1L
+        synchronized(readyGateLock) {
+            if (pendingReadySeq <= 0L || !pendingReadyShouldResume) return
+            // Never hold Host paused or emit a delayed jump when zero Guests are connected.
+            if (guestPeers.isEmpty()) {
+                pendingReadySeq = -1L
+                pendingReadyShouldResume = false
+                pendingReadyDeadlineMs = 0L
+                return
+            }
+            val targetSeq = pendingReadySeq
+            val timedOut = System.currentTimeMillis() >= pendingReadyDeadlineMs
+            val hostOk = hostReadySeq >= targetSeq
+            val guestsOk = guestPeers.values.all { it.closed.get() || it.lastReadySeq >= targetSeq }
+            if ((hostOk && guestsOk) || timedOut) {
+                resumePosMs = pendingReadyPosMs
+                resumeSeq = authoritativeSeq.incrementAndGet()
+                pendingReadySeq = -1L
+                pendingReadyShouldResume = false
+                pendingReadyDeadlineMs = 0L
+            }
+        }
+        if (resumeSeq > 0L) {
+            val playMsg = SyncMessage(
+                type = MessageType.PLAY,
+                posMs = resumePosMs,
+                seq = resumeSeq,
+                origin = ORIGIN_HOST,
+                isPlaying = true
+            )
+            broadcastToGuestsAsync(playMsg)
+            runApplyingRemoteAction { listener.onRemotePlay(resumePosMs, resumeSeq, ORIGIN_HOST) }
+        }
+    }
+
+    private fun onHostHeartbeatTick() {
+        if (!running.get() || role != Role.HOST) return
+        evaluateReadyGate()
+        if (guestPeers.isEmpty()) return
+        val snap = stateProvider()
+        val hb = SyncMessage(
+            type = MessageType.HEARTBEAT,
+            posMs = maxOf(0L, snap.posMs),
+            seq = authoritativeSeq.get(),
+            origin = ORIGIN_HOST,
+            isPlaying = snap.isPlaying
+        )
+        broadcastToGuestsAsync(hb)
+    }
+
+    private fun broadcastToGuestsAsync(msg: SyncMessage) {
+        val executor = outboundExecutor ?: return
+        if (!running.get() || guestPeers.isEmpty()) return
+        val encoded = encodeMessage(msg)
+        try {
+            executor.execute {
+                for ((id, peer) in guestPeers) {
+                    if (!peer.sendText(encoded)) {
+                        guestPeers.remove(id)
+                        peer.close()
+                        listener.onPeerCountChanged(guestPeers.size)
+                    }
+                }
+            }
+        } catch (_: Exception) {
+            // Executor shutting down.
+        }
+    }
+
+    private fun sendToHostAsync(msg: SyncMessage) {
+        val executor = outboundExecutor ?: return
+        val conn = guestConnection ?: return
+        if (!running.get() || conn.closed.get()) return
+        val encoded = encodeMessage(msg)
+        try {
+            executor.execute {
+                if (!conn.sendText(encoded)) {
+                    conn.close()
+                }
+            }
+        } catch (_: Exception) {
+            // Executor shutting down.
+        }
+    }
+
+    private fun extractToken(rawQuery: String, headers: Map<String, String>): String? {
+        if (rawQuery.isNotEmpty()) {
+            for (pair in rawQuery.split('&')) {
+                if (pair.isEmpty()) continue
+                val idx = pair.indexOf('=')
+                if (idx <= 0) continue
+                val key = runCatching { URLDecoder.decode(pair.substring(0, idx), "UTF-8") }.getOrNull()
+                if (key == "token") {
+                    return runCatching { URLDecoder.decode(pair.substring(idx + 1), "UTF-8") }.getOrNull()
+                }
+            }
+        }
+        headers["x-watchparty-token"]?.trim()?.takeIf { it.isNotEmpty() }?.let { return it }
+        val auth = headers["authorization"]?.trim().orEmpty()
+        if (auth.startsWith("Bearer ", ignoreCase = true)) {
+            return auth.substring(7).trim().takeIf { it.isNotEmpty() }
+        }
+        return null
+    }
+
+    private fun readHttpHead(input: InputStream): List<String>? {
+        val buf = ByteArrayOutputStream(512)
+        var matched = 0
+        while (buf.size() < MAX_HTTP_HEADER_BYTES) {
+            val b = input.read()
+            if (b == -1) return null
+            buf.write(b)
+            matched = when {
+                matched == 0 && b == '\r'.code -> 1
+                matched == 1 && b == '\n'.code -> 2
+                matched == 2 && b == '\r'.code -> 3
+                matched == 3 && b == '\n'.code -> 4
+                b == '\r'.code -> 1
+                else -> 0
+            }
+            if (matched == 4) {
+                val raw = buf.toString(Charsets.ISO_8859_1.name())
+                val lines = raw.split("\r\n").filter { it.isNotEmpty() }
+                if (lines.isEmpty() || lines.size > MAX_HTTP_HEADER_LINES) return null
+                return lines
+            }
+        }
+        return null
+    }
+
+    private fun parseHeaders(lines: List<String>): Map<String, String> {
+        val map = LinkedHashMap<String, String>(lines.size)
+        for (line in lines) {
+            val idx = line.indexOf(':')
+            if (idx <= 0) continue
+            val name = line.substring(0, idx).trim().lowercase()
+            val value = line.substring(idx + 1).trim()
+            map[name] = value
+        }
+        return map
+    }
+
+    private fun sendSimpleHttpError(output: OutputStream, status: Int, reason: String) {
+        try {
+            val resp = "HTTP/1.1 $status $reason\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+            output.write(resp.toByteArray(Charsets.US_ASCII))
+            output.flush()
+        } catch (_: IOException) {
+        }
+    }
+
+    private fun computeAcceptKey(wsKey: String): String {
+        val digest = MessageDigest.getInstance("SHA-1")
+        val combined = (wsKey + WS_MAGIC_GUID).toByteArray(Charsets.US_ASCII)
+        return Base64.getEncoder().encodeToString(digest.digest(combined))
+    }
+
+    private fun newDaemonCachedPool(prefix: String): ExecutorService {
+        val counter = AtomicLong(0L)
+        return Executors.newCachedThreadPool { runnable ->
+            Thread(runnable, "$prefix-${counter.incrementAndGet()}").apply { isDaemon = true }
+        }
+    }
+
+    private fun newDaemonSingleExecutor(name: String): ExecutorService {
+        return Executors.newSingleThreadExecutor { runnable ->
+            Thread(runnable, name).apply { isDaemon = true }
+        }
+    }
+
+    private fun newDaemonScheduledExecutor(name: String): ScheduledExecutorService {
+        return Executors.newSingleThreadScheduledExecutor { runnable ->
+            Thread(runnable, name).apply { isDaemon = true }
+        }
+    }
+
+    companion object {
+        const val SYNC_PATH = "/sync"
+        const val ORIGIN_HOST = "host"
+        const val ORIGIN_GUEST = "guest"
+        const val DEFAULT_DRIFT_TOLERANCE_MS = 2_500L
+        const val DEFAULT_HARD_SEEK_DRIFT_MS = 2_500L
+        const val DEFAULT_HEARTBEAT_INTERVAL_MS = 1_000L
+
+        const val LOCK_IN_DEADZONE_MS = 120L
+        const val NUDGE_ENGAGE_MS = 200L
+        const val NUDGE_STRONG_MS = 700L
+        const val NUDGE_MAX_DRIFT_MS = 2_500L
+        const val NUDGE_GENTLE_DELTA = 0.04f
+        const val NUDGE_STRONG_DELTA = 0.08f
+
+        private const val WS_MAGIC_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+        private const val OPCODE_TEXT = 0x1
+        private const val OPCODE_CLOSE = 0x8
+        private const val OPCODE_PING = 0x9
+        private const val OPCODE_PONG = 0xA
+
+        private const val MAX_GUEST_PEERS = 8
+        private const val MAX_FRAME_BYTES = 16 * 1024
+        private const val MAX_CONTROL_PAYLOAD_BYTES = 125
+        private const val MAX_HTTP_HEADER_BYTES = 8 * 1024
+        private const val MAX_HTTP_HEADER_LINES = 64
+        private const val CONNECT_TIMEOUT_MS = 5_000
+        private const val HANDSHAKE_READ_TIMEOUT_MS = 5_000
+        private const val SOCKET_READ_TIMEOUT_MS = 10_000
+        private const val MAX_READ_TIMEOUTS = 3
+        private const val READY_GATE_TIMEOUT_MS = 8_000L
+        private const val DRIFT_CORRECTION_COOLDOWN_MS = 2_500L
+        private const val DUPLICATE_SEEK_WINDOW_MS = 120L
+        private const val RTT_PROBE_INTERVAL_MS = 2_500L
+        private const val MAX_RTT_SAMPLE_MS = 1_000L
+
+        private val EMPTY_BYTES = ByteArray(0)
+        private val FRAME_RANDOM = SecureRandom()
+
+        private fun monotonicNowMs(): Long = System.nanoTime() / 1_000_000L
+
+        private fun formatRate(rate: Float): String = String.format(java.util.Locale.US, "%.2f", rate)
+
+        private fun readFully(input: InputStream, target: ByteArray): Boolean {
+            var offset = 0
+            while (offset < target.size) {
+                val read = input.read(target, offset, target.size - offset)
+                if (read == -1) return false
+                offset += read
+            }
+            return true
+        }
+
+        internal fun encodeMessage(msg: SyncMessage): String {
+            return buildString(160) {
+                append("{\"type\":\"")
+                append(msg.type.name)
+                append("\",\"posMs\":")
+                append(msg.posMs)
+                if (msg.seq > 0L) {
+                    append(",\"seq\":")
+                    append(msg.seq)
+                }
+                if (msg.origin.isNotEmpty()) {
+                    append(",\"origin\":\"")
+                    append(escapeJson(msg.origin))
+                    append('"')
+                }
+                if (msg.isPlaying != null) {
+                    append(",\"isPlaying\":")
+                    append(msg.isPlaying)
+                }
+                append(",\"ts\":")
+                append(msg.ts)
+                if (msg.clientEchoTs > 0L) {
+                    append(",\"clientEchoTs\":")
+                    append(msg.clientEchoTs)
+                }
+                append('}')
+            }
+        }
+
+        internal fun decodeMessage(raw: String): SyncMessage? {
+            val trimmed = raw.trim()
+            if (trimmed.length < 2 || !trimmed.startsWith('{') || !trimmed.endsWith('}')) return null
+            val fields = parseFlatJsonObject(trimmed) ?: return null
+            val typeStr = fields["type"] as? String ?: return null
+            val type = runCatching { MessageType.valueOf(typeStr.uppercase()) }.getOrNull() ?: return null
+            val posMs = (fields["posMs"] as? Number)?.toLong() ?: 0L
+            val seq = (fields["seq"] as? Number)?.toLong() ?: 0L
+            val origin = (fields["origin"] as? String).orEmpty()
+            val isPlaying = fields["isPlaying"] as? Boolean
+            val ts = (fields["ts"] as? Number)?.toLong() ?: System.currentTimeMillis()
+            val clientEchoTs = (fields["clientEchoTs"] as? Number)?.toLong() ?: 0L
+            return SyncMessage(type, posMs, seq, origin, isPlaying, ts, clientEchoTs)
+        }
+
+        private fun escapeJson(value: String): String {
+            val sb = StringBuilder(value.length + 8)
+            for (ch in value) {
+                when (ch) {
+                    '\\' -> sb.append("\\\\")
+                    '"' -> sb.append("\\\"")
+                    '\n' -> sb.append("\\n")
+                    '\r' -> sb.append("\\r")
+                    '\t' -> sb.append("\\t")
+                    else -> if (ch.code < 0x20) {
+                        sb.append("\\u").append(ch.code.toString(16).padStart(4, '0'))
+                    } else {
+                        sb.append(ch)
+                    }
+                }
+            }
+            return sb.toString()
+        }
+
+        private fun parseFlatJsonObject(json: String): Map<String, Any>? {
+            val map = LinkedHashMap<String, Any>(8)
+            var idx = 1 // skip '{'
+            val len = json.length - 1 // exclude trailing '}'
+
+            fun skipWs() {
+                while (idx < len && json[idx].isWhitespace()) idx++
+            }
+
+            fun parseString(): String? {
+                if (idx >= len || json[idx] != '"') return null
+                idx++
+                val sb = StringBuilder()
+                while (idx < len) {
+                    val ch = json[idx++]
+                    when (ch) {
+                        '"' -> return sb.toString()
+                        '\\' -> {
+                            if (idx >= len) return null
+                            when (val esc = json[idx++]) {
+                                '"', '\\', '/' -> sb.append(esc)
+                                'b' -> sb.append('\b')
+                                'f' -> sb.append('\u000C')
+                                'n' -> sb.append('\n')
+                                'r' -> sb.append('\r')
+                                't' -> sb.append('\t')
+                                'u' -> {
+                                    if (idx + 4 > len) return null
+                                    val hex = json.substring(idx, idx + 4)
+                                    val code = hex.toIntOrNull(16) ?: return null
+                                    sb.append(code.toChar())
+                                    idx += 4
+                                }
+                                else -> return null
+                            }
+                        }
+                        else -> sb.append(ch)
+                    }
+                }
+                return null
+            }
+
+            while (true) {
+                skipWs()
+                if (idx >= len) break
+                val key = parseString() ?: return null
+                skipWs()
+                if (idx >= len || json[idx++] != ':') return null
+                skipWs()
+                if (idx >= len) return null
+
+                val value: Any = when (json[idx]) {
+                    '"' -> parseString() ?: return null
+                    't' -> {
+                        if (json.startsWith("true", idx)) {
+                            idx += 4
+                            true
+                        } else return null
+                    }
+                    'f' -> {
+                        if (json.startsWith("false", idx)) {
+                            idx += 5
+                            false
+                        } else return null
+                    }
+                    'n' -> {
+                        if (json.startsWith("null", idx)) {
+                            idx += 4
+                            ""
+                        } else return null
+                    }
+                    '-', in '0'..'9' -> {
+                        val start = idx
+                        if (json[idx] == '-') idx++
+                        while (idx < len && json[idx] in '0'..'9') idx++
+                        val token = json.substring(start, idx)
+                        token.toLongOrNull() ?: return null
+                    }
+                    else -> return null
+                }
+
+                map[key] = value
+                skipWs()
+                if (idx >= len) break
+                if (json[idx] == ',') {
+                    idx++
+                    continue
+                }
+                return null
+            }
+            return map
+        }
+    }
+}

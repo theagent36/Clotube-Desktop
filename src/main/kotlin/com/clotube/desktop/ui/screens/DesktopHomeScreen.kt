@@ -84,6 +84,7 @@ import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
@@ -92,11 +93,14 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.Popup
 import androidx.compose.ui.window.PopupProperties
 import androidx.compose.ui.zIndex
+import java.net.URI
 import kotlin.math.abs
 import kotlin.math.roundToInt
+import com.clotube.desktop.media.WatchPartySyncController
 import com.clotube.desktop.data.ContinueWatchingDisplayData
 import com.clotube.desktop.data.DesktopAppSettings
 import com.clotube.desktop.data.DesktopContinueWatchingItem
@@ -164,7 +168,15 @@ enum class DesktopNavSection(val label: String, val icon: ImageVector) {
     }
 }
 
+private data class GuestWatchPartySession(
+    val streamUrl: String,
+    val syncUrl: String,
+    val sessionToken: String,
+    val title: String = "Watch Party Stream"
+)
+
 private sealed interface DesktopActiveView {
+    data class GuestWatchParty(val session: GuestWatchPartySession) : DesktopActiveView
     data class Series(val series: DesktopMediaItem, val episodeId: String?) : DesktopActiveView
     data class Movie(val movie: DesktopMediaItem) : DesktopActiveView
     data class Library(val section: DesktopNavSection) : DesktopActiveView
@@ -281,6 +293,8 @@ fun DesktopHomeScreen(
 
     var selectedSeriesForDetail by remember { mutableStateOf<DesktopMediaItem?>(null) }
     var selectedMovieForPlayer by remember { mutableStateOf<DesktopMediaItem?>(null) }
+    var activeGuestWatchPartySession by remember { mutableStateOf<GuestWatchPartySession?>(null) }
+    var showJoinWatchPartyDialog by remember { mutableStateOf(false) }
     var pipSession by remember { mutableStateOf<MoviePipSession?>(null) }
     var expandedPlayerSession by remember { mutableStateOf<MoviePipSession?>(null) }
     val activeMoviePlayerHolder = remember { ActiveMoviePlayerHolder() }
@@ -483,14 +497,16 @@ fun DesktopHomeScreen(
         DesktopGlobalSearchEngine.clearCache()
     }
 
-    LaunchedEffect(selectedMovieForPlayer, selectedSeriesForDetail, effectiveFullscreen) {
-        if (selectedMovieForPlayer != null || selectedSeriesForDetail != null || effectiveFullscreen) {
+    LaunchedEffect(selectedMovieForPlayer, selectedSeriesForDetail, activeGuestWatchPartySession, effectiveFullscreen) {
+        if (selectedMovieForPlayer != null || selectedSeriesForDetail != null || activeGuestWatchPartySession != null || effectiveFullscreen) {
             isSidebarOpen = false
         }
     }
 
     val handleSignOut: () -> Unit = {
         releaseAllPipSessionsOnExit()
+        activeGuestWatchPartySession = null
+        showJoinWatchPartyDialog = false
         searchQuery = ""
         isSearchFieldFocused = false
         isSearchOverlayOpen = false
@@ -525,7 +541,8 @@ fun DesktopHomeScreen(
         } else if (selectedMovieForPlayer != null || selectedSeriesForDetail != null) {
             minimizeActiveMovieToPip()
         }
-        val wasInMedia = selectedMovieForPlayer != null || selectedSeriesForDetail != null
+        val wasInMedia = selectedMovieForPlayer != null || selectedSeriesForDetail != null || activeGuestWatchPartySession != null
+        activeGuestWatchPartySession = null
         selectedSeriesForDetail = entry.seriesDetail
         selectedMovieForPlayer = entry.moviePlayer
         activeTitleDetailResult = entry.titleDetailResult
@@ -602,7 +619,12 @@ fun DesktopHomeScreen(
     }
 
     val openDiscoverAndFocusSearch: (Boolean) -> Unit = { requestFocus ->
-        if (selectedMovieForPlayer != null || selectedSeriesForDetail != null) {
+        if (activeGuestWatchPartySession != null) {
+            activeGuestWatchPartySession = null
+            if (effectiveFullscreen) {
+                onToggleFullscreen()
+            }
+        } else if (selectedMovieForPlayer != null || selectedSeriesForDetail != null) {
             minimizeActiveMovieToPip()
             if (effectiveFullscreen) {
                 onToggleFullscreen()
@@ -610,7 +632,8 @@ fun DesktopHomeScreen(
         }
         val needsNavigation = currentSection != DesktopNavSection.DISCOVER ||
             selectedSeriesForDetail != null ||
-            selectedMovieForPlayer != null
+            selectedMovieForPlayer != null ||
+            activeGuestWatchPartySession != null
         if (needsNavigation) {
             posterTransitionState.clear()
             isSidebarOpen = false
@@ -627,6 +650,7 @@ fun DesktopHomeScreen(
                     isSearchOverlayOpen = true
                 )
             )
+            activeGuestWatchPartySession = null
             selectedMovieForPlayer = null
             selectedSeriesForDetail = null
         } else {
@@ -654,7 +678,11 @@ fun DesktopHomeScreen(
         isTrailerFullscreen = false
         isSearchDetailOpen = false
         previewExternalResult = null
-        minimizeActiveMovieToPip()
+        if (activeGuestWatchPartySession != null) {
+            activeGuestWatchPartySession = null
+        } else {
+            minimizeActiveMovieToPip()
+        }
         if (effectiveFullscreen) {
             onToggleFullscreen()
         }
@@ -749,7 +777,7 @@ fun DesktopHomeScreen(
         }
     }
 
-    val isAnyPlayerActive = selectedMovieForPlayer != null || selectedSeriesForDetail != null
+    val isAnyPlayerActive = selectedMovieForPlayer != null || selectedSeriesForDetail != null || activeGuestWatchPartySession != null
     val hideNavigation = effectiveFullscreen
     val isSearchActive = currentSection == DesktopNavSection.DISCOVER || isSearchFieldFocused || searchQuery.isNotBlank()
 
@@ -843,7 +871,8 @@ fun DesktopHomeScreen(
                         canGoBack = backStack.isNotEmpty(),
                         canGoForward = forwardStack.isNotEmpty(),
                         onNavigateBack = ::navigateBack,
-                        onNavigateForward = ::navigateForward
+                        onNavigateForward = ::navigateForward,
+                        onJoinWatchParty = { showJoinWatchPartyDialog = true }
                     )
                 }
             }
@@ -854,6 +883,7 @@ fun DesktopHomeScreen(
                     .weight(1f)
             ) {
                 val activeView: DesktopActiveView = when {
+                    activeGuestWatchPartySession != null -> DesktopActiveView.GuestWatchParty(activeGuestWatchPartySession!!)
                     selectedSeriesForDetail != null -> DesktopActiveView.Series(selectedSeriesForDetail!!, targetedEpisodeId)
                     selectedMovieForPlayer != null -> DesktopActiveView.Movie(selectedMovieForPlayer!!)
                     else -> DesktopActiveView.Library(currentSection)
@@ -964,6 +994,38 @@ fun DesktopHomeScreen(
                 label = "CinemaScreenTransition"
             ) { viewState ->
                 when (viewState) {
+                    is DesktopActiveView.GuestWatchParty -> {
+                        val guest = viewState.session
+                        val guestMediaItem = remember(guest.streamUrl, guest.sessionToken, guest.title) {
+                            DesktopMediaItem(
+                                id = "watch-party-guest",
+                                title = guest.title,
+                                isSeries = false,
+                                streamUrl = guest.streamUrl
+                            )
+                        }
+                        key(guest.sessionToken, guest.streamUrl) {
+                            DesktopMoviePlayerScreen(
+                                initialMovie = guestMediaItem,
+                                allMovies = emptyList(),
+                                accessToken = "",
+                                userEmail = "",
+                                initialSeekMs = 0L,
+                                initialDurationMs = 0L,
+                                fromContinueWatching = false,
+                                isGuestWatchParty = true,
+                                guestStreamUrl = guest.streamUrl,
+                                guestSyncUrl = guest.syncUrl,
+                                guestSessionToken = guest.sessionToken,
+                                isFullscreen = effectiveFullscreen,
+                                onToggleFullscreen = onToggleFullscreen,
+                                onBack = {
+                                    if (effectiveFullscreen) onToggleFullscreen()
+                                    activeGuestWatchPartySession = null
+                                }
+                            )
+                        }
+                    }
                     is DesktopActiveView.Series -> {
                         val currentSeries = viewState.series
                         val seriesReuse = expandedPlayerSession?.takeIf {
@@ -1625,7 +1687,452 @@ fun DesktopHomeScreen(
             modifier = Modifier.zIndex(50f)
         )
     }
+
+    if (showJoinWatchPartyDialog) {
+        JoinWatchPartyDialog(
+            onDismiss = { showJoinWatchPartyDialog = false },
+            onJoin = { session ->
+                showJoinWatchPartyDialog = false
+                isSidebarOpen = false
+                if (effectiveFullscreen) {
+                    onToggleFullscreen()
+                }
+                minimizeActiveMovieToPip()
+                clearPendingSeriesNavigation()
+                clearPendingMovieNavigation()
+                selectedSeriesForDetail = null
+                selectedMovieForPlayer = null
+                activeGuestWatchPartySession = session
+            }
+        )
     }
+    }
+    }
+}
+
+private data class ParsedJoinInput(
+    val session: GuestWatchPartySession?,
+    val derivedSyncUrl: String = "",
+    val derivedToken: String = "",
+    val errorMessage: String? = null
+)
+
+private fun parseJoinWatchPartyInput(
+    rawStreamUrl: String,
+    rawCustomSyncUrl: String,
+    rawCustomToken: String
+): ParsedJoinInput {
+    val streamUrl = rawStreamUrl.trim()
+    if (streamUrl.isEmpty()) {
+        return ParsedJoinInput(session = null, errorMessage = "Enter the host's LAN stream URL.")
+    }
+
+    val uri = try {
+        URI(streamUrl)
+    } catch (_: Exception) {
+        return ParsedJoinInput(session = null, errorMessage = "Malformed stream URL.")
+    }
+
+    val scheme = uri.scheme?.lowercase().orEmpty()
+    if (scheme != "http" && scheme != "https") {
+        return ParsedJoinInput(session = null, errorMessage = "Stream URL must start with http:// or https://.")
+    }
+
+    val host = uri.host?.takeIf { it.isNotBlank() }
+        ?: return ParsedJoinInput(session = null, errorMessage = "Stream URL is missing a valid host IP.")
+
+    val port = uri.port
+    if (port != -1 && port !in 1..65535) {
+        return ParsedJoinInput(session = null, errorMessage = "Stream URL has an invalid port.")
+    }
+
+    val rawPath = uri.rawPath.orEmpty()
+    if (!rawPath.startsWith("/share/")) {
+        return ParsedJoinInput(
+            session = null,
+            errorMessage = "Stream URL must use the /share/<sessionToken> path."
+        )
+    }
+    val tokenFromPath = rawPath.removePrefix("/share/")
+    if (tokenFromPath.isBlank() || tokenFromPath.contains('/')) {
+        return ParsedJoinInput(
+            session = null,
+            errorMessage = "Stream URL is missing a valid session token after /share/."
+        )
+    }
+
+    val effectivePort = when {
+        port in 1..65535 -> port
+        scheme == "https" -> 443
+        else -> 80
+    }
+    var syncPortFromQuery: Int? = null
+    val streamQuery = uri.rawQuery.orEmpty()
+    if (streamQuery.isNotEmpty()) {
+        for (pair in streamQuery.split('&')) {
+            if (pair.isEmpty()) continue
+            val idx = pair.indexOf('=')
+            if (idx <= 0) continue
+            val k = pair.substring(0, idx)
+            if (k == "sync") {
+                val rawSyncPort = pair.substring(idx + 1).trim()
+                val parsedSyncPort = rawSyncPort.toIntOrNull()
+                if (parsedSyncPort == null || parsedSyncPort !in 1..65535) {
+                    return ParsedJoinInput(
+                        session = null,
+                        derivedToken = tokenFromPath,
+                        errorMessage = "Invalid ?sync=<port> parameter (expected 1-65535)."
+                    )
+                }
+                syncPortFromQuery = parsedSyncPort
+            }
+        }
+    }
+    val derivedSyncPort = syncPortFromQuery ?: effectivePort
+    val defaultSyncUrl = "ws://$host:$derivedSyncPort${WatchPartySyncController.SYNC_PATH}"
+    val cleanStreamUrl = if (port in 1..65535) {
+        "$scheme://$host:$port$rawPath"
+    } else {
+        "$scheme://$host$rawPath"
+    }
+
+    val customSyncUrl = rawCustomSyncUrl.trim()
+    var tokenFromSyncQuery: String? = null
+    val finalSyncUrl = if (customSyncUrl.isNotEmpty()) {
+        val syncUri = try {
+            URI(customSyncUrl)
+        } catch (_: Exception) {
+            return ParsedJoinInput(session = null, derivedSyncUrl = defaultSyncUrl, derivedToken = tokenFromPath, errorMessage = "Malformed custom sync URL.")
+        }
+        if (!syncUri.scheme.equals("ws", ignoreCase = true)) {
+            return ParsedJoinInput(session = null, derivedSyncUrl = defaultSyncUrl, derivedToken = tokenFromPath, errorMessage = "Custom sync URL must start with ws://.")
+        }
+        val syncHost = syncUri.host?.takeIf { it.isNotBlank() }
+            ?: return ParsedJoinInput(session = null, derivedSyncUrl = defaultSyncUrl, derivedToken = tokenFromPath, errorMessage = "Custom sync URL is missing a host IP.")
+        if (syncUri.port !in 1..65535) {
+            return ParsedJoinInput(session = null, derivedSyncUrl = defaultSyncUrl, derivedToken = tokenFromPath, errorMessage = "Custom sync URL must include an explicit port.")
+        }
+        val syncPath = syncUri.path?.takeIf { it.isNotBlank() } ?: WatchPartySyncController.SYNC_PATH
+        val query = syncUri.rawQuery.orEmpty()
+        if (query.isNotEmpty()) {
+            for (pair in query.split('&')) {
+                val idx = pair.indexOf('=')
+                if (idx > 0 && pair.substring(0, idx) == "token") {
+                    tokenFromSyncQuery = pair.substring(idx + 1).takeIf { it.isNotBlank() }
+                }
+            }
+        }
+        "ws://$syncHost:${syncUri.port}$syncPath"
+    } else {
+        defaultSyncUrl
+    }
+
+    val finalToken = rawCustomToken.trim().ifEmpty { tokenFromSyncQuery ?: tokenFromPath }
+    if (finalToken.isBlank()) {
+        return ParsedJoinInput(session = null, derivedSyncUrl = defaultSyncUrl, derivedToken = tokenFromPath, errorMessage = "Session token cannot be empty.")
+    }
+
+    return ParsedJoinInput(
+        session = GuestWatchPartySession(
+            streamUrl = cleanStreamUrl,
+            syncUrl = finalSyncUrl,
+            sessionToken = finalToken
+        ),
+        derivedSyncUrl = defaultSyncUrl,
+        derivedToken = tokenFromPath,
+        errorMessage = null
+    )
+}
+
+@Composable
+private fun JoinWatchPartyDialog(
+    onDismiss: () -> Unit,
+    onJoin: (GuestWatchPartySession) -> Unit
+) {
+    var streamUrlInput by remember { mutableStateOf("") }
+    var showAdvanced by remember { mutableStateOf(false) }
+    var customSyncUrlInput by remember { mutableStateOf("") }
+    var customTokenInput by remember { mutableStateOf("") }
+    var errorMessage by remember { mutableStateOf<String?>(null) }
+
+    val liveParse = remember(streamUrlInput, customSyncUrlInput, customTokenInput) {
+        if (streamUrlInput.isBlank()) null
+        else parseJoinWatchPartyInput(streamUrlInput, customSyncUrlInput, customTokenInput)
+    }
+
+    Dialog(onDismissRequest = onDismiss) {
+        Surface(
+            modifier = Modifier.width(460.dp),
+            shape = RoundedCornerShape(16.dp),
+            color = Color(0xFF0F1420),
+            border = BorderStroke(1.dp, Color(0xFF263248)),
+            shadowElevation = 20.dp
+        ) {
+            Column(
+                modifier = Modifier.padding(22.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(32.dp)
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(Color(0x1F38BDF8)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Groups,
+                                contentDescription = null,
+                                tint = Color(0xFF38BDF8),
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                        Column {
+                            Text(
+                                text = "Join Watch Party",
+                                color = Color.White,
+                                fontSize = 16.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Text(
+                                text = "Connect to a host stream on your local network",
+                                color = Color(0xFF94A3B8),
+                                fontSize = 11.5.sp
+                            )
+                        }
+                    }
+                    IconButton(
+                        onClick = onDismiss,
+                        modifier = Modifier
+                            .size(28.dp)
+                            .pointerHoverIcon(PointerIcon.Hand)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Close,
+                            contentDescription = "Close",
+                            tint = Color(0xFF94A3B8),
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                }
+
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        text = "HOST STREAM URL",
+                        color = Color(0xFF38BDF8),
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold,
+                        letterSpacing = 1.0.sp
+                    )
+                    OutlinedTextField(
+                        value = streamUrlInput,
+                        onValueChange = {
+                            streamUrlInput = it
+                            errorMessage = null
+                        },
+                        placeholder = {
+                            Text(
+                                text = "http://<host-ip>:<port>/share/<sessionToken>?sync=<syncPort>",
+                                color = Color(0xFF475569),
+                                fontSize = 12.sp,
+                                fontFamily = FontFamily.Monospace
+                            )
+                        },
+                        singleLine = true,
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = Color(0xFF38BDF8),
+                            unfocusedBorderColor = Color(0xFF263248),
+                            focusedTextColor = Color.White,
+                            unfocusedTextColor = Color(0xFFE2E8F0),
+                            cursorColor = Color(0xFF38BDF8),
+                            focusedContainerColor = Color(0xFF07090E),
+                            unfocusedContainerColor = Color(0xFF07090E)
+                        ),
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+
+                if (liveParse?.session != null) {
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = Color(0x1438BDF8),
+                        border = BorderStroke(1.dp, Color(0x3338BDF8)),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = "Sync: ${liveParse.session.syncUrl} • Token ready",
+                            color = Color(0xFFBAE6FD),
+                            fontSize = 10.5.sp,
+                            fontFamily = FontFamily.Monospace,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp)
+                        )
+                    }
+                }
+
+                Row(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .clickable { showAdvanced = !showAdvanced }
+                        .pointerHoverIcon(PointerIcon.Hand)
+                        .padding(vertical = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Icon(
+                        imageVector = if (showAdvanced) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                        contentDescription = null,
+                        tint = Color(0xFF94A3B8),
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Text(
+                        text = "Advanced (Custom Sync URL / Token)",
+                        color = Color(0xFF94A3B8),
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.Medium
+                    )
+                }
+
+                if (showAdvanced) {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        OutlinedTextField(
+                            value = customSyncUrlInput,
+                            onValueChange = {
+                                customSyncUrlInput = it
+                                errorMessage = null
+                            },
+                            label = {
+                                Text("Custom Sync URL (optional)", fontSize = 11.sp, color = Color(0xFF94A3B8))
+                            },
+                            placeholder = {
+                                Text(
+                                    text = liveParse?.derivedSyncUrl?.ifBlank { "ws://<host-ip>:<port>/sync" }
+                                        ?: "ws://<host-ip>:<port>/sync",
+                                    color = Color(0xFF475569),
+                                    fontSize = 11.5.sp,
+                                    fontFamily = FontFamily.Monospace
+                                )
+                            },
+                            singleLine = true,
+                            colors = OutlinedTextFieldDefaults.colors(
+                                focusedBorderColor = Color(0xFF38BDF8),
+                                unfocusedBorderColor = Color(0xFF263248),
+                                focusedTextColor = Color.White,
+                                unfocusedTextColor = Color(0xFFE2E8F0),
+                                cursorColor = Color(0xFF38BDF8),
+                                focusedContainerColor = Color(0xFF07090E),
+                                unfocusedContainerColor = Color(0xFF07090E)
+                            ),
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        OutlinedTextField(
+                            value = customTokenInput,
+                            onValueChange = {
+                                customTokenInput = it
+                                errorMessage = null
+                            },
+                            label = {
+                                Text("Custom Session Token (optional)", fontSize = 11.sp, color = Color(0xFF94A3B8))
+                            },
+                            placeholder = {
+                                Text(
+                                    text = if (!liveParse?.derivedToken.isNullOrBlank()) {
+                                        "Auto-extracted from /share/..."
+                                    } else {
+                                        "Override session token"
+                                    },
+                                    color = Color(0xFF475569),
+                                    fontSize = 11.5.sp
+                                )
+                            },
+                            singleLine = true,
+                            colors = OutlinedTextFieldDefaults.colors(
+                                focusedBorderColor = Color(0xFF38BDF8),
+                                unfocusedBorderColor = Color(0xFF263248),
+                                focusedTextColor = Color.White,
+                                unfocusedTextColor = Color(0xFFE2E8F0),
+                                cursorColor = Color(0xFF38BDF8),
+                                focusedContainerColor = Color(0xFF07090E),
+                                unfocusedContainerColor = Color(0xFF07090E)
+                            ),
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                }
+
+                if (!errorMessage.isNullOrBlank()) {
+                    Text(
+                        text = errorMessage!!,
+                        color = Color(0xFFFCA5A5),
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.Medium
+                    )
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.End),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    TextButton(
+                        onClick = onDismiss,
+                        modifier = Modifier.pointerHoverIcon(PointerIcon.Hand)
+                    ) {
+                        Text(
+                            text = "Cancel",
+                            color = Color(0xFF94A3B8),
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.Medium
+                        )
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = Color(0xFF38BDF8),
+                        modifier = Modifier
+                            .height(36.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .clickable {
+                                val parsed = parseJoinWatchPartyInput(
+                                    rawStreamUrl = streamUrlInput,
+                                    rawCustomSyncUrl = customSyncUrlInput,
+                                    rawCustomToken = customTokenInput
+                                )
+                                val session = parsed.session
+                                if (session != null) {
+                                    onJoin(session)
+                                } else {
+                                    errorMessage = parsed.errorMessage ?: "Invalid Watch Party URL."
+                                }
+                            }
+                            .pointerHoverIcon(PointerIcon.Hand)
+                    ) {
+                        Box(
+                            modifier = Modifier.padding(horizontal = 18.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = "Join Stream",
+                                color = Color(0xFF07090E),
+                                fontSize = 12.5.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1979,7 +2486,8 @@ private fun DesktopFigmaTopBar(
     canGoBack: Boolean = false,
     canGoForward: Boolean = false,
     onNavigateBack: () -> Unit = {},
-    onNavigateForward: () -> Unit = {}
+    onNavigateForward: () -> Unit = {},
+    onJoinWatchParty: () -> Unit = {}
 ) {
     var showAccountMenu by remember { mutableStateOf(false) }
     var searchPillWidthPx by remember { mutableIntStateOf(0) }
@@ -2246,12 +2754,47 @@ private fun DesktopFigmaTopBar(
             }
         }
 
-        // Right Actions (Borderless Tonal Online Status Pill + Account)
+        // Right Actions (Borderless Tonal Watch Party Join + Online Status Pill + Account)
         Row(
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(16.dp)
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             val isOnline by DesktopNetworkMonitor.isOnline.collectAsState()
+            val joinInteraction = remember { MutableInteractionSource() }
+            val isJoinHovered by joinInteraction.collectIsHoveredAsState()
+
+            // Compact borderless tonal Watch Party Join pill
+            Surface(
+                shape = RoundedCornerShape(18.dp),
+                color = if (isJoinHovered) Color(0xFF1A2436) else ClotubeStudioTokens.ElevatedSurface,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(18.dp))
+                    .clickable(
+                        interactionSource = joinInteraction,
+                        indication = null,
+                        onClick = onJoinWatchParty
+                    )
+                    .pointerHoverIcon(PointerIcon.Hand)
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Groups,
+                        contentDescription = "Join Watch Party",
+                        tint = if (isJoinHovered) Color(0xFF38BDF8) else ClotubeStudioTokens.TextSecondary,
+                        modifier = Modifier.size(14.dp)
+                    )
+                    Text(
+                        text = "Watch Party",
+                        color = if (isJoinHovered) Color(0xFF38BDF8) else Color(0xFFCBD5E1),
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium
+                    )
+                }
+            }
 
             // STUDIO ONLINE / OFFLINE STATUS PILL (Borderless matte tonal pill)
             Surface(

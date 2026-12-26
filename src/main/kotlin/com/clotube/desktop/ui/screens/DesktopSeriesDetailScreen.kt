@@ -84,7 +84,10 @@ import com.clotube.desktop.image.ArtworkProvenance
 import com.clotube.desktop.image.DesktopCanonicalImageCache
 import com.clotube.desktop.image.rememberCanonicalArtwork
 import com.clotube.desktop.media.DirectMemoryVideoPlayer
+import com.clotube.desktop.media.LanShareServer
 import com.clotube.desktop.media.LocalStreamServer
+import com.clotube.desktop.media.SharedFanOutBuffer
+import com.clotube.desktop.media.WatchPartySyncController
 import com.clotube.desktop.model.DesktopEpisode
 import com.clotube.desktop.model.DesktopMediaItem
 import com.clotube.desktop.model.DesktopSeason
@@ -131,7 +134,11 @@ fun DesktopSeriesDetailScreen(
     reusedSeasonNumber: Int? = null,
     onEnterPip: ((SeriesPipMetadata, DirectMemoryVideoPlayer) -> Unit)? = null,
     onActivePlayerChanged: ((SeriesPipMetadata, DirectMemoryVideoPlayer?) -> Unit)? = null,
-    isPlayerOwnedByPip: (DirectMemoryVideoPlayer) -> Boolean = { false }
+    isPlayerOwnedByPip: (DirectMemoryVideoPlayer) -> Boolean = { false },
+    isGuestWatchParty: Boolean = false,
+    guestStreamUrl: String = "",
+    guestSyncUrl: String = "",
+    guestSessionToken: String = ""
 ) {
     val coroutineScope = rememberCoroutineScope()
     val latestOnEnterPip by rememberUpdatedState(onEnterPip)
@@ -139,17 +146,46 @@ fun DesktopSeriesDetailScreen(
     val latestIsPlayerOwnedByPip by rememberUpdatedState(isPlayerOwnedByPip)
     val reuseRef = remember(seriesItem.id) { SeriesReuseRef(reusedPlayer, reusedEpisodeId) }
     var handedOffToPip by remember(seriesItem.id) { mutableStateOf(false) }
+    val isGuestMode = isGuestWatchParty && guestStreamUrl.isNotBlank()
 
-    // 1. Frame-1 Cache Read Scoped to User Profile
-    val cachedSeries = remember(seriesItem.id, userEmail) { 
-        DesktopSeriesCache.get(userEmail, seriesItem.id) 
+    // 1. Frame-1 Cache Read Scoped to User Profile (bypassed in Guest Watch Party mode)
+    val cachedSeries = remember(seriesItem.id, userEmail, isGuestMode) {
+        if (isGuestMode) {
+            val epId = initialEpisodeId?.takeIf { it.isNotBlank() } ?: seriesItem.id
+            val ep = DesktopEpisode(
+                id = epId,
+                seriesId = seriesItem.id,
+                seriesTitle = seriesItem.title,
+                seasonNumber = reusedSeasonNumber ?: 1,
+                episodeNumber = 1,
+                title = seriesItem.title,
+                durationMs = initialDurationMs.coerceAtLeast(0L)
+            )
+            DesktopSeries(
+                id = seriesItem.id,
+                title = seriesItem.title,
+                posterUrl = seriesItem.thumbnailUrl.orEmpty(),
+                seasons = listOf(DesktopSeason(ep.seasonNumber, "Season ${ep.seasonNumber}", listOf(ep)))
+            )
+        } else {
+            DesktopSeriesCache.get(userEmail, seriesItem.id)
+        }
     }
-    var seriesDetails by remember(seriesItem.id, userEmail) { mutableStateOf<DesktopSeries?>(cachedSeries) }
-    var isLoading by remember(seriesItem.id, userEmail) { mutableStateOf(cachedSeries == null) }
+    var seriesDetails by remember(seriesItem.id, userEmail, isGuestMode) { mutableStateOf<DesktopSeries?>(cachedSeries) }
+    var isLoading by remember(seriesItem.id, userEmail, isGuestMode) { mutableStateOf(cachedSeries == null) }
 
     val effectiveExplicitEpisodeId = reuseRef.episodeId?.takeIf { it.isNotBlank() } ?: initialEpisodeId
-    val initialResolution = remember(seriesItem.id, userEmail, effectiveExplicitEpisodeId) {
-        resolveSeriesEntryTarget(cachedSeries, userEmail, seriesItem.id, effectiveExplicitEpisodeId)
+    val initialResolution = remember(seriesItem.id, userEmail, effectiveExplicitEpisodeId, isGuestMode) {
+        if (isGuestMode) {
+            SeriesEntryResolution(
+                targetEpisode = cachedSeries?.seasons?.firstOrNull()?.episodes?.firstOrNull(),
+                showPlayNextPrompt = false,
+                lastCompletedEpisode = null,
+                isSeriesFullyWatched = false
+            )
+        } else {
+            resolveSeriesEntryTarget(cachedSeries, userEmail, seriesItem.id, effectiveExplicitEpisodeId)
+        }
     }
     val initialTargetEpisode = initialResolution.targetEpisode
     val initialTargetSeasonNumber = remember(seriesItem.id, userEmail, initialTargetEpisode, reusedSeasonNumber) {
@@ -186,17 +222,17 @@ fun DesktopSeriesDetailScreen(
     var seasonDropdownExpanded by remember { mutableStateOf(false) }
 
     val historyRev = DesktopWatchHistoryManager.historyRevision.intValue
-    var watchedEpisodeIds by remember(userEmail, historyRev) {
-        mutableStateOf(DesktopWatchHistoryManager.getWatchedEpisodeIds(userEmail))
+    var watchedEpisodeIds by remember(userEmail, historyRev, isGuestMode) {
+        mutableStateOf(if (isGuestMode) emptySet() else DesktopWatchHistoryManager.getWatchedEpisodeIds(userEmail))
     }
 
     val watchlistRevision = DesktopWatchlistManager.watchlistRevision.intValue
-    val currentSeriesStatus = remember(seriesItem.id, seriesItem.title, userEmail, watchlistRevision) {
-        DesktopWatchlistManager.getStatusForMedia(userEmail, seriesItem.title, seriesItem.id)
+    val currentSeriesStatus = remember(seriesItem.id, seriesItem.title, userEmail, watchlistRevision, isGuestMode) {
+        if (isGuestMode) null else DesktopWatchlistManager.getStatusForMedia(userEmail, seriesItem.title, seriesItem.id)
     }
 
     val initialEp = activeEpisode
-    val initialMatchesReuse = initialEp != null &&
+    val initialMatchesReuse = !isGuestMode && initialEp != null &&
         initialEp.id == reuseRef.episodeId &&
         reuseRef.player != null &&
         (reuseRef.player!!.boundMediaId.isEmpty() || reuseRef.player!!.boundMediaId == initialEp.id)
@@ -204,8 +240,12 @@ fun DesktopSeriesDetailScreen(
         mutableStateOf<DirectMemoryVideoPlayer?>(if (initialMatchesReuse) reuseRef.player else null)
     }
 
-    // 2. Off-Thread Drive Scanning (Runs strictly on Dispatchers.IO to never block the EDT)
-    LaunchedEffect(seriesItem.id, userEmail) {
+    // 2. Off-Thread Drive Scanning (skipped completely in Guest Watch Party mode)
+    LaunchedEffect(seriesItem.id, userEmail, isGuestMode) {
+        if (isGuestMode) {
+            isLoading = false
+            return@LaunchedEffect
+        }
         yield()
         seriesDetails?.let { registerSeriesOfficialArtwork(it) }
         if (seriesDetails == null) {
@@ -406,19 +446,61 @@ fun DesktopSeriesDetailScreen(
     val nextEpisode = if (hasNextGlobal) allEpisodes[globalEpIndex + 1] else null
     val prevEpisode = if (hasPrevGlobal) allEpisodes[globalEpIndex - 1] else null
 
-    val activeStreamUrl = remember(activeEpisode?.id, accessToken) {
+    val activeStreamUrl = remember(activeEpisode?.id, accessToken, isGuestMode, guestStreamUrl) {
         val ep = activeEpisode
-        if (ep != null && ep.id.isNotBlank()) {
-            val port = LocalStreamServer.start()
-            val token = DesktopAuthManager.getCredential()?.accessToken?.takeIf { it.isNotBlank() } ?: accessToken
-            "http://127.0.0.1:$port/stream?id=${ep.id}&token=$token"
-        } else ""
+        when {
+            isGuestMode -> guestStreamUrl
+            ep != null && ep.id.isNotBlank() -> {
+                val port = LocalStreamServer.start()
+                val token = DesktopAuthManager.getCredential()?.accessToken?.takeIf { it.isNotBlank() } ?: accessToken
+                "http://127.0.0.1:$port/stream?id=${ep.id}&token=$token"
+            }
+            else -> ""
+        }
+    }
+
+    // Watch Together session state (preserved across fullscreen toggles).
+    var isWatchPartyHostActive by remember(seriesItem.id) { mutableStateOf(false) }
+    var showWatchPartyPanel by remember(seriesItem.id) { mutableStateOf(false) }
+    var watchPartyShareUrl by remember(seriesItem.id) { mutableStateOf("") }
+    var watchPartySyncUrl by remember(seriesItem.id) { mutableStateOf("") }
+    var watchPartyToken by remember(seriesItem.id) { mutableStateOf("") }
+    var watchPartyGuestCount by remember(seriesItem.id) { mutableIntStateOf(0) }
+    var watchPartyStatusText by remember(seriesItem.id) { mutableStateOf("") }
+    var ownedFanOutBuffer by remember(seriesItem.id) { mutableStateOf<SharedFanOutBuffer?>(null) }
+    var watchPartySyncController by remember(seriesItem.id) { mutableStateOf<WatchPartySyncController?>(null) }
+    var lastRemoteControlAtMs by remember(seriesItem.id) { mutableLongStateOf(0L) }
+    val latestSeriesPlayer by rememberUpdatedState(player)
+
+    val stopSeriesWatchParty: () -> Unit = remember(seriesItem.id) {
+        {
+            val controller = watchPartySyncController
+            val buffer = ownedFanOutBuffer
+            val p = latestSeriesPlayer
+            watchPartySyncController = null
+            ownedFanOutBuffer = null
+            isWatchPartyHostActive = false
+            showWatchPartyPanel = false
+            watchPartyShareUrl = ""
+            watchPartySyncUrl = ""
+            watchPartyToken = ""
+            watchPartyGuestCount = 0
+            watchPartyStatusText = ""
+            // Always restore user's normal playback speed on Watch Party stop/teardown.
+            try { p?.applyTemporarySyncRate(p.playbackSpeed) } catch (_: Throwable) {}
+            // Mandatory teardown order: 1) SyncController -> 2) LanShareServer -> 3) detach -> 4) buffer.close()
+            try { controller?.stop() } catch (_: Exception) {}
+            try { LanShareServer.stop() } catch (_: Exception) {}
+            try { LocalStreamServer.detachFanOutBuffer(buffer) } catch (_: Exception) {}
+            try { buffer?.close() } catch (_: Exception) {}
+        }
     }
 
     val cinemaColor = DesktopAppSettings.state.cinemaColorEnhancement
     val shouldResume = DesktopAppSettings.state.resumePlayback
 
     fun episodeRequiresDriveSync(ep: DesktopEpisode?): Boolean {
+        if (isGuestMode) return false
         if (pendingNextEpisodePrompt || isPlaybackDeferred) return false
         if (ep == null || !DesktopAppSettings.state.resumePlayback || userEmail.isBlank()) return false
         return !DesktopWatchHistorySync.hasCompletedInitialSync ||
@@ -428,13 +510,13 @@ fun DesktopSeriesDetailScreen(
     }
 
     // 1. Resolve saved position for the active episode from Google Drive watch history BEFORE creating player
-    val needsDriveHistorySync = !initialMatchesReuse && episodeRequiresDriveSync(activeEpisode)
+    val needsDriveHistorySync = !isGuestMode && !initialMatchesReuse && episodeRequiresDriveSync(activeEpisode)
 
     var isDriveTimestampLoaded by remember(activeEpisode?.id) {
-        mutableStateOf(initialMatchesReuse || !needsDriveHistorySync)
+        mutableStateOf(isGuestMode || initialMatchesReuse || !needsDriveHistorySync)
     }
     var resolvedInitialSeekMs by remember(activeEpisode?.id) {
-        mutableLongStateOf(0L)
+        mutableLongStateOf(if (isGuestMode) initialSeekMs.coerceAtLeast(0L) else 0L)
     }
     var resolvedInitialDurationMs by remember(activeEpisode?.id) {
         mutableLongStateOf(
@@ -446,8 +528,243 @@ fun DesktopSeriesDetailScreen(
         )
     }
 
-    LaunchedEffect(activeEpisode?.id, userEmail) {
+    val buildSeriesSyncListener: () -> WatchPartySyncController.Listener = {
+        object : WatchPartySyncController.Listener {
+            override fun onJoinState(posMs: Long, isPlaying: Boolean, seq: Long) {
+                coroutineScope.launch(Dispatchers.Main) {
+                    val p = latestSeriesPlayer ?: return@launch
+                    lastRemoteControlAtMs = System.currentTimeMillis()
+                    if (posMs >= 1000L && kotlin.math.abs(p.currentTimeMs - posMs) > 1500L) {
+                        resolvedInitialSeekMs = posMs
+                        p.seekToTime(posMs)
+                    }
+                    if (isPlaying && !p.isPlaying) {
+                        try { p.mediaPlayer.controls().play() } catch (_: Throwable) { p.togglePlayPause() }
+                    } else if (!isPlaying && p.isPlaying) {
+                        try { p.mediaPlayer.controls().pause() } catch (_: Throwable) { p.togglePlayPause() }
+                    }
+                }
+            }
+
+            override fun onRemotePlay(posMs: Long, seq: Long, origin: String) {
+                coroutineScope.launch(Dispatchers.Main) {
+                    val p = latestSeriesPlayer ?: return@launch
+                    lastRemoteControlAtMs = System.currentTimeMillis()
+                    if (posMs > 0L && kotlin.math.abs(p.currentTimeMs - posMs) > 1500L) {
+                        p.seekToTime(posMs)
+                    }
+                    if (!p.isPlaying) {
+                        try { p.mediaPlayer.controls().play() } catch (_: Throwable) { p.togglePlayPause() }
+                    }
+                }
+            }
+
+            override fun onRemotePause(posMs: Long, seq: Long, origin: String) {
+                coroutineScope.launch(Dispatchers.Main) {
+                    val p = latestSeriesPlayer ?: return@launch
+                    lastRemoteControlAtMs = System.currentTimeMillis()
+                    if (p.isPlaying) {
+                        try { p.mediaPlayer.controls().pause() } catch (_: Throwable) { p.togglePlayPause() }
+                    }
+                    if (posMs > 0L && kotlin.math.abs(p.currentTimeMs - posMs) > 1500L) {
+                        p.seekToTime(posMs)
+                    }
+                }
+            }
+
+            override fun onRemoteSeek(posMs: Long, seq: Long, origin: String) {
+                coroutineScope.launch(Dispatchers.Main) {
+                    val p = latestSeriesPlayer ?: return@launch
+                    lastRemoteControlAtMs = System.currentTimeMillis()
+                    val safePos = posMs.coerceAtLeast(0L)
+                    resolvedInitialSeekMs = safePos
+                    p.seekToTime(safePos)
+                }
+            }
+
+            override fun onAdjustPlaybackRate(rate: Float) {
+                coroutineScope.launch(Dispatchers.Main) {
+                    latestSeriesPlayer?.applyTemporarySyncRate(rate)
+                }
+            }
+
+            override fun onDriftCorrection(targetPosMs: Long, hostIsPlaying: Boolean, driftMs: Long) {
+                coroutineScope.launch(Dispatchers.Main) {
+                    val p = latestSeriesPlayer ?: return@launch
+                    lastRemoteControlAtMs = System.currentTimeMillis()
+                    p.applyTemporarySyncRate(p.playbackSpeed)
+                    p.seekToTime(targetPosMs.coerceAtLeast(0L))
+                    if (hostIsPlaying && !p.isPlaying) {
+                        try { p.mediaPlayer.controls().play() } catch (_: Throwable) { p.togglePlayPause() }
+                    } else if (!hostIsPlaying && p.isPlaying) {
+                        try { p.mediaPlayer.controls().pause() } catch (_: Throwable) { p.togglePlayPause() }
+                    }
+                }
+            }
+
+            override fun onPeerCountChanged(connectedGuests: Int) {
+                coroutineScope.launch(Dispatchers.Main) {
+                    watchPartyGuestCount = connectedGuests
+                }
+            }
+
+            override fun onDisconnected(reason: String) {
+                coroutineScope.launch(Dispatchers.Main) {
+                    if (isGuestMode) {
+                        val p = latestSeriesPlayer
+                        try { p?.applyTemporarySyncRate(p.playbackSpeed) } catch (_: Throwable) {}
+                        watchPartyStatusText = reason
+                    }
+                }
+            }
+        }
+    }
+
+    val startSeriesWatchParty: () -> Unit = {
+        val targetEp = activeEpisode
+        if (!isGuestMode && !isWatchPartyHostActive && targetEp != null && targetEp.id.isNotBlank()) {
+            val preferred = LanShareServer.selectPreferredInterface()
+            if (preferred == null) {
+                watchPartyStatusText = "No private IPv4 LAN interface detected."
+                showWatchPartyPanel = true
+            } else {
+                val createdBuffer = try {
+                    SharedFanOutBuffer(
+                        fileId = targetEp.id,
+                        initialTotalSize = -1L,
+                        initialContentType = "application/octet-stream",
+                        strictSync = true
+                    )
+                } catch (_: Exception) {
+                    watchPartyStatusText = "Unable to allocate fan-out buffer."
+                    showWatchPartyPanel = true
+                    null
+                }
+                if (createdBuffer != null) {
+                    LocalStreamServer.attachFanOutBuffer(createdBuffer)
+                    val episodeId = targetEp.id
+                    val driveFallback = object : LanShareServer.RangeFallbackProvider {
+                        override fun probeMetadata(): LanShareServer.StreamMetadata? {
+                            val meta = LocalStreamServer.probeDriveMetadata(episodeId, accessToken) ?: return null
+                            return LanShareServer.StreamMetadata(meta.totalSize, meta.contentType)
+                        }
+
+                        override fun openRange(startOffset: Long, endInclusive: Long): java.io.InputStream? {
+                            val stream = LocalStreamServer.openDriveRangeStream(
+                                fileId = episodeId,
+                                startOffset = startOffset,
+                                endInclusive = endInclusive,
+                                fallbackToken = accessToken
+                            ) ?: return null
+                            if (stream.totalSize > 0L || !stream.contentType.isNullOrBlank()) {
+                                createdBuffer.updateMetadata(stream.totalSize, stream.contentType)
+                            }
+                            return stream
+                        }
+                    }
+                    val session = LanShareServer.startSession(
+                        buffer = createdBuffer,
+                        bindAddress = preferred.address,
+                        port = 0,
+                        fallbackProvider = driveFallback
+                    )
+                    if (session == null) {
+                        LocalStreamServer.detachFanOutBuffer(createdBuffer)
+                        createdBuffer.close()
+                        watchPartyStatusText = "Failed to bind LAN HTTP listener."
+                        showWatchPartyPanel = true
+                    } else {
+                        val controller = WatchPartySyncController(
+                            listener = buildSeriesSyncListener(),
+                            stateProvider = {
+                                val p = latestSeriesPlayer
+                                WatchPartySyncController.PlaybackSnapshot(
+                                    posMs = (p?.currentTimeMs ?: resolvedInitialSeekMs).coerceAtLeast(0L),
+                                    isPlaying = p?.isPlaying == true,
+                                    isBuffering = p?.isBuffering == true,
+                                    isScrubbing = false,
+                                    isFrameReady = p?.isTargetFrameReady == true,
+                                    baseRate = p?.playbackSpeed ?: DesktopAppSettings.state.defaultSpeed
+                                )
+                            }
+                        )
+                        val endpoint = controller.startHost(
+                            bindAddress = session.bindAddress,
+                            sessionToken = session.sessionToken,
+                            port = 0
+                        )
+                        if (endpoint == null) {
+                            controller.stop()
+                            LanShareServer.stop()
+                            LocalStreamServer.detachFanOutBuffer(createdBuffer)
+                            createdBuffer.close()
+                            watchPartyStatusText = "Failed to start LAN sync listener."
+                            showWatchPartyPanel = true
+                        } else {
+                            ownedFanOutBuffer = createdBuffer
+                            watchPartySyncController = controller
+                            watchPartyShareUrl = if (endpoint.port in 1..65535) {
+                                "${session.shareUrl}?sync=${endpoint.port}"
+                            } else {
+                                session.shareUrl
+                            }
+                            watchPartySyncUrl = endpoint.syncUrl
+                            watchPartyToken = session.sessionToken
+                            watchPartyGuestCount = 0
+                            watchPartyStatusText = "Ready on ${preferred.kind.name.lowercase().replaceFirstChar { it.uppercase() }}"
+                            isWatchPartyHostActive = true
+                            showWatchPartyPanel = true
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    LaunchedEffect(isGuestMode, guestSyncUrl, guestSessionToken, seriesItem.id) {
+        if (!isGuestMode || guestSyncUrl.isBlank() || guestSessionToken.isBlank()) return@LaunchedEffect
+        val parsed = parseWatchPartyWsEndpoint(guestSyncUrl) ?: run {
+            watchPartyStatusText = "Invalid sync URL."
+            return@LaunchedEffect
+        }
+        val controller = WatchPartySyncController(
+            listener = buildSeriesSyncListener(),
+            stateProvider = {
+                val p = latestSeriesPlayer
+                WatchPartySyncController.PlaybackSnapshot(
+                    posMs = (p?.currentTimeMs ?: resolvedInitialSeekMs).coerceAtLeast(0L),
+                    isPlaying = p?.isPlaying == true,
+                    isBuffering = p?.isBuffering == true,
+                    isScrubbing = false,
+                    isFrameReady = p?.isTargetFrameReady == true,
+                    baseRate = p?.playbackSpeed ?: DesktopAppSettings.state.defaultSpeed
+                )
+            }
+        )
+        watchPartySyncController = controller
+        val connected = withContext(Dispatchers.IO) {
+            controller.connectGuest(
+                hostAddress = parsed.first,
+                port = parsed.second,
+                sessionToken = guestSessionToken,
+                syncPath = parsed.third
+            )
+        }
+        if (isActive) {
+            watchPartyStatusText = if (connected) "Connected to Host" else "Sync offline"
+        } else {
+            controller.stop()
+        }
+    }
+
+    LaunchedEffect(activeEpisode?.id, userEmail, isGuestMode) {
         val ep = activeEpisode ?: return@LaunchedEffect
+        if (isGuestMode) {
+            resolvedInitialSeekMs = initialSeekMs.coerceAtLeast(0L)
+            resolvedInitialDurationMs = initialDurationMs.coerceAtLeast(ep.durationMs.coerceAtLeast(0L))
+            isDriveTimestampLoaded = true
+            return@LaunchedEffect
+        }
         val reuseCandidate = reuseRef.player
         if (ep.id == reuseRef.episodeId &&
             reuseCandidate != null &&
@@ -600,6 +917,7 @@ fun DesktopSeriesDetailScreen(
 
     // 2. Periodic Progress Recording
     fun saveActiveEpisodeProgress(allowZeroOverwrite: Boolean = false) {
+        if (isGuestMode) return
         if (pendingNextEpisodePrompt || isPlaybackDeferred) return
         val ep = activeEpisode ?: return
         val activePlayer = player ?: return
@@ -633,7 +951,13 @@ fun DesktopSeriesDetailScreen(
     val saveSeriesProgress = { saveActiveEpisodeProgress(false) }
 
     fun switchToEpisode(targetEpisode: DesktopSeriesEpisode) {
+        if (isGuestMode) return
         if (targetEpisode.id == activeEpisode?.id && !pendingNextEpisodePrompt && !isPlaybackDeferred) return
+
+        // Stop any active Watch Party session so chunks for the new episode fileId never mix into the old buffer.
+        if (isWatchPartyHostActive || ownedFanOutBuffer != null) {
+            stopSeriesWatchParty()
+        }
 
         // Flush outgoing episode progress while activeEpisode & player still match
         saveActiveEpisodeProgress(false)
@@ -668,7 +992,8 @@ fun DesktopSeriesDetailScreen(
         activeEpisode = targetEpisode
     }
 
-    LaunchedEffect(player?.isPlaying, player?.isTargetFrameReady, player?.boundMediaId, activeEpisode?.id, isDriveTimestampLoaded, userEmail) {
+    LaunchedEffect(player?.isPlaying, player?.isTargetFrameReady, player?.boundMediaId, activeEpisode?.id, isDriveTimestampLoaded, userEmail, isGuestMode) {
+        if (isGuestMode) return@LaunchedEffect
         val p = player
         val ep = activeEpisode
         if (p != null && ep != null && isDriveTimestampLoaded && p.isTargetFrameReady && (p.boundMediaId.isEmpty() || p.boundMediaId == ep.id) && userEmail.isNotBlank()) {
@@ -684,6 +1009,42 @@ fun DesktopSeriesDetailScreen(
     }
 
     val latestSaveProgressOnDispose by rememberUpdatedState { saveActiveEpisodeProgress(false) }
+    val latestStopSeriesWatchParty by rememberUpdatedState(stopSeriesWatchParty)
+
+    // Wire VLCJ playback events into WatchPartySyncController with echo-loop guard.
+    DisposableEffect(player, watchPartySyncController) {
+        val p = player
+        val controller = watchPartySyncController
+        val syncAdapter = if (p != null && controller != null) {
+            object : uk.co.caprica.vlcj.player.base.MediaPlayerEventAdapter() {
+                override fun playing(mp: uk.co.caprica.vlcj.player.base.MediaPlayer) {
+                    if (System.currentTimeMillis() - lastRemoteControlAtMs >= 600L) {
+                        controller.sendPlay(p.currentTimeMs)
+                    }
+                }
+
+                override fun paused(mp: uk.co.caprica.vlcj.player.base.MediaPlayer) {
+                    if (System.currentTimeMillis() - lastRemoteControlAtMs >= 600L) {
+                        controller.sendPause(p.currentTimeMs)
+                    }
+                }
+
+                override fun buffering(mp: uk.co.caprica.vlcj.player.base.MediaPlayer, newCache: Float) {
+                    if (newCache >= 100f) {
+                        controller.sendReady(p.currentTimeMs)
+                    } else if (newCache < 25f && System.currentTimeMillis() - lastRemoteControlAtMs >= 600L) {
+                        controller.sendBuffering(p.currentTimeMs)
+                    }
+                }
+            }
+        } else null
+        val attached = if (p != null && syncAdapter != null) p.addSafeEventListener(syncAdapter) else false
+        onDispose {
+            if (attached && p != null && syncAdapter != null) {
+                p.removeSafeEventListener(syncAdapter)
+            }
+        }
+    }
 
     LaunchedEffect(player, activeEpisode?.id) {
         val p = player ?: return@LaunchedEffect
@@ -693,13 +1054,22 @@ fun DesktopSeriesDetailScreen(
         }
     }
 
+    LaunchedEffect(isGuestMode, player?.isTargetFrameReady, watchPartySyncController) {
+        if (isGuestMode && player?.isTargetFrameReady == true) {
+            watchPartySyncController?.notifyFirstFrameRendered()
+        }
+    }
+
     DisposableEffect(Unit) {
         onDispose {
             val activeP = player
             val ownedByPip = activeP != null && latestIsPlayerOwnedByPip(activeP)
             if (!handedOffToPip && !ownedByPip) {
-                latestSaveProgressOnDispose()
-                DesktopWatchHistorySync.pushHistoryAsync(force = true)
+                if (!isGuestMode) {
+                    latestSaveProgressOnDispose()
+                    DesktopWatchHistorySync.pushHistoryAsync(force = true)
+                }
+                latestStopSeriesWatchParty()
             }
             val pending = pendingReleasePlayer
             player = null
@@ -716,7 +1086,7 @@ fun DesktopSeriesDetailScreen(
         }
     }
 
-    val handleNextEpisode: (() -> Unit)? = if (hasNextGlobal && nextEpisode != null) {
+    val handleNextEpisode: (() -> Unit)? = if (!isGuestMode && hasNextGlobal && nextEpisode != null) {
         {
             activeEpisode?.let { currentEp ->
                 watchedEpisodeIds = watchedEpisodeIds + currentEp.id
@@ -751,7 +1121,7 @@ fun DesktopSeriesDetailScreen(
         }
     } else null
 
-    val handlePreviousEpisode: (() -> Unit)? = if (hasPrevGlobal && prevEpisode != null) {
+    val handlePreviousEpisode: (() -> Unit)? = if (!isGuestMode && hasPrevGlobal && prevEpisode != null) {
         {
             switchToEpisode(prevEpisode)
         }
@@ -779,6 +1149,7 @@ fun DesktopSeriesDetailScreen(
             isDriveTimestampLoaded = isDriveTimestampLoaded,
             onInitialSeekApplied = null,
             onProgressUpdate = { currentPos ->
+                if (isGuestMode) return@DesktopSeriesPlayerScreen
                 activeEpisode?.let { ep ->
                     val p = player
                     if (!isDriveTimestampLoaded) return@let
@@ -958,9 +1329,9 @@ fun DesktopSeriesDetailScreen(
                                     letterSpacing = (-0.5).sp
                                 )
 
-                                // Status Pill Button next to series title
-                                var statusDropdownExpanded by remember { mutableStateOf(false) }
-                                Box {
+                                    // Status Pill Button next to series title (hidden in Guest mode)
+                                    var statusDropdownExpanded by remember { mutableStateOf(false) }
+                                    if (!isGuestMode) Box {
                                     Surface(
                                         shape = RoundedCornerShape(20.dp),
                                         color = when (currentSeriesStatus) {
@@ -1135,6 +1506,76 @@ fun DesktopSeriesDetailScreen(
                                         )
                                     }
                                 }
+
+                                // Watch Together Toggle / Guest Badge next to Watchlist pill
+                                Surface(
+                                    shape = RoundedCornerShape(20.dp),
+                                    color = when {
+                                        isGuestMode -> Color(0x2638BDF8)
+                                        isWatchPartyHostActive -> Color(0x2638BDF8)
+                                        else -> ClotubeStudioTokens.ElevatedSurface
+                                    },
+                                    border = BorderStroke(
+                                        1.dp,
+                                        when {
+                                            isGuestMode || isWatchPartyHostActive -> Color(0x8038BDF8)
+                                            else -> Color(0xFF283449)
+                                        }
+                                    ),
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(20.dp))
+                                        .let { base ->
+                                            if (isGuestMode) {
+                                                base
+                                            } else {
+                                                base
+                                                    .clickable {
+                                                        if (isWatchPartyHostActive) {
+                                                            showWatchPartyPanel = !showWatchPartyPanel
+                                                        } else {
+                                                            startSeriesWatchParty()
+                                                        }
+                                                    }
+                                                    .pointerHoverIcon(PointerIcon.Hand)
+                                            }
+                                        }
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Groups,
+                                            contentDescription = "Watch Together",
+                                            tint = if (isGuestMode || isWatchPartyHostActive) Color(0xFF38BDF8) else ClotubeStudioTokens.TextSecondary,
+                                            modifier = Modifier.size(13.dp)
+                                        )
+                                        Text(
+                                            text = when {
+                                                isGuestMode -> "Watch Together • Guest"
+                                                isWatchPartyHostActive -> "Watch Together ($watchPartyGuestCount)"
+                                                else -> "Watch Together"
+                                            },
+                                            color = if (isGuestMode || isWatchPartyHostActive) Color(0xFF38BDF8) else Color(0xFFCBD5E1),
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.SemiBold
+                                        )
+                                    }
+                                }
+                            }
+                            if (!isGuestMode && showWatchPartyPanel) {
+                                Spacer(modifier = Modifier.height(10.dp))
+                                WatchTogetherJoinPanel(
+                                    isActive = isWatchPartyHostActive,
+                                    shareUrl = watchPartyShareUrl,
+                                    syncUrl = watchPartySyncUrl,
+                                    sessionToken = watchPartyToken,
+                                    guestCount = watchPartyGuestCount,
+                                    statusText = watchPartyStatusText,
+                                    onStopSharing = stopSeriesWatchParty,
+                                    onDismiss = { showWatchPartyPanel = false }
+                                )
                             }
                             Spacer(modifier = Modifier.height(6.dp))
 
@@ -1598,6 +2039,7 @@ fun DesktopSeriesDetailScreen(
                                 isDriveTimestampLoaded = isDriveTimestampLoaded,
                                 onInitialSeekApplied = null,
                                 onProgressUpdate = { currentPos ->
+                                    if (isGuestMode) return@DesktopSeriesPlayerScreen
                                     activeEpisode?.let { ep ->
                                         val p = player
                                         if (!isDriveTimestampLoaded) return@let
@@ -1865,6 +2307,7 @@ fun DesktopSeriesDetailScreen(
                                 fontWeight = FontWeight.SemiBold,
                                 modifier = Modifier
                                     .clickable {
+                                        if (isGuestMode) return@clickable
                                         val markWatched = !areAllSeasonEpisodesWatched
                                         val currentSeasonIds = seasonEpisodes.map { it.id }
                                         watchedEpisodeIds = if (markWatched) {
@@ -1900,7 +2343,7 @@ fun DesktopSeriesDetailScreen(
                         ) {
                             items(seasonEpisodes, key = { it.id }) { ep ->
                                 val isSelected = activeEpisode?.id == ep.id
-                                val isWatched = watchedEpisodeIds.contains(ep.id) || DesktopWatchHistoryManager.isEpisodeWatched(userEmail, ep.id)
+                                val isWatched = !isGuestMode && (watchedEpisodeIds.contains(ep.id) || DesktopWatchHistoryManager.isEpisodeWatched(userEmail, ep.id))
 
                                 val interactionSource = remember { MutableInteractionSource() }
                                 val isHovered by interactionSource.collectIsHoveredAsState()
@@ -2186,6 +2629,7 @@ fun DesktopSeriesDetailScreen(
 
                                             IconButton(
                                                 onClick = {
+                                                    if (isGuestMode) return@IconButton
                                                     val markWatched = !isWatched
                                                     watchedEpisodeIds = if (markWatched) {
                                                         watchedEpisodeIds + ep.id
