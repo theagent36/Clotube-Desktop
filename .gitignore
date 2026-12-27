@@ -11,6 +11,7 @@ tokens/
 *.token
 *oauth*token*
 auth_state.json
+!client_secrets.json.example
 
 # Signing Keystores & Keys
 *.jks
@@ -37,8 +38,17 @@ clotube_*_cache.json
 clotube_library_cache.json
 clotube_metadata_cache.json
 clotube_watch_history.json
+clotube_active_sync.json
+clotube_archive.json
+clotube_history.json
+clotube_history_v3.json.gz
+history_v3_ledger.json
+watch_history.json
+watch_history_archive.json
 clotube_watchlist.json
 local_recent_searches.json
+update_state.json
+*.json.gz
 
 # =============================================================================
 # Kotlin & Compose Multiplatform Desktop Build Artifacts
@@ -47,6 +57,7 @@ build/
 */build/
 .gradle/
 */.gradle/
+.kotlin/
 out/
 bin/
 target/
@@ -58,7 +69,18 @@ target/
 *.apk
 *.zip
 *.tar.gz
+
+# Temporary Drafts, Release Notes, Source Bundles & Crash Logs
+release_notes_temp.md
+release_note_temp.md
+release_notes_v*.md
+clotube_source_bundle.md
+clotube_desktop_source_bundle.md
+project_source_bundle.md
 *_source_bundle.md
+Bundle the codes (Desktop).txt
+hs_err_pid*.log
+replay_pid*.log
 
 # =============================================================================
 # IDE & System Files

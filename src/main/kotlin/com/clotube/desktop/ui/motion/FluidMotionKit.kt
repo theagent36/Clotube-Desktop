@@ -20,6 +20,16 @@ object FluidMotionKit {
     val SilkSpringDp = spring<Dp>(dampingRatio = 0.78f, stiffness = 380f)
     val TactilePress = spring<Float>(dampingRatio = 0.85f, stiffness = 500f)
     val TactilePressDp = spring<Dp>(dampingRatio = 0.85f, stiffness = 500f)
+
+    // iOS 26/27 SwiftUI spring presets adapted for Compose Desktop GPU transforms
+    val Smooth = spring<Float>(dampingRatio = 0.92f, stiffness = 280f)
+    val SmoothDp = spring<Dp>(dampingRatio = 0.92f, stiffness = 280f)
+    val Snappy = spring<Float>(dampingRatio = 0.85f, stiffness = 520f)
+    val SnappyDp = spring<Dp>(dampingRatio = 0.85f, stiffness = 520f)
+    val Bouncy = spring<Float>(dampingRatio = 0.64f, stiffness = 360f)
+    val InteractiveSpring = spring<Float>(dampingRatio = 0.82f, stiffness = 420f)
+    val LiquidHeightSpring = spring<Float>(dampingRatio = 0.70f, stiffness = 360f)
+    val LiquidWidthSpring = spring<Float>(dampingRatio = 0.72f, stiffness = 265f)
 }
 
 /**

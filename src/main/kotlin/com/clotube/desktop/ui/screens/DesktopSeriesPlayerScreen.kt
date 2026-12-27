@@ -33,6 +33,7 @@ import androidx.compose.material.icons.automirrored.filled.VolumeDown
 import androidx.compose.material.icons.automirrored.filled.VolumeMute
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.*
+import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -52,11 +53,21 @@ import androidx.compose.ui.text.font.FontFamily
 import com.clotube.desktop.ui.components.AmbientModeIcon
 import com.clotube.desktop.ui.components.CinemaColorFilter
 import com.clotube.desktop.ui.components.DesktopPauseOverlay
+import com.clotube.desktop.ui.components.HoverRevealVolumeControl
 import com.clotube.desktop.ui.components.PacedLoadingSpinner
+import com.clotube.desktop.ui.components.PlayerSettingsMenuOverlay
+import com.clotube.desktop.ui.components.PlayerSettingsPage
+import com.clotube.desktop.ui.components.SettingsGearButton
 import com.clotube.desktop.ui.components.SubtitleCanvasOverlay
 import com.clotube.desktop.ui.components.SubtitleScaleOsdBadge
+import com.clotube.desktop.ui.components.VideoPlaybackStatsContent
 import com.clotube.desktop.ui.components.onCtrlScrollSubtitleScale
 import com.clotube.desktop.ui.motion.FluidMotionKit
+import com.clotube.desktop.ui.motion.LiquidGlassMaterializeContainer
+import com.clotube.desktop.ui.motion.LiquidGlassPill
+import com.clotube.desktop.ui.motion.NumericRollingText
+import com.clotube.desktop.ui.motion.rememberKeyframeBadgeState
+import com.clotube.desktop.ui.motion.symbolBounce
 import com.clotube.desktop.ui.theme.ClotubeStudioTokens
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -67,13 +78,16 @@ import androidx.compose.ui.unit.sp
 import com.clotube.desktop.data.DesktopAppSettings
 import com.clotube.desktop.data.DesktopOnlineMetadataResolver
 import com.clotube.desktop.data.PauseScreenMetadata
-import com.clotube.desktop.media.DirectMemoryVideoPlayer
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
+import com.clotube.desktop.media.RenderVideo
+import com.clotube.desktop.media.VideoPlayer
+import com.clotube.desktop.media.VideoPlayerEventListener
+import com.clotube.desktop.media.VideoPlayerFactory
 import com.clotube.desktop.media.LocalStreamServer
 import com.clotube.desktop.model.DesktopEpisode
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
-import uk.co.caprica.vlcj.player.base.MediaPlayer
-import uk.co.caprica.vlcj.player.base.MediaPlayerEventAdapter
 import androidx.compose.ui.input.pointer.PointerEventPass
 import java.awt.AWTEvent
 import java.awt.Container
@@ -128,7 +142,7 @@ private enum class SeriesSeekFeedbackDirection {
 
 @Composable
 fun DesktopSeriesPlayerScreen(
-    player: DirectMemoryVideoPlayer?,
+    player: VideoPlayer?,
     seriesTitle: String,
     currentEpisode: DesktopEpisode? = null,
     episodeTitle: String = "",
@@ -150,8 +164,10 @@ fun DesktopSeriesPlayerScreen(
     hasNextEpisode: Boolean = false,
     hasPreviousEpisode: Boolean = false,
     onEnterPip: (() -> Unit)? = null,
-    isPlayerOwnedByPip: (DirectMemoryVideoPlayer) -> Boolean = { false },
+    isPlayerOwnedByPip: (VideoPlayer) -> Boolean = { false },
     introSkipSeconds: Int = 85,
+    accessToken: String = "",
+    isGuestWatchParty: Boolean = false,
     modifier: Modifier = Modifier
 ) {
     DesktopSeriesPlayerContent(
@@ -179,6 +195,8 @@ fun DesktopSeriesPlayerScreen(
         onEnterPip = onEnterPip,
         isPlayerOwnedByPip = isPlayerOwnedByPip,
         introSkipSeconds = introSkipSeconds,
+        accessToken = accessToken,
+        isGuestWatchParty = isGuestWatchParty,
         modifier = modifier
     )
 }
@@ -207,13 +225,14 @@ fun DesktopSeriesPlayerScreen(
     hasNextEpisode: Boolean = false,
     hasPreviousEpisode: Boolean = false,
     onEnterPip: (() -> Unit)? = null,
-    isPlayerOwnedByPip: (DirectMemoryVideoPlayer) -> Boolean = { false },
+    isPlayerOwnedByPip: (VideoPlayer) -> Boolean = { false },
     introSkipSeconds: Int = 85,
     accessToken: String = "",
+    isGuestWatchParty: Boolean = false,
     modifier: Modifier = Modifier
 ) {
     val cinemaColor = DesktopAppSettings.state.cinemaColorEnhancement
-    val player = remember(mediaUrl, cinemaColor) { DirectMemoryVideoPlayer(mediaUrl) }
+    val player = remember(mediaUrl, cinemaColor) { VideoPlayerFactory.create(mediaUrl = mediaUrl) }
     DisposableEffect(player) {
         onDispose { player.release() }
     }
@@ -273,7 +292,7 @@ fun DesktopSeriesPlayerScreen(
     hasNextEpisode: Boolean = false,
     hasPreviousEpisode: Boolean = false,
     onEnterPip: (() -> Unit)? = null,
-    isPlayerOwnedByPip: (DirectMemoryVideoPlayer) -> Boolean = { false },
+    isPlayerOwnedByPip: (VideoPlayer) -> Boolean = { false },
     introSkipSeconds: Int = 85,
     modifier: Modifier = Modifier
 ) {
@@ -313,7 +332,7 @@ fun DesktopSeriesPlayerScreen(
 
 @Composable
 private fun DesktopSeriesPlayerContent(
-    player: DirectMemoryVideoPlayer?,
+    player: VideoPlayer?,
     seriesTitle: String,
     currentEpisode: DesktopEpisode? = null,
     episodeTitle: String,
@@ -335,9 +354,10 @@ private fun DesktopSeriesPlayerContent(
     hasNextEpisode: Boolean,
     hasPreviousEpisode: Boolean,
     onEnterPip: (() -> Unit)? = null,
-    isPlayerOwnedByPip: (DirectMemoryVideoPlayer) -> Boolean = { false },
+    isPlayerOwnedByPip: (VideoPlayer) -> Boolean = { false },
     introSkipSeconds: Int = 85,
     accessToken: String = "",
+    isGuestWatchParty: Boolean = false,
     modifier: Modifier = Modifier
 ) {
     val latestIsPlayerOwnedByPip by rememberUpdatedState(isPlayerOwnedByPip)
@@ -394,7 +414,10 @@ private fun DesktopSeriesPlayerContent(
             fallbackEpisodeTitle = episodeTitle
         )
     }
-    val activeColorFilter = if (DesktopAppSettings.state.cinemaColorEnhancement) {
+    val activeColorFilter = if (
+        DesktopAppSettings.state.cinemaColorEnhancement &&
+        player?.handlesNativeHdrToneMapping != true
+    ) {
         CinemaColorFilter.ToneMappedColorFilter
     } else {
         null
@@ -425,7 +448,9 @@ private fun DesktopSeriesPlayerContent(
     var playNextDismissed by remember(currentEpisode.id) { mutableStateOf(false) }
     var introDismissed by remember(seasonNumber, episodeNumber) { mutableStateOf(false) }
     var optimisticSeekMs by remember(currentEpisode.id) { mutableLongStateOf(-1L) }
-    var activePopup by remember { mutableStateOf(SeriesPlayerPopupType.NONE) }
+    var showSettingsMenu by remember(currentEpisode.id) { mutableStateOf(false) }
+    var settingsMenuPage by remember(currentEpisode.id) { mutableStateOf(PlayerSettingsPage.ROOT) }
+    var videoViewportSize by remember { mutableStateOf(IntSize.Zero) }
 
     val isPlayerSynced = player == null || player.boundMediaId.isEmpty() || player.boundMediaId == currentEpisode.id
     val isVideoFrameReady = isDriveTimestampLoaded &&
@@ -503,8 +528,8 @@ private fun DesktopSeriesPlayerContent(
             return@DisposableEffect onDispose {}
         }
 
-        val endListener = object : MediaPlayerEventAdapter() {
-            override fun finished(mp: MediaPlayer) {
+        val endListener = object : VideoPlayerEventListener {
+            override fun onFinished() {
                 SwingUtilities.invokeLater {
                     if (latestShouldAutoPlay && latestHasNextEpisode && !hasAutoPlayTriggered) {
                         hasAutoPlayTriggered = true
@@ -514,10 +539,10 @@ private fun DesktopSeriesPlayerContent(
             }
         }
 
-        val attached = activePlayer.addSafeEventListener(endListener)
+        val attached = activePlayer.addPlaybackListener(endListener)
         onDispose {
             if (attached) {
-                activePlayer.removeSafeEventListener(endListener)
+                activePlayer.removePlaybackListener(endListener)
             }
         }
     }
@@ -611,7 +636,7 @@ private fun DesktopSeriesPlayerContent(
         isVideoFrameReady &&
         (player?.isPlaying == true) &&
         !isScrubbing &&
-        activePopup == SeriesPlayerPopupType.NONE &&
+        !showSettingsMenu &&
         !shouldShowAutoPlayPrompt &&
         (isFullscreen || isPointerOverPlayer)
 
@@ -682,15 +707,15 @@ private fun DesktopSeriesPlayerContent(
         }
     }
 
-    LaunchedEffect(controlsVisible, player?.isPlaying, isScrubbing, activePopup, isVideoFrameReady) {
-        if (isVideoFrameReady && controlsVisible && (player?.isPlaying == true) && !isScrubbing && activePopup == SeriesPlayerPopupType.NONE) {
+    LaunchedEffect(controlsVisible, player?.isPlaying, isScrubbing, showSettingsMenu, isVideoFrameReady) {
+        if (isVideoFrameReady && controlsVisible && (player?.isPlaying == true) && !isScrubbing && !showSettingsMenu) {
             delay(3500L)
             controlsVisible = false
         }
     }
 
-    LaunchedEffect(isFullscreen, isPointerOverPlayer, isVideoFrameReady, isScrubbing, activePopup) {
-        if (!isFullscreen && isVideoFrameReady && !isPointerOverPlayer && !isScrubbing && activePopup == SeriesPlayerPopupType.NONE) {
+    LaunchedEffect(isFullscreen, isPointerOverPlayer, isVideoFrameReady, isScrubbing, showSettingsMenu) {
+        if (!isFullscreen && isVideoFrameReady && !isPointerOverPlayer && !isScrubbing && !showSettingsMenu) {
             controlsVisible = false
         }
     }
@@ -702,13 +727,13 @@ private fun DesktopSeriesPlayerContent(
         player?.isPlaying,
         isVideoFrameReady,
         isScrubbing,
-        activePopup
+        showSettingsMenu
     ) {
         if (player != null &&
             isVideoFrameReady &&
             !player.isPlaying &&
             !isScrubbing &&
-            activePopup == SeriesPlayerPopupType.NONE
+            !showSettingsMenu
         ) {
             delay(2000L)
             showPauseOverlay = true
@@ -738,7 +763,7 @@ private fun DesktopSeriesPlayerContent(
 
     val latestOnProgressUpdate by rememberUpdatedState(onProgressUpdate)
 
-    DisposableEffect(player, areControlsReady, isFullscreen, activePopup, hasNextEpisode, hasPreviousEpisode, seekStepMs) {
+    DisposableEffect(player, areControlsReady, isFullscreen, showSettingsMenu, hasNextEpisode, hasPreviousEpisode, seekStepMs) {
         val dispatcher = KeyEventDispatcher { e ->
             val activeP = player
             if (activeP != null && latestIsPlayerOwnedByPip(activeP)) {
@@ -823,8 +848,8 @@ private fun DesktopSeriesPlayerContent(
                             } else false
                         }
                         KeyEvent.VK_ESCAPE -> {
-                            if (activePopup != SeriesPlayerPopupType.NONE) {
-                                activePopup = SeriesPlayerPopupType.NONE
+                            if (showSettingsMenu) {
+                                showSettingsMenu = false
                                 true
                             } else if (isFullscreen) {
                                 onToggleFullscreen()
@@ -872,7 +897,7 @@ private fun DesktopSeriesPlayerContent(
                                 }
                                 PointerEventType.Exit -> {
                                     isPointerOverPlayer = false
-                                    if (isVideoFrameReady && !isScrubbing && activePopup == SeriesPlayerPopupType.NONE) {
+                                    if (isVideoFrameReady && !isScrubbing && !showSettingsMenu) {
                                         controlsVisible = false
                                     }
                                 }
@@ -891,58 +916,25 @@ private fun DesktopSeriesPlayerContent(
                 }
             )
     ) {
-        Canvas(
+        player?.RenderVideo(
             modifier = Modifier
                 .fillMaxSize()
+                .onSizeChanged { videoViewportSize = it }
                 .pointerInput(Unit) {
                     detectTapGestures(
                         onDoubleTap = { onToggleFullscreen() },
                         onTap = {
-                            if (activePopup != SeriesPlayerPopupType.NONE) {
-                                activePopup = SeriesPlayerPopupType.NONE
+                            if (showSettingsMenu) {
+                                showSettingsMenu = false
                             } else {
                                 controlsVisible = !controlsVisible
                             }
                         }
                     )
-                }
-        ) {
-            val tick = player?.frameTick ?: 0
-            val frame = if (tick >= 0) player?.currentFrame else null
-            if (frame != null && size.width > 0f && size.height > 0f) {
-                val frameRatio = player?.videoAspectRatio
-                    ?.takeIf { it.isFinite() && it > 0.1f }
-                    ?: (frame.width.toFloat() / frame.height.toFloat())
-
-                if (!isFullscreen && abs((size.width / size.height) - frameRatio) < 0.02f) {
-                    // Flush edge-to-edge draw when normal-mode adaptive viewport matches video DAR
-                    drawImage(
-                        image = frame,
-                        dstOffset = IntOffset.Zero,
-                        dstSize = IntSize(size.width.roundToInt(), size.height.roundToInt()),
-                        colorFilter = activeColorFilter
-                    )
-                } else {
-                    // Fullscreen (letterboxed/pillarboxed on black) or normal-mode during 220ms transition animation
-                    val scaleW = size.width
-                    val scaleH = size.width / frameRatio
-                    val (targetW, targetH) = if (scaleH <= size.height) {
-                        scaleW.roundToInt() to scaleH.roundToInt()
-                    } else {
-                        (size.height * frameRatio).roundToInt() to size.height.roundToInt()
-                    }
-                    val offsetX = ((size.width - targetW) / 2f).roundToInt()
-                    val offsetY = ((size.height - targetH) / 2f).roundToInt()
-
-                    drawImage(
-                        image = frame,
-                        dstOffset = IntOffset(offsetX, offsetY),
-                        dstSize = IntSize(targetW, targetH),
-                        colorFilter = activeColorFilter
-                    )
-                }
-            }
-        }
+                },
+            contentScale = ContentScale.Fit,
+            applyColorFilter = activeColorFilter
+        )
 
         DesktopPauseOverlay(
             visible = showPauseOverlay,
@@ -1001,11 +993,13 @@ private fun DesktopSeriesPlayerContent(
         SeriesSeekFeedbackIndicator(
             direction = SeriesSeekFeedbackDirection.REWIND,
             visible = seekFeedbackDirection == SeriesSeekFeedbackDirection.REWIND,
+            trigger = seekFeedbackTrigger,
             modifier = Modifier.align(Alignment.CenterStart).padding(start = 54.dp)
         )
         SeriesSeekFeedbackIndicator(
             direction = SeriesSeekFeedbackDirection.FORWARD,
             visible = seekFeedbackDirection == SeriesSeekFeedbackDirection.FORWARD,
+            trigger = seekFeedbackTrigger,
             modifier = Modifier.align(Alignment.CenterEnd).padding(end = 54.dp)
         )
 
@@ -1013,7 +1007,7 @@ private fun DesktopSeriesPlayerContent(
         // LAYER 2: CINEMATIC VIGNETTE SCRIM (BEHIND CONTROLS & POPUPS)
         // ========================================================
         AnimatedVisibility(
-            visible = controlsVisible || isScrubbing,
+            visible = controlsVisible || isScrubbing || showSettingsMenu,
             enter = fadeIn(tween(250)),
             exit = fadeOut(tween(250)),
             modifier = Modifier.fillMaxSize()
@@ -1040,7 +1034,7 @@ private fun DesktopSeriesPlayerContent(
         // LAYER 3: CONTROLS HUD (TOP BAR & BOTTOM TRANSPORT BAR)
         // ========================================================
         AnimatedVisibility(
-            visible = controlsVisible || isScrubbing,
+            visible = controlsVisible || isScrubbing || showSettingsMenu,
             enter = fadeIn(tween(200)),
             exit = fadeOut(tween(200)),
             modifier = Modifier.fillMaxSize()
@@ -1122,24 +1116,25 @@ private fun DesktopSeriesPlayerContent(
                             }
                         },
                         isFullscreen = isFullscreen,
-                        currentSpeed = currentSpeed,
-                        activePopup = activePopup,
+                        isSettingsMenuOpen = showSettingsMenu,
                         onPreviousEpisode = onPreviousEpisode,
                         onNextEpisode = onNextEpisode,
                         hasPreviousEpisode = hasPreviousEpisode,
                         hasNextEpisode = hasNextEpisode,
-                        onTogglePopup = { popup ->
-                            val p = player
-                            if (p != null && activePopup != popup && popup != SeriesPlayerPopupType.NONE) {
-                                if (popup == SeriesPlayerPopupType.SUBTITLES) {
+                        onToggleSettingsMenu = {
+                            if (showSettingsMenu) {
+                                showSettingsMenu = false
+                            } else {
+                                val p = player
+                                if (p != null) {
                                     if (currentSubtitleId != -99) {
                                         currentSubtitleId = p.getActiveSubtitleTrackId()
                                     }
-                                } else if (popup == SeriesPlayerPopupType.AUDIO) {
                                     currentAudioId = p.getActiveAudioTrackId()
                                 }
+                                settingsMenuPage = PlayerSettingsPage.ROOT
+                                showSettingsMenu = true
                             }
-                            activePopup = if (activePopup == popup) SeriesPlayerPopupType.NONE else popup
                         },
                         onToggleFullscreen = onToggleFullscreen,
                         onEnterPip = if (onEnterPip != null && player != null) {
@@ -1159,10 +1154,10 @@ private fun DesktopSeriesPlayerContent(
         // ========================================================
         // LAYER 4: FLOATING SKIP INTRO & NEXT EPISODE PROMPTS (ABOVE VIGNETTE)
         // ========================================================
-        AnimatedVisibility(
+        LiquidGlassMaterializeContainer(
             visible = shouldShowSkipIntro && !shouldShowAutoPlayPrompt,
-            enter = fadeIn(tween(180)) + scaleIn(initialScale = 0.92f, animationSpec = tween(180)),
-            exit = fadeOut(tween(150)) + scaleOut(targetScale = 0.94f, animationSpec = tween(150)),
+            initialScale = 0.90f,
+            riseOffsetDp = 12f,
             modifier = Modifier
                 .align(Alignment.BottomEnd)
                 .padding(
@@ -1172,13 +1167,14 @@ private fun DesktopSeriesPlayerContent(
         ) {
             val skipIntroInteraction = remember { MutableInteractionSource() }
             val isSkipIntroHovered by skipIntroInteraction.collectIsHoveredAsState()
-            Surface(
-                shape = RoundedCornerShape(50),
-                color = if (isSkipIntroHovered) ClotubeStudioTokens.ElevatedHover.copy(alpha = 0.96f) else ClotubeStudioTokens.ElevatedSurface.copy(alpha = 0.92f),
-                border = BorderStroke(1.dp, if (isSkipIntroHovered) Color(0x4DFFFFFF) else Color(0x2BFFFFFF)),
-                elevation = 10.dp,
+            LiquidGlassPill(
+                cornerRadius = 50.dp,
                 modifier = Modifier
-                    .clip(RoundedCornerShape(50))
+                    .graphicsLayer {
+                        val s = if (isSkipIntroHovered) 1.03f else 1f
+                        scaleX = s
+                        scaleY = s
+                    }
                     .clickable(
                         interactionSource = skipIntroInteraction,
                         indication = null
@@ -1222,18 +1218,18 @@ private fun DesktopSeriesPlayerContent(
             }
         }
 
-        AnimatedVisibility(
+        LiquidGlassMaterializeContainer(
             visible = shouldShowAutoPlayPrompt,
-            enter = slideInHorizontally(initialOffsetX = { it }) + fadeIn(),
-            exit = slideOutHorizontally(targetOffsetX = { it }) + fadeOut(),
+            initialScale = 0.92f,
+            riseOffsetDp = 16f,
             modifier = Modifier
                 .align(Alignment.BottomEnd)
                 .padding(bottom = 76.dp, end = 24.dp)
         ) {
             Surface(
                 shape = RoundedCornerShape(12.dp),
-                color = Color(0xFF121B2B), // Solid, fully opaque
-                border = BorderStroke(1.dp, Color(0xFF2563EB)),
+                color = Color(0xEC0D1422),
+                border = BorderStroke(1.dp, Color(0x665B9BF8)),
                 elevation = 16.dp,
                 modifier = Modifier
                     .shadow(16.dp, RoundedCornerShape(12.dp))
@@ -1246,14 +1242,33 @@ private fun DesktopSeriesPlayerContent(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text(
-                            text = "UP NEXT IN ${autoPlayCountdownSeconds}S",
-                            color = ClotubeStudioTokens.SoftIce,
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.Bold,
-                            letterSpacing = 1.sp,
-                            style = ClotubeStudioTokens.TabularNumericStyle
-                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(0.dp)
+                        ) {
+                            Text(
+                                text = "UP NEXT IN ",
+                                color = ClotubeStudioTokens.SoftIce,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                letterSpacing = 1.sp
+                            )
+                            NumericRollingText(
+                                text = "${autoPlayCountdownSeconds}",
+                                color = ClotubeStudioTokens.SoftIce,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                letterSpacing = 1.sp,
+                                countsDown = true
+                            )
+                            Text(
+                                text = "S",
+                                color = ClotubeStudioTokens.SoftIce,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                letterSpacing = 1.sp
+                            )
+                        }
                         Icon(
                             imageVector = Icons.Default.Close,
                             contentDescription = "Cancel Auto-Play",
@@ -1326,24 +1341,48 @@ private fun DesktopSeriesPlayerContent(
         }
 
         // ========================================================
-        // LAYER 5: POPUPS OVERLAY (HIGHEST Z-INDEX — NEVER DARKENED)
+        // LAYER 5: UNIFIED SETTINGS OVERLAY (HIGHEST Z-INDEX — NEVER DARKENED)
         // ========================================================
-        if (activePopup != SeriesPlayerPopupType.NONE) {
-            // Invisible touch barrier to dismiss popup when clicking outside
+        // Outside-click dismiss scrim leaves the bottom transport bar clickable so the gear icon collapses directly.
+        if (showSettingsMenu) {
             Box(
                 modifier = Modifier
                     .fillMaxSize()
+                    .padding(bottom = if (isFullscreen) 72.dp else 54.dp)
                     .clickable(
                         interactionSource = remember { MutableInteractionSource() },
                         indication = null
-                    ) { activePopup = SeriesPlayerPopupType.NONE }
+                    ) { showSettingsMenu = false }
             )
         }
 
-        // Settings Popup Overlay
-        SeriesInPlayerSettingsPopup(
-            activePopup = activePopup,
+        val seriesSettingsMaxHeight = with(LocalDensity.current) {
+            if (videoViewportSize.height > 0) {
+                (videoViewportSize.height.toDp() - 96.dp).coerceIn(220.dp, 480.dp)
+            } else {
+                if (isFullscreen) 480.dp else 380.dp
+            }
+        }
+        val seriesAmbientEnabled = DesktopAppSettings.state.ambientModeEnabled
+        PlayerSettingsMenuOverlay(
+            visible = showSettingsMenu,
+            activePage = settingsMenuPage,
+            onNavigatePage = { nextPage ->
+                val p = player
+                if (p != null) {
+                    if (nextPage == PlayerSettingsPage.CAPTIONS && currentSubtitleId != -99) {
+                        currentSubtitleId = p.getActiveSubtitleTrackId()
+                    } else if (nextPage == PlayerSettingsPage.AUDIO) {
+                        currentAudioId = p.getActiveAudioTrackId()
+                    }
+                }
+                settingsMenuPage = nextPage
+            },
             player = player,
+            ambientEnabled = seriesAmbientEnabled,
+            onToggleAmbient = {
+                DesktopAppSettings.update { copy(ambientModeEnabled = !seriesAmbientEnabled) }
+            },
             currentSubtitleId = currentSubtitleId,
             currentAudioId = currentAudioId,
             currentSpeed = currentSpeed,
@@ -1354,27 +1393,41 @@ private fun DesktopSeriesPlayerContent(
                     if (trackId == -99) {
                         p.reactivateExternalSubtitle()
                     } else {
-                        val trackTitle = if (isOff) "Off" else (p.mediaPlayer.subpictures().trackDescriptions()?.find { it.id() == trackId }?.description() ?: "")
+                        val trackTitle = if (isOff) "Off" else (p.getSubtitleTracks().find { it.first == trackId }?.second ?: "")
                         p.setSubtitleTrack(trackId, trackTitle, isOff)
                     }
                 }
                 currentSubtitleId = trackId
-                activePopup = SeriesPlayerPopupType.NONE
             },
             onSelectAudio = { trackId, trackTitle ->
                 player?.setAudioTrack(trackId, trackTitle)
                 currentAudioId = trackId
-                activePopup = SeriesPlayerPopupType.NONE
             },
             onSelectSpeed = { speed ->
                 currentSpeed = speed
                 player?.setPlaybackRate(speed)
-                activePopup = SeriesPlayerPopupType.NONE
             },
-            onDismiss = { activePopup = SeriesPlayerPopupType.NONE },
+            infoContent = {
+                VideoPlaybackStatsContent(
+                    active = showSettingsMenu && settingsMenuPage == PlayerSettingsPage.INFO,
+                    player = player,
+                    driveFileId = currentEpisode.id,
+                    accessToken = accessToken,
+                    viewportSize = videoViewportSize,
+                    cinemaColorFilterActive = activeColorFilter != null,
+                    isGuestWatchParty = isGuestWatchParty,
+                    fallbackTitle = episodeTitle.ifBlank { seriesTitle },
+                    showHeader = false,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            },
+            maxHeight = seriesSettingsMaxHeight,
             modifier = Modifier
                 .align(Alignment.BottomEnd)
-                .padding(bottom = 74.dp, end = 20.dp)
+                .padding(
+                    bottom = if (isFullscreen) 80.dp else 64.dp,
+                    end = if (isFullscreen) 24.dp else 16.dp
+                )
         )
         }
 
@@ -1401,43 +1454,56 @@ private fun DesktopSeriesPlayerContent(
 private fun SeriesSeekFeedbackIndicator(
     direction: SeriesSeekFeedbackDirection,
     visible: Boolean,
+    trigger: Int = 0,
     modifier: Modifier = Modifier
 ) {
-    AnimatedVisibility(
-        visible = visible,
-        enter = fadeIn(animationSpec = tween(120)) + scaleIn(initialScale = 0.85f, animationSpec = tween(140)),
-        exit = fadeOut(animationSpec = tween(200)) + scaleOut(targetScale = 1.05f, animationSpec = tween(200)),
-        modifier = modifier
-    ) {
-        Surface(
-            shape = CircleShape,
-            color = Color(0xB30C111C),
-            border = BorderStroke(1.dp, Color(0xFF222B3D)),
-            elevation = 12.dp
+    val directionSign = if (direction == SeriesSeekFeedbackDirection.REWIND) -1f else 1f
+    val (kfScale, kfOffsetX, kfAlpha) = rememberKeyframeBadgeState(
+        trigger = if (visible) trigger else 0,
+        directionSign = directionSign,
+        nudgeDp = 14f,
+        durationMs = 560
+    )
+
+    if (visible || kfAlpha > 0.01f) {
+        Box(
+            modifier = modifier.graphicsLayer {
+                scaleX = kfScale
+                scaleY = kfScale
+                translationX = kfOffsetX * density
+                alpha = kfAlpha.coerceIn(0f, 1f)
+            }
         ) {
-            Column(
-                modifier = Modifier
-                    .size(74.dp)
-                    .padding(8.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.Center
+            Surface(
+                shape = CircleShape,
+                color = Color(0xB80C111C),
+                border = BorderStroke(1.dp, Color(0x33FFFFFF)),
+                elevation = 12.dp
             ) {
-                Icon(
-                    imageVector = if (direction == SeriesSeekFeedbackDirection.REWIND) Icons.Default.FastRewind else Icons.Default.FastForward,
-                    contentDescription = null,
-                    tint = ClotubeStudioTokens.CinemaCobalt,
-                    modifier = Modifier.size(24.dp)
-                )
-                Spacer(modifier = Modifier.height(2.dp))
-                val seekSec = DesktopAppSettings.state.seekStepSeconds
-                Text(
-                    text = if (direction == SeriesSeekFeedbackDirection.REWIND) "-$seekSec" else "+$seekSec",
-                    color = Color.White,
-                    fontSize = 13.sp,
-                    fontFamily = FontFamily.Monospace,
-                    fontWeight = FontWeight.Bold,
-                    style = ClotubeStudioTokens.TabularNumericStyle
-                )
+                Column(
+                    modifier = Modifier
+                        .size(74.dp)
+                        .padding(8.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.Center
+                ) {
+                    Icon(
+                        imageVector = if (direction == SeriesSeekFeedbackDirection.REWIND) Icons.Default.FastRewind else Icons.Default.FastForward,
+                        contentDescription = null,
+                        tint = ClotubeStudioTokens.CinemaCobalt,
+                        modifier = Modifier.size(24.dp)
+                    )
+                    Spacer(modifier = Modifier.height(2.dp))
+                    val seekSec = DesktopAppSettings.state.seekStepSeconds
+                    Text(
+                        text = if (direction == SeriesSeekFeedbackDirection.REWIND) "-$seekSec" else "+$seekSec",
+                        color = Color.White,
+                        fontSize = 13.sp,
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.Bold,
+                        style = ClotubeStudioTokens.TabularNumericStyle
+                    )
+                }
             }
         }
     }
@@ -1446,7 +1512,7 @@ private fun SeriesSeekFeedbackIndicator(
 @Composable
 private fun SeriesInPlayerSettingsPopup(
     activePopup: SeriesPlayerPopupType,
-    player: DirectMemoryVideoPlayer?,
+    player: VideoPlayer?,
     currentSubtitleId: Int,
     currentAudioId: Int,
     currentSpeed: Float,
@@ -1572,13 +1638,13 @@ private fun SeriesInPlayerSettingsPopup(
                         )
 
                         // 4. Embedded Streams from Media Container
-                        val spuTracks = player?.mediaPlayer?.subpictures()?.trackDescriptions() ?: emptyList()
-                        spuTracks.filter { it.id() != -1 }.forEach { track ->
+                        val spuTracks = player?.getSubtitleTracks() ?: emptyList()
+                        spuTracks.filter { it.first != -1 }.forEach { track ->
                             SeriesMenuOptionItem(
-                                label = track.description(),
-                                isSelected = currentSubtitleId == track.id(),
+                                label = track.second,
+                                isSelected = currentSubtitleId == track.first,
                                 onClick = {
-                                    onSelectSubtitle(track.id())
+                                    onSelectSubtitle(track.first)
                                 }
                             )
                         }
@@ -1699,7 +1765,7 @@ private fun SeriesMenuOptionItem(
 
 @Composable
 private fun IsolatedSeriesPlayerTimecode(
-    player: DirectMemoryVideoPlayer? = null,
+    player: VideoPlayer? = null,
     currentEpisodeId: String = "",
     timeMsProvider: () -> Long,
     durationMsProvider: () -> Long,
@@ -1752,14 +1818,13 @@ private fun IsolatedSeriesPlayerTimecode(
             )
             .padding(horizontal = 6.dp, vertical = 3.dp)
     ) {
-        Text(
+        NumericRollingText(
             text = formattedCurrent,
             color = Color(0xFFE2E8F0),
             fontSize = 12.sp,
             fontFamily = FontFamily.Monospace,
             fontWeight = FontWeight.Medium,
-            style = timecodeStyle,
-            maxLines = 1
+            style = timecodeStyle
         )
         Text(
             text = " / ",
@@ -1770,21 +1835,21 @@ private fun IsolatedSeriesPlayerTimecode(
             style = timecodeStyle,
             maxLines = 1
         )
-        Text(
+        NumericRollingText(
             text = formattedRightSide,
             color = if (showRemainingTime) ClotubeStudioTokens.SoftIce else Color(0xFFCBD5E1),
             fontSize = 12.sp,
             fontFamily = FontFamily.Monospace,
             fontWeight = FontWeight.Medium,
             style = timecodeStyle,
-            maxLines = 1
+            countsDown = showRemainingTime
         )
     }
 }
 
 @Composable
 private fun IsolatedPlayerScrubber(
-    player: DirectMemoryVideoPlayer?,
+    player: VideoPlayer?,
     currentEpisodeId: String = "",
     isPlayerSynced: Boolean = true,
     timeMsProvider: () -> Long,
@@ -2036,7 +2101,7 @@ private fun IsolatedPlayerScrubber(
 
 @Composable
 private fun SeriesBottomTransportBar(
-    player: DirectMemoryVideoPlayer?,
+    player: VideoPlayer?,
     currentEpisodeId: String = "",
     isPlayerSynced: Boolean = true,
     timeMsProvider: () -> Long,
@@ -2046,13 +2111,12 @@ private fun SeriesBottomTransportBar(
     onScrubbingStateChange: (Boolean) -> Unit,
     onSeek: (Long) -> Unit,
     isFullscreen: Boolean,
-    currentSpeed: Float,
-    activePopup: SeriesPlayerPopupType,
+    isSettingsMenuOpen: Boolean,
     onPreviousEpisode: (() -> Unit)?,
     onNextEpisode: (() -> Unit)?,
     hasPreviousEpisode: Boolean,
     hasNextEpisode: Boolean,
-    onTogglePopup: (SeriesPlayerPopupType) -> Unit,
+    onToggleSettingsMenu: () -> Unit,
     onToggleFullscreen: () -> Unit,
     onEnterPip: (() -> Unit)? = null,
     modifier: Modifier = Modifier
@@ -2082,7 +2146,10 @@ private fun SeriesBottomTransportBar(
             val stepMs = seekSec * 1000L
 
             @Composable
-            fun renderLeftButtons(showVolumeSlider: Boolean) {
+            fun renderLeftButtons(
+                showVolumeSlider: Boolean,
+                trailingContent: @Composable () -> Unit = {}
+            ) {
                 FluidTransportIconButton(
                     onClick = { onPreviousEpisode?.invoke() },
                     enabled = hasPreviousEpisode && onPreviousEpisode != null,
@@ -2126,8 +2193,12 @@ private fun SeriesBottomTransportBar(
                     label = "play_btn_scale"
                 )
 
+                var playBounceTrigger by remember { mutableIntStateOf(0) }
                 IconButton(
-                    onClick = { player?.togglePlayPause() },
+                    onClick = {
+                        playBounceTrigger++
+                        player?.togglePlayPause()
+                    },
                     interactionSource = playInteraction,
                     modifier = Modifier
                         .size(34.dp)
@@ -2141,7 +2212,9 @@ private fun SeriesBottomTransportBar(
                         imageVector = if (player?.isPlaying == true) Icons.Default.Pause else Icons.Default.PlayArrow,
                         contentDescription = "Play/Pause",
                         tint = Color.White,
-                        modifier = Modifier.size(24.dp)
+                        modifier = Modifier
+                            .size(24.dp)
+                            .symbolBounce(playBounceTrigger, peakScale = 1.24f)
                     )
                 }
 
@@ -2173,142 +2246,67 @@ private fun SeriesBottomTransportBar(
                     iconSize = 20.dp
                 )
 
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp)
-                ) {
-                    IconButton(
-                        onClick = {
-                            val p = player ?: return@IconButton
-                            if (p.isMuted || p.volume == 0) {
-                                p.setMuted(false)
-                                if (p.volume == 0) p.setVolumeLevel(100)
-                            } else {
-                                p.setMuted(true)
-                            }
-                        },
-                        modifier = Modifier
-                            .size(28.dp)
-                            .pointerHoverIcon(PointerIcon.Hand)
-                    ) {
-                        Icon(
-                            imageVector = when {
-                                player == null || player.isMuted || player.volume == 0 -> Icons.AutoMirrored.Filled.VolumeMute
-                                player.volume < 50 -> Icons.AutoMirrored.Filled.VolumeDown
-                                else -> Icons.AutoMirrored.Filled.VolumeUp
-                            },
-                            contentDescription = "Volume",
-                            tint = Color(0xFFCBD5E1),
-                            modifier = Modifier.size(19.dp)
-                        )
-                    }
-
-                    if (showVolumeSlider) {
+                HoverRevealVolumeControl(
+                    volume = player?.volume ?: 100,
+                    isMuted = player == null || player.isMuted,
+                    showSlider = showVolumeSlider,
+                    onToggleMute = {
+                        val p = player ?: return@HoverRevealVolumeControl
+                        if (p.isMuted || p.volume == 0) {
+                            p.setMuted(false)
+                            if (p.volume == 0) p.setVolumeLevel(100)
+                        } else {
+                            p.setMuted(true)
+                        }
+                    },
+                    sliderWidth = 76.dp,
+                    iconSize = 28.dp,
+                    iconGlyphSize = 19.dp,
+                    sliderContent = { _, onDragStateChange ->
                         SeriesSlickVolumeSlider(
                             volume = if (player == null || player.isMuted) 0 else player.volume,
-                            onVolumeChange = { player?.setVolumeLevel(it) }
+                            onVolumeChange = { player?.setVolumeLevel(it) },
+                            onDragStateChange = onDragStateChange
                         )
-                    }
-                }
+                    },
+                    trailingContent = trailingContent
+                )
             }
 
             @Composable
             fun renderRightButtons() {
-                val ambientEnabled = DesktopAppSettings.state.ambientModeEnabled
-                IconButton(
-                    onClick = {
-                        DesktopAppSettings.update { copy(ambientModeEnabled = !ambientEnabled) }
-                    },
-                    modifier = Modifier
-                        .size(30.dp)
-                        .pointerHoverIcon(PointerIcon.Hand)
-                ) {
-                    AmbientModeIcon(
-                        tint = if (ambientEnabled) ClotubeStudioTokens.CinemaCobalt else Color(0xFF94A3B8),
-                        modifier = Modifier.size(20.dp)
-                    )
-                }
+                LiquidGlassPill {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(if (isCompact) 4.dp else 6.dp)
+                    ) {
+                        SettingsGearButton(
+                            isOpen = isSettingsMenuOpen,
+                            onClick = onToggleSettingsMenu,
+                            size = 30.dp,
+                            iconSize = 19.dp
+                        )
 
-                FluidTransportIconButton(
-                    onClick = { onTogglePopup(SeriesPlayerPopupType.SUBTITLES) },
-                    icon = Icons.Default.ClosedCaption,
-                    contentDescription = "Subtitles",
-                    active = activePopup == SeriesPlayerPopupType.SUBTITLES,
-                    size = 30.dp,
-                    iconSize = 20.dp
-                )
-
-                FluidTransportIconButton(
-                    onClick = { onTogglePopup(SeriesPlayerPopupType.AUDIO) },
-                    icon = Icons.Default.Audiotrack,
-                    contentDescription = "Audio Tracks",
-                    active = activePopup == SeriesPlayerPopupType.AUDIO,
-                    size = 30.dp,
-                    iconSize = 20.dp
-                )
-
-                val seriesSpeedLabel = if (currentSpeed % 1.0f == 0f) {
-                    "${currentSpeed.toInt()}.0x"
-                } else {
-                    "${currentSpeed}x"
-                }
-                val speedInteraction = remember { MutableInteractionSource() }
-                val isSpeedHovered by speedInteraction.collectIsHoveredAsState()
-                val isSpeedPressed by speedInteraction.collectIsPressedAsState()
-                val speedScale by animateFloatAsState(
-                    targetValue = when {
-                        isSpeedPressed -> 0.92f
-                        isSpeedHovered -> 1.08f
-                        else -> 1.0f
-                    },
-                    animationSpec = if (isSpeedPressed) FluidMotionKit.TactilePress
-                                    else FluidMotionKit.SilkSpring,
-                    label = "speed_badge_scale"
-                )
-
-                Surface(
-                    shape = RoundedCornerShape(6.dp),
-                    color = Color(0xFF141924),
-                    border = BorderStroke(1.dp, Color(0xFF222B3D)),
-                    modifier = Modifier
-                        .graphicsLayer {
-                            scaleX = speedScale
-                            scaleY = speedScale
+                        if (onEnterPip != null) {
+                            FluidTransportIconButton(
+                                onClick = onEnterPip,
+                                icon = Icons.Rounded.PictureInPictureAlt,
+                                contentDescription = "Picture in Picture",
+                                size = 30.dp,
+                                iconSize = 18.dp
+                            )
                         }
-                        .clickable(
-                            interactionSource = speedInteraction,
-                            indication = null
-                        ) { onTogglePopup(SeriesPlayerPopupType.SPEED) }
-                        .pointerHoverIcon(PointerIcon.Hand)
-                        .padding(horizontal = 2.dp)
-                ) {
-                    Text(
-                        text = seriesSpeedLabel,
-                        color = Color(0xFFCBD5E1),
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Bold,
-                        style = ClotubeStudioTokens.TabularNumericStyle,
-                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp)
-                    )
-                }
 
-                if (onEnterPip != null) {
-                    FluidTransportIconButton(
-                        onClick = onEnterPip,
-                        icon = Icons.Rounded.PictureInPictureAlt,
-                        contentDescription = "Picture in Picture",
-                        size = 30.dp,
-                        iconSize = 18.dp
-                    )
+                        FluidTransportIconButton(
+                            onClick = onToggleFullscreen,
+                            icon = if (isFullscreen) Icons.Default.FullscreenExit else Icons.Default.Fullscreen,
+                            contentDescription = "Toggle Fullscreen",
+                            size = 30.dp,
+                            iconSize = 20.dp
+                        )
+                    }
                 }
-
-                FluidTransportIconButton(
-                    onClick = onToggleFullscreen,
-                    icon = if (isFullscreen) Icons.Default.FullscreenExit else Icons.Default.Fullscreen,
-                    contentDescription = "Toggle Fullscreen",
-                    size = 30.dp,
-                    iconSize = 20.dp
-                )
             }
 
             if (isUltraCompact) {
@@ -2350,26 +2348,27 @@ private fun SeriesBottomTransportBar(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    // Left Controls: Prev, -10s, Play/Pause, +10s, Next, Volume, Timer
+                    // Left Controls: Prev, -10s, Play/Pause, +10s, Next, Volume + Sliding Timer
                     Row(
                         modifier = Modifier.weight(1f, fill = false),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(if (isCompact) 4.dp else 10.dp)
                     ) {
-                        renderLeftButtons(showVolumeSlider = !isCompact)
-
-                        if (!isCompact) {
-                            Spacer(modifier = Modifier.width(4.dp))
-                        }
-
-                        IsolatedSeriesPlayerTimecode(
-                            player = player,
-                            currentEpisodeId = currentEpisodeId,
-                            timeMsProvider = timeMsProvider,
-                            durationMsProvider = durationMsProvider,
-                            showRemainingTime = showRemainingTime,
-                            onToggleRemainingTime = onToggleRemainingTime,
-                            formatTime = ::formatDuration
+                        renderLeftButtons(
+                            showVolumeSlider = !isUltraCompact,
+                            trailingContent = {
+                                Box(modifier = Modifier.padding(start = if (isCompact) 2.dp else 6.dp)) {
+                                    IsolatedSeriesPlayerTimecode(
+                                        player = player,
+                                        currentEpisodeId = currentEpisodeId,
+                                        timeMsProvider = timeMsProvider,
+                                        durationMsProvider = durationMsProvider,
+                                        showRemainingTime = showRemainingTime,
+                                        onToggleRemainingTime = onToggleRemainingTime,
+                                        formatTime = ::formatDuration
+                                    )
+                                }
+                            }
                         )
                     }
 
@@ -2403,6 +2402,7 @@ private fun FluidTransportIconButton(
     val interactionSource = remember { MutableInteractionSource() }
     val isHovered by interactionSource.collectIsHoveredAsState()
     val isPressed by interactionSource.collectIsPressedAsState()
+    var bounceTrigger by remember { mutableIntStateOf(0) }
 
     val scale by animateFloatAsState(
         targetValue = when {
@@ -2417,7 +2417,10 @@ private fun FluidTransportIconButton(
     )
 
     IconButton(
-        onClick = onClick,
+        onClick = {
+            bounceTrigger++
+            onClick()
+        },
         enabled = enabled,
         interactionSource = interactionSource,
         modifier = modifier
@@ -2437,7 +2440,9 @@ private fun FluidTransportIconButton(
                 isHovered -> Color(0xFFF1F5F9)
                 else -> ClotubeStudioTokens.TextSecondary
             },
-            modifier = Modifier.size(iconSize)
+            modifier = Modifier
+                .size(iconSize)
+                .symbolBounce(bounceTrigger, peakScale = 1.24f)
         )
     }
 }
@@ -2445,11 +2450,19 @@ private fun FluidTransportIconButton(
 @Composable
 private fun SeriesSlickVolumeSlider(
     volume: Int,
-    onVolumeChange: (Int) -> Unit
+    onVolumeChange: (Int) -> Unit,
+    onDragStateChange: (Boolean) -> Unit = {}
 ) {
     val currentOnVolumeChange by rememberUpdatedState(onVolumeChange)
+    val currentOnDragStateChange by rememberUpdatedState(onDragStateChange)
     var isDragging by remember { mutableStateOf(false) }
     val volumeFraction = (volume / 100f).coerceIn(0f, 1f)
+
+    DisposableEffect(Unit) {
+        onDispose {
+            if (isDragging) currentOnDragStateChange(false)
+        }
+    }
 
     BoxWithConstraints(
         modifier = Modifier
@@ -2461,6 +2474,7 @@ private fun SeriesSlickVolumeSlider(
                     val down = awaitFirstDown(requireUnconsumed = false)
                     down.consume()
                     isDragging = true
+                    currentOnDragStateChange(true)
                     val width = size.width.toFloat()
                     if (width > 0f) {
                         val frac = (down.position.x / width).coerceIn(0f, 1f)
@@ -2468,24 +2482,28 @@ private fun SeriesSlickVolumeSlider(
                     }
 
                     val pointerId = down.id
-                    while (true) {
-                        val event = awaitPointerEvent()
-                        val change = event.changes.firstOrNull { it.id == pointerId } ?: break
-                        if (!change.pressed) {
-                            change.consume()
-                            if (width > 0f) {
-                                val frac = (change.position.x / width).coerceIn(0f, 1f)
-                                currentOnVolumeChange((frac * 100).roundToInt())
-                            }
-                            isDragging = false
-                            break
-                        } else {
-                            change.consume()
-                            if (width > 0f) {
-                                val frac = (change.position.x / width).coerceIn(0f, 1f)
-                                currentOnVolumeChange((frac * 100).roundToInt())
+                    try {
+                        while (true) {
+                            val event = awaitPointerEvent()
+                            val change = event.changes.firstOrNull { it.id == pointerId } ?: break
+                            if (!change.pressed) {
+                                change.consume()
+                                if (width > 0f) {
+                                    val frac = (change.position.x / width).coerceIn(0f, 1f)
+                                    currentOnVolumeChange((frac * 100).roundToInt())
+                                }
+                                break
+                            } else {
+                                change.consume()
+                                if (width > 0f) {
+                                    val frac = (change.position.x / width).coerceIn(0f, 1f)
+                                    currentOnVolumeChange((frac * 100).roundToInt())
+                                }
                             }
                         }
+                    } finally {
+                        isDragging = false
+                        currentOnDragStateChange(false)
                     }
                 }
             },

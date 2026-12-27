@@ -350,10 +350,10 @@ fun DesktopReleaseNotesOverlay(
                                     .height(160.dp),
                                 contentAlignment = Alignment.Center
                             ) {
-                                CircularProgressIndicator(
+                                PacedLoadingSpinner(
                                     color = Color(0xFF60A5FA),
                                     strokeWidth = 2.dp,
-                                    modifier = Modifier.size(24.dp)
+                                    size = 24.dp
                                 )
                             }
                         } else {

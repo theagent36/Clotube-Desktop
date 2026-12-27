@@ -34,6 +34,8 @@ dependencies {
     implementation("com.google.http-client:google-http-client-gson:1.45.0")
     implementation("com.google.code.gson:gson:2.11.0")
     implementation("uk.co.caprica:vlcj:4.8.3")
+    implementation("net.java.dev.jna:jna-jpms:5.14.0")
+    implementation("net.java.dev.jna:jna-platform-jpms:5.14.0")
     testImplementation(kotlin("test"))
 }
 
@@ -95,4 +97,14 @@ compose.desktop {
 tasks.withType<ProcessResources> {
     exclude("**/client_secrets*.json")
     exclude("**/client_secrets*.bak")
+}
+
+val isolatedTestAppDataDir = layout.buildDirectory.dir("test-appdata")
+tasks.withType<Test>().configureEach {
+    val dir = isolatedTestAppDataDir.get().asFile
+    environment("APPDATA", dir.absolutePath)
+    doFirst {
+        dir.deleteRecursively()
+        dir.mkdirs()
+    }
 }

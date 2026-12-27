@@ -4,6 +4,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import com.clotube.desktop.image.DesktopCanonicalImageCache
+import com.clotube.desktop.media.VideoEngineType
 import com.google.gson.Gson
 import com.google.gson.GsonBuilder
 import com.google.gson.JsonParser
@@ -21,6 +22,7 @@ data class ClotubeSettings(
     val deltaScanOnStartup: Boolean = true,
 
     // 2. Playback Engine
+    val videoEngine: VideoEngineType = VideoEngineType.LIBVLC,
     val bufferDepthMs: Int = 3000,
     val autoPlayNextEpisode: Boolean = true,
     val resumePlayback: Boolean = true,
@@ -78,7 +80,14 @@ object DesktopAppSettings {
                     true
                 }
 
+                val resolvedEngine = jsonObj.get("videoEngine")
+                    ?.takeIf { it.isJsonPrimitive && it.asJsonPrimitive.isString }
+                    ?.asString
+                    ?.let { raw -> VideoEngineType.entries.firstOrNull { it.name == raw } }
+                    ?: VideoEngineType.LIBVLC
+
                 parsed.copy(
+                    videoEngine = resolvedEngine,
                     subtitleScalePercent = migratedScale,
                     ambientModeEnabled = ambientEnabled
                 )
@@ -90,9 +99,10 @@ object DesktopAppSettings {
         }
     }
 
-    fun update(transform: ClotubeSettings.() -> ClotubeSettings) {
+    fun update(persist: Boolean = true, transform: ClotubeSettings.() -> ClotubeSettings) {
         state = state.transform()
         saveJob?.cancel()
+        if (!persist) return
         saveJob = scope.launch {
             delay(400L)
             try {

@@ -298,11 +298,11 @@ class OttStartupPipelineTest {
                 }
             }
 
-            // Both older in-progress movies must be pinned in active window & retain exact resume positions
+            // Phase 2 V3: Both older in-progress movies AND all 55 watched episodes stay present without eviction
             assertEquals(3_600_000L, DesktopWatchHistoryManager.getPlaybackPosition(email, "maverick"))
             assertEquals(2_400_000L, DesktopWatchHistoryManager.getPlaybackPosition(email, "crime101"))
             assertTrue(DesktopWatchHistoryManager.hasSavedWatchProgress(email, "maverick"))
-            assertTrue(DesktopWatchHistoryManager.snapshotArchivedIds().size >= 7)
+            assertEquals(55, DesktopWatchHistoryManager.getWatchedEpisodeIds(email).size)
 
             // Also verify self-healing promotion when replaceAllFromDrive receives an in-progress archived movie
             val promoted = DesktopWatchHistoryManager.replaceAllFromDrive(

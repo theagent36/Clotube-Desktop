@@ -80,7 +80,9 @@ import com.clotube.desktop.model.DesktopMediaItem
 import com.clotube.desktop.model.GlobalSearchResult
 import com.clotube.desktop.model.SearchMediaType
 import com.clotube.desktop.network.DesktopNetworkMonitor
+import com.clotube.desktop.ui.motion.DetentSheetContainer
 import com.clotube.desktop.ui.motion.FluidMotionKit
+import com.clotube.desktop.ui.motion.rememberFocusGatedRotation
 import com.clotube.desktop.ui.theme.ClotubeStudioTokens
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -524,21 +526,10 @@ fun FigmaWatchlistContent(
 
                     val refreshInteractionSource = remember { MutableInteractionSource() }
                     val isRefreshHovered by refreshInteractionSource.collectIsHoveredAsState()
-                    val iconRotation = if (isRefreshingWatchlist) {
-                        val infiniteTransition = rememberInfiniteTransition(label = "watchlistRefreshSpin")
-                        val angle by infiniteTransition.animateFloat(
-                            initialValue = 0f,
-                            targetValue = 360f,
-                            animationSpec = infiniteRepeatable(
-                                animation = tween(durationMillis = 850, easing = LinearEasing),
-                                repeatMode = RepeatMode.Restart
-                            ),
-                            label = "watchlistRefreshAngle"
-                        )
-                        angle
-                    } else {
-                        0f
-                    }
+                    val iconRotation = rememberFocusGatedRotation(
+                        active = isRefreshingWatchlist,
+                        periodMs = 850
+                    )
 
                     Surface(
                         shape = RoundedCornerShape(8.dp),
@@ -1900,7 +1891,9 @@ private fun <T> StudioAnimatedModalOverlay(
                             onClick = {}
                         )
                 ) {
-                    content(modalToRender)
+                    DetentSheetContainer(onDismiss = onDismiss) {
+                        content(modalToRender)
+                    }
                 }
             }
         }

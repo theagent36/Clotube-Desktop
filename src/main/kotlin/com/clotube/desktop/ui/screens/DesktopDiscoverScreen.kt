@@ -48,7 +48,7 @@ import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.LiveTv
 import androidx.compose.material.icons.rounded.LocalFireDepartment
 import androidx.compose.material.icons.rounded.WifiOff
-import androidx.compose.material3.CircularProgressIndicator
+import com.clotube.desktop.ui.components.PacedLoadingSpinner
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -895,8 +895,8 @@ private fun DiscoverExpandedSubPageView(
             )
 
             if (isLoadingPage) {
-                CircularProgressIndicator(
-                    modifier = Modifier.size(16.dp),
+                PacedLoadingSpinner(
+                    size = 16.dp,
                     strokeWidth = 2.dp,
                     color = ClotubeStudioTokens.CinemaCobalt
                 )
@@ -945,8 +945,8 @@ private fun DiscoverExpandedSubPageView(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
-                        CircularProgressIndicator(
-                            modifier = Modifier.size(22.dp),
+                        PacedLoadingSpinner(
+                            size = 22.dp,
                             strokeWidth = 2.dp,
                             color = ClotubeStudioTokens.CinemaCobalt
                         )
@@ -1028,8 +1028,8 @@ private fun DiscoverExpandedSubPageView(
                                 horizontalArrangement = Arrangement.Center,
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
-                                CircularProgressIndicator(
-                                    modifier = Modifier.size(22.dp),
+                                PacedLoadingSpinner(
+                                    size = 22.dp,
                                     strokeWidth = 2.dp,
                                     color = ClotubeStudioTokens.CinemaCobalt
                                 )
@@ -1272,8 +1272,8 @@ private fun DiscoverSectionTitleRow(
                 letterSpacing = (-0.2).sp
             )
             if (isLoading) {
-                CircularProgressIndicator(
-                    modifier = Modifier.size(14.dp),
+                PacedLoadingSpinner(
+                    size = 14.dp,
                     strokeWidth = 2.dp,
                     color = ClotubeStudioTokens.CinemaCobalt
                 )

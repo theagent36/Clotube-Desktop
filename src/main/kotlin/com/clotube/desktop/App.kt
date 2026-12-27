@@ -208,7 +208,11 @@ fun App(
                         DesktopSequenceSync.pullRemoteSequences(email, effectiveToken, force = false)
                     }
                     withContext(Dispatchers.IO) {
-                        DesktopWatchHistorySync.awaitOrTriggerInitialSync(email, effectiveToken)
+                        if (DesktopWatchHistorySync.isCloudHistorySyncEnabled()) {
+                            DesktopWatchHistorySync.awaitOrTriggerInitialSync(email, effectiveToken)
+                        } else if (DesktopContinueWatchingSnapshotStore.readSnapshot(email) == null) {
+                            HeroSlotStateMachine.onContinueWatchingResolved(null, explicitClear = false)
+                        }
                         DesktopWatchlistSync.syncBidirectional(email, effectiveToken, force = false)
                     }
                     DesktopWatchHistorySync.startAutoRecoveryWorker(email) {

@@ -35,6 +35,9 @@ import androidx.compose.ui.input.pointer.isCtrlPressed
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
+import com.clotube.desktop.ui.motion.LiquidGlassMaterializeContainer
+import com.clotube.desktop.ui.motion.LiquidGlassPill
+import com.clotube.desktop.ui.motion.NumericRollingText
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -183,17 +186,15 @@ fun SubtitleScaleOsdBadge(
     visible: Boolean,
     modifier: Modifier = Modifier
 ) {
-    AnimatedVisibility(
+    LiquidGlassMaterializeContainer(
         visible = visible,
-        enter = fadeIn() + scaleIn(initialScale = 0.92f),
-        exit = fadeOut() + scaleOut(targetScale = 0.95f),
+        initialScale = 0.90f,
+        riseOffsetDp = -8f,
         modifier = modifier
     ) {
-        Surface(
-            shape = RoundedCornerShape(10.dp),
-            color = Color(0xCC0B0E16),
-            border = BorderStroke(1.dp, com.clotube.desktop.ui.theme.ClotubeStudioTokens.CinemaCobalt.copy(alpha = 0.40f)),
-            shadowElevation = 10.dp
+        LiquidGlassPill(
+            cornerRadius = 12.dp,
+            modifier = Modifier.padding(horizontal = 2.dp)
         ) {
             Row(
                 modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
@@ -207,12 +208,18 @@ fun SubtitleScaleOsdBadge(
                     modifier = Modifier.size(18.dp)
                 )
                 Text(
-                    text = "Subtitle Size: $scalePercent%",
+                    text = "Subtitle Size:",
                     color = Color.White,
                     fontSize = 13.sp,
                     fontFamily = FontFamily.Monospace,
-                    fontWeight = FontWeight.Bold,
-                    style = com.clotube.desktop.ui.theme.ClotubeStudioTokens.TabularNumericStyle
+                    fontWeight = FontWeight.Bold
+                )
+                NumericRollingText(
+                    text = "$scalePercent%",
+                    color = com.clotube.desktop.ui.theme.ClotubeStudioTokens.SoftIce,
+                    fontSize = 13.sp,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Bold
                 )
             }
         }

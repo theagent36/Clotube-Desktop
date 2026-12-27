@@ -13,6 +13,7 @@ import com.google.gson.JsonArray
 import com.google.gson.JsonElement
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -33,6 +34,7 @@ import java.io.ByteArrayOutputStream
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
@@ -45,6 +47,7 @@ enum class DesktopSyncPriority(val level: Int) {
 object DesktopWatchHistorySync {
     private const val ACTIVE_SYNC_FILE = "clotube_active_sync.json"
     private const val ARCHIVE_SYNC_FILE = "clotube_archive.json"
+    private const val HISTORY_V3_FILE = DesktopHistoryLedgerV3.CLOUD_FILE_NAME
     private const val CLOUD_PULL_COOLDOWN_MS = 3_000L
     private const val PROGRESS_UPLOAD_INTERVAL_MS = 8_000L
     private const val MAX_V2_PAYLOAD_BYTES = 28 * 1024
@@ -54,6 +57,7 @@ object DesktopWatchHistorySync {
     private val gson = GsonBuilder().disableHtmlEscaping().create()
 
     val syncScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+    private val cachedV3FileId = AtomicReference<String?>(null)
     private val cachedActiveFileId = AtomicReference<String?>(null)
     private val cachedArchiveFileId = AtomicReference<String?>(null)
     private val cachedHistoryFolderId = AtomicReference<String?>(null)
@@ -69,10 +73,33 @@ object DesktopWatchHistorySync {
     val hasCompletedInitialSync: Boolean get() = hasCompletedInitialSyncFlow.value
     private val lastUploadTime = AtomicLong(0L)
     private val isPullingFromCloud = AtomicBoolean(false)
+    private val activeUploadCount = AtomicInteger(0)
     private val exitFlushExecuted = AtomicBoolean(false)
     private val lastCloudPullTimeMs = AtomicLong(0L)
+    @Volatile
     private var debouncedProgressJob: Job? = null
+    @Volatile
     private var backgroundPullJob: Job? = null
+
+    fun isCloudHistorySyncEnabled(): Boolean = DesktopAppSettings.state.autoSyncHistory
+
+    internal fun hasActiveUpload(): Boolean =
+        activeUploadCount.get() > 0 || debouncedProgressJob?.isActive == true
+
+    fun onAutoSyncToggled(enabled: Boolean) {
+        if (!enabled) {
+            debouncedProgressJob?.cancel()
+            debouncedProgressJob = null
+            stopAutoRecoveryWorker()
+        } else if (activeUserEmail.isNotBlank() && DesktopNetworkMonitor.isOnline.value) {
+            syncScope.launch {
+                syncFromCloud(force = true)
+            }
+            startAutoRecoveryWorker(activeUserEmail) {
+                DesktopAuthManager.getCredential(activeUserEmail)?.accessToken ?: activeAccessToken
+            }
+        }
+    }
 
     @Volatile
     private var activeAccessToken: String = ""
@@ -108,6 +135,7 @@ object DesktopWatchHistorySync {
     ): Boolean {
         val normalizedEmail = email.trim()
         if (normalizedEmail.isBlank()) return false
+        if (!isCloudHistorySyncEnabled()) return false
 
         if (hasCompletedInitialSyncFlow.value && configuredEmailForSync.equals(normalizedEmail, ignoreCase = true)) {
             return true
@@ -193,6 +221,7 @@ object DesktopWatchHistorySync {
     }
 
     fun invalidateCache() {
+        cachedV3FileId.set(null)
         cachedActiveFileId.set(null)
         cachedArchiveFileId.set(null)
         cachedHistoryFolderId.set(null)
@@ -215,9 +244,16 @@ object DesktopWatchHistorySync {
         return DesktopContinueWatchingSnapshotStore.normalizeEpochMs(raw)
     }
 
-    private fun buildDriveService(overrideToken: String = ""): Drive? {
+    private fun buildDriveService(
+        overrideToken: String = "",
+        expectedEmail: String = activeUserEmail
+    ): Drive? {
         return try {
-            val credential = DesktopAuthManager.getCredential()
+            val credential = if (expectedEmail.isNotBlank()) {
+                DesktopAuthManager.getCredential(expectedEmail)
+            } else {
+                null
+            }
             val token = overrideToken.ifBlank { activeAccessToken }
             when {
                 credential != null -> {
@@ -315,6 +351,119 @@ object DesktopWatchHistorySync {
         return null
     }
 
+    private fun findAllFilesInHistoryFolder(drive: Drive, historyFolderId: String, fileName: String): List<String> {
+        val scopedRes = drive.files().list()
+            .setQ("'$historyFolderId' in parents and name = '$fileName' and trashed = false")
+            .setOrderBy("modifiedTime desc")
+            .setFields("files(id, parents, modifiedTime)")
+            .setSupportsAllDrives(true)
+            .setIncludeItemsFromAllDrives(true)
+            .setPageSize(20)
+            .execute()
+
+        val scopedIds = scopedRes.files?.mapNotNull { it.id?.takeIf { id -> id.isNotBlank() } }.orEmpty()
+        if (scopedIds.isNotEmpty()) return scopedIds.distinct()
+
+        val globalRes = drive.files().list()
+            .setQ("name = '$fileName' and trashed = false")
+            .setOrderBy("modifiedTime desc")
+            .setFields("files(id, parents, modifiedTime)")
+            .setSupportsAllDrives(true)
+            .setIncludeItemsFromAllDrives(true)
+            .setPageSize(20)
+            .execute()
+
+        val globalFiles = globalRes.files.orEmpty()
+        globalFiles.firstOrNull()?.parents?.firstOrNull()?.takeIf { it.isNotBlank() }?.let {
+            cachedHistoryFolderId.set(it)
+        }
+        return globalFiles.mapNotNull { it.id?.takeIf { id -> id.isNotBlank() } }.distinct()
+    }
+
+    private fun downloadAndMergeArchiveFiles(drive: Drive, historyFolderId: String): Pair<String?, ParsedArchiveSync> {
+        val discoveredIds = linkedSetOf<String>()
+        cachedArchiveFileId.get()?.takeIf { it.isNotBlank() }?.let { discoveredIds.add(it) }
+        discoveredIds.addAll(findAllFilesInHistoryFolder(drive, historyFolderId, ARCHIVE_SYNC_FILE))
+
+        val parsedList = mutableListOf<ParsedArchiveSync>()
+        var primaryFileId: String? = null
+        for (id in discoveredIds) {
+            val raw = downloadJsonFile(drive, id)
+            if (raw != null) {
+                if (primaryFileId == null) primaryFileId = id
+                parsedList.add(parseArchiveJson(raw))
+            } else if (id == cachedArchiveFileId.get()) {
+                cachedArchiveFileId.set(null)
+            }
+        }
+        if (primaryFileId != null) {
+            cachedArchiveFileId.set(primaryFileId)
+        }
+        return primaryFileId to mergeParsedArchives(parsedList)
+    }
+
+    private fun downloadRawBytes(drive: Drive, fileId: String): ByteArray? {
+        return try {
+            val out = ByteArrayOutputStream()
+            drive.files().get(fileId)
+                .setSupportsAllDrives(true)
+                .executeMediaAndDownloadTo(out)
+            out.toByteArray().takeIf { it.isNotEmpty() }
+        } catch (e: GoogleJsonResponseException) {
+            if (e.statusCode == 404) null else throw e
+        }
+    }
+
+    private data class RemoteV3FetchResult(
+        val primaryFileId: String?,
+        val fileCount: Int,
+        val mergedLedger: HistoryLedgerPayloadV3?
+    )
+
+    private fun downloadAndMergeV3Files(drive: Drive, historyFolderId: String): RemoteV3FetchResult {
+        val discoveredIds = linkedSetOf<String>()
+        cachedV3FileId.get()?.takeIf { it.isNotBlank() }?.let { discoveredIds.add(it) }
+        discoveredIds.addAll(findAllFilesInHistoryFolder(drive, historyFolderId, HISTORY_V3_FILE))
+
+        var primaryId: String? = null
+        var validCount = 0
+        var merged: HistoryLedgerPayloadV3? = null
+        for (id in discoveredIds) {
+            val bytes = downloadRawBytes(drive, id)
+            if (bytes == null) {
+                if (id == cachedV3FileId.get()) cachedV3FileId.set(null)
+                continue
+            }
+            val parsed = runCatching { DesktopHistoryLedgerV3.decodeAuto(bytes) }.getOrNull() ?: continue
+            if (primaryId == null) primaryId = id
+            validCount++
+            merged = if (merged == null) parsed else DesktopHistoryLedgerV3.mergeLedgers(merged, parsed)
+        }
+        if (primaryId != null) {
+            cachedV3FileId.set(primaryId)
+        }
+        return RemoteV3FetchResult(primaryId, validCount, merged)
+    }
+
+    private fun migrateLegacyV2FromDrive(drive: Drive, historyFolderId: String): HistoryLedgerPayloadV3? {
+        val activeFileId = cachedActiveFileId.get()
+            ?: findFileInHistoryFolder(drive, historyFolderId, ACTIVE_SYNC_FILE)?.also {
+                cachedActiveFileId.set(it)
+            }
+        val (_, parsedArchive) = downloadAndMergeArchiveFiles(drive, historyFolderId)
+        val activeJson = activeFileId?.let { downloadJsonFile(drive, it) }
+        val parsedActive = if (activeJson != null) parseActiveSyncJson(activeJson) else ParsedActiveSync(emptyMap(), 0L)
+        if (parsedActive.entries.isEmpty() && parsedArchive.watchedIds.isEmpty() && parsedArchive.items.isEmpty()) {
+            return null
+        }
+        return DesktopHistoryLedgerV3.fromV2Sources(
+            activeEntries = parsedActive.entries,
+            archiveIds = parsedArchive.watchedIds,
+            archiveItems = parsedArchive.items,
+            fallbackDeviceId = DesktopWatchHistoryManager.getLocalDeviceId()
+        )
+    }
+
     private fun downloadJsonFile(drive: Drive, fileId: String): String? {
         return try {
             val out = ByteArrayOutputStream()
@@ -337,28 +486,39 @@ object DesktopWatchHistorySync {
         return syncFromCloud(force = force)
     }
 
-    private data class ParsedActiveSync(
+    internal data class ParsedActiveSync(
         val entries: Map<String, DesktopTypedEntry>,
         val latestTimestampMs: Long
     )
 
-    private data class ParsedArchiveSync(
+    internal data class ParsedArchiveSync(
         val watchedIds: Set<String>,
         val items: Map<String, DesktopArchivedHistoryEntry>,
-        val latestTimestampMs: Long
+        val latestTimestampMs: Long,
+        val latestItemTimestampMs: Long = 0L
+    )
+
+    internal data class BuiltActivePayload(
+        val json: String,
+        val activeIds: Set<String>,
+        val overflowItems: List<DesktopArchivedHistoryEntry>,
+        val overflowWatchedIds: Set<String>
     )
 
     /**
-     * Authoritative timestamp-fenced reconciliation with `clotube/History/clotube_active_sync.json`
-     * and `clotube_archive.json` (`v = 2`).
+     * Phase 2 V3 Conflict-Free Item-Level LWW Sync against `clotube/History/clotube_history_v3.json.gz`.
      *
-     * - If `remoteLatestTs > localLatestTs`: Replaces RAM state from Drive, writes `cw_hero_snapshot.json`
-     *   (or `confirmedEmpty = true` if 0 in-progress items), and updates `HeroSlotStateMachine`.
-     * - If `localLatestTs > remoteLatestTs`: Keeps local state and `cw_hero_snapshot.json` authoritative
-     *   (recovering Drive's older history into RAM on cold boot if needed) and pushes local V2 payload to Drive.
-     * - If `remoteLatestTs == localLatestTs`: Hydrates RAM on cold boot while preserving snapshot & Hero state.
+     * - Unions duplicate V3 files on Drive if multiple clients created one concurrently.
+     * - Performs a one-time lossless migration from legacy V2 (`clotube_active_sync.json` +
+     *   `clotube_archive.json`) when V3 does not yet exist on Drive (leaving V2 files intact as backup).
+     * - Merges per item by `(ts, del, dev)` + `clearedAt` watermark so watching Show A on Desktop and
+     *   Show B on Android never overwrites either device's history.
+     * - Uploads back to Drive only when local state differs from Drive (or on first migration/dedup).
      */
     suspend fun syncFromCloud(force: Boolean = false, overrideToken: String = ""): Boolean = withContext(Dispatchers.IO) {
+        if (!isCloudHistorySyncEnabled()) {
+            return@withContext false
+        }
         if (overrideToken.isNotBlank()) {
             activeAccessToken = overrideToken
         }
@@ -375,228 +535,112 @@ object DesktopWatchHistorySync {
         }
         var succeeded = false
         try {
-            val drive = buildDriveService(overrideToken) ?: return@withContext false
+            val email = activeUserEmail.ifBlank { DesktopProfileManager.getActiveEmail().orEmpty() }
+            DesktopWatchHistoryManager.ensureLedgerLoaded(email)
+            val startSessionGen = DesktopWatchHistoryManager.getProfileSessionGeneration()
+
+            val drive = buildDriveService(overrideToken, expectedEmail = email) ?: return@withContext false
             val historyFolderId = resolveHistoryFolderId(drive)
 
-            val activeFileId = cachedActiveFileId.get()
-                ?: findFileInHistoryFolder(drive, historyFolderId, ACTIVE_SYNC_FILE)?.also {
-                    cachedActiveFileId.set(it)
-                }
+            val v3Fetch = downloadAndMergeV3Files(drive, historyFolderId)
+            val remoteV3Exists = v3Fetch.mergedLedger != null
+            val remoteLedger = v3Fetch.mergedLedger ?: migrateLegacyV2FromDrive(drive, historyFolderId) ?: HistoryLedgerPayloadV3()
 
-            val archiveFileId = cachedArchiveFileId.get()
-                ?: findFileInHistoryFolder(drive, historyFolderId, ARCHIVE_SYNC_FILE)?.also {
-                    cachedArchiveFileId.set(it)
-                }
-
-            val activeJson = activeFileId?.let { downloadJsonFile(drive, it) }
-            val archiveJson = archiveFileId?.let { downloadJsonFile(drive, it) }
-
-            val parsedActive = if (activeJson != null) parseActiveSyncJson(activeJson) else ParsedActiveSync(emptyMap(), 0L)
-            val parsedArchive = if (archiveJson != null) {
-                parseArchiveJson(archiveJson)
-            } else {
-                ParsedArchiveSync(emptySet(), emptyMap(), 0L)
-            }
-
-            val activeEntries = parsedActive.entries
-            val archivedIds = parsedArchive.watchedIds
-            val archivedMetadata = parsedArchive.items
-
-            val remoteLatestTs = if (activeJson != null) {
-                parsedActive.latestTimestampMs
-            } else {
-                parsedArchive.latestTimestampMs
-            }
-
-            val email = activeUserEmail.ifBlank { DesktopProfileManager.getActiveEmail().orEmpty() }
+            // Recover newer cold-boot Hero snapshot if local ledger predates it
             val localSnap = if (email.isNotBlank()) DesktopContinueWatchingSnapshotStore.readSnapshot(email) else null
-            val localShelfSnap = if (email.isNotBlank()) DesktopContinueWatchingSnapshotStore.readShelfSnapshot(email) else null
             val localSnapTs = DesktopContinueWatchingSnapshotStore.normalizeEpochMs(localSnap?.updatedAt ?: 0L)
-            val localShelfTs = DesktopContinueWatchingSnapshotStore.normalizeEpochMs(localShelfSnap?.updatedAt ?: 0L)
-            val localRamTs = DesktopWatchHistoryManager.getLatestTimestampMs()
-            val localLatestTs = maxOf(localRamTs, localSnapTs, localShelfTs)
+            val preMergeSnapshot = DesktopWatchHistoryManager.snapshotLedgerV3()
 
-            when {
-                remoteLatestTs > localLatestTs -> {
-                    DesktopWatchHistoryManager.replaceAllFromDrive(
-                        activeEntries = activeEntries,
-                        archiveIds = archivedIds,
-                        archiveMetadata = archivedMetadata,
-                        remoteLatestTs = remoteLatestTs
+            if (localSnap != null &&
+                !localSnap.confirmedEmpty &&
+                localSnap.mediaId.isNotBlank() &&
+                localSnapTs > maxOf(preMergeSnapshot.effectiveUpdatedAt(), remoteLedger.clearedAt)
+            ) {
+                val recovered = DesktopWatchHistoryManager.applySnapshotRecovery(
+                    email = email,
+                    snapshot = localSnap,
+                    persistShelfSnapshot = false,
+                    expectedProfileSessionGeneration = startSessionGen
+                )
+                if (!recovered) return@withContext false
+            }
+
+            val mergeResult = DesktopWatchHistoryManager.mergeAndApplyLedgerV3(
+                email = email,
+                remoteLedger = remoteLedger,
+                expectedProfileSessionGeneration = startSessionGen,
+                markDirtyIf = { _, _ -> !remoteV3Exists },
+                persistIfChanged = true
+            ) ?: return@withContext false
+
+            val merged = mergeResult.merged
+            val shouldUpload = !remoteV3Exists ||
+                v3Fetch.fileCount > 1 ||
+                mergeResult.wasDirty ||
+                merged.differsFrom(remoteLedger)
+
+            if (DesktopWatchHistoryManager.getProfileSessionGeneration() != startSessionGen) {
+                return@withContext false
+            }
+
+            // Persist Continue Watching snapshots & Hero state from merged V3 table
+            val cwItem = DesktopWatchHistoryManager.resolveLatestContinueWatching(email)
+            val resolvedTs = merged.effectiveUpdatedAt()
+            if (email.isNotBlank()) {
+                val snapshotPayload = cwItem ?: ContinueWatchingDisplayData(
+                    mediaId = "",
+                    confirmedEmpty = true,
+                    updatedAt = resolvedTs
+                )
+                DesktopContinueWatchingSnapshotStore.writeSnapshot(email, snapshotPayload)
+                val cachedLib = DesktopLibraryCache.loadSync(email)
+                val shelfItems = DesktopWatchHistoryManager.getContinueWatching(
+                    email,
+                    cachedLib?.movies.orEmpty(),
+                    cachedLib?.series.orEmpty()
+                )
+                DesktopContinueWatchingSnapshotStore.writeShelfSnapshot(
+                    userEmail = email,
+                    items = shelfItems,
+                    updatedAt = resolvedTs,
+                    confirmedEmpty = shelfItems.isEmpty()
+                )
+            }
+            HeroSlotStateMachine.onContinueWatchingResolved(
+                item = cwItem,
+                explicitClear = (cwItem == null)
+            )
+
+            if (shouldUpload && isCloudHistorySyncEnabled()) {
+                val uploaded = uploadV3LedgerLockedSafe(
+                    drive = drive,
+                    historyFolderId = historyFolderId,
+                    payload = merged,
+                    priority = DesktopSyncPriority.CRITICAL_WATCH_STATE
+                )
+                if (uploaded) {
+                    DesktopWatchHistoryManager.markLedgerUploaded(
+                        email = email,
+                        uploadedGeneration = mergeResult.genAtMerge,
+                        expectedProfileSessionGeneration = startSessionGen
                     )
-                    val cwItem = DesktopWatchHistoryManager.resolveLatestContinueWatching(email)
-                    if (email.isNotBlank()) {
-                        val snapshotPayload = cwItem ?: ContinueWatchingDisplayData(
-                            mediaId = "",
-                            confirmedEmpty = true,
-                            updatedAt = remoteLatestTs
-                        )
-                        DesktopContinueWatchingSnapshotStore.writeSnapshot(email, snapshotPayload)
-                        val cachedLib = DesktopLibraryCache.loadSync(email)
-                        val shelfItems = DesktopWatchHistoryManager.getContinueWatching(
-                            email,
-                            cachedLib?.movies.orEmpty(),
-                            cachedLib?.series.orEmpty()
-                        )
-                        DesktopContinueWatchingSnapshotStore.writeShelfSnapshot(
-                            userEmail = email,
-                            items = shelfItems,
-                            updatedAt = remoteLatestTs,
-                            confirmedEmpty = shelfItems.isEmpty()
-                        )
-                    }
-                    HeroSlotStateMachine.onContinueWatchingResolved(
-                        item = cwItem,
-                        explicitClear = (cwItem == null)
-                    )
-                    println("[ClotubeSync] Remote newer ($remoteLatestTs > $localLatestTs): activeEntries=${activeEntries.size}, cw=${cwItem?.mediaId ?: "none"}")
                 }
-
-                localLatestTs > remoteLatestTs -> {
-                    val ramWasEmpty = DesktopWatchHistoryManager.snapshotEntries().isEmpty()
-                    if (ramWasEmpty && (localSnap != null || (localShelfSnap != null && localShelfSnap.items.isNotEmpty()))) {
-                        val isExplicitLocalClear = localSnap != null &&
-                            localSnap.confirmedEmpty &&
-                            localSnap.mediaId.isBlank() &&
-                            localSnapTs >= localShelfTs
-                        if (isExplicitLocalClear) {
-                            // Local history was explicitly cleared while offline/before exit
-                            DesktopWatchHistoryManager.replaceAllFromDrive(
-                                activeEntries = emptyMap(),
-                                archiveIds = emptySet(),
-                                archiveMetadata = emptyMap(),
-                                remoteLatestTs = localLatestTs
-                            )
-                            HeroSlotStateMachine.onContinueWatchingResolved(null, explicitClear = true)
-                        } else {
-                            // Seed older Drive history into RAM and restore all newer local shelf items + hero snapshot
-                            DesktopWatchHistoryManager.replaceAllFromDrive(
-                                activeEntries = activeEntries,
-                                archiveIds = archivedIds,
-                                archiveMetadata = archivedMetadata,
-                                remoteLatestTs = remoteLatestTs
-                            )
-                            if (localShelfSnap != null && localShelfSnap.items.isNotEmpty()) {
-                                localShelfSnap.items.asReversed().forEachIndexed { idx, shelfItem ->
-                                    val asDisplay = ContinueWatchingDisplayData(
-                                        mediaId = shelfItem.mediaId,
-                                        seriesId = shelfItem.seriesId,
-                                        isSeries = shelfItem.isSeries,
-                                        displayHeader = shelfItem.subtitle,
-                                        displayTitle = shelfItem.title,
-                                        seriesTitle = if (shelfItem.isSeries) shelfItem.title else null,
-                                        seasonNumber = shelfItem.seasonNumber,
-                                        episodeNumber = shelfItem.episodeNumber,
-                                        episodeTitle = shelfItem.episodeTitle.takeIf { it.isNotBlank() },
-                                        canonicalArtworkUrl = shelfItem.thumbnailUrl.ifBlank { shelfItem.fallbackThumbnailUrl },
-                                        progressFraction = shelfItem.progressFraction,
-                                        currentPositionMs = shelfItem.positionMs,
-                                        durationMs = shelfItem.durationMs,
-                                        updatedAt = shelfItem.timestamp,
-                                        confirmedEmpty = false
-                                    )
-                                    DesktopWatchHistoryManager.applySnapshotRecovery(
-                                        email = email,
-                                        snapshot = asDisplay,
-                                        persistShelfSnapshot = (idx == localShelfSnap.items.lastIndex && localSnap == null)
-                                    )
-                                }
-                            }
-                            if (localSnap != null && !localSnap.confirmedEmpty && localSnap.mediaId.isNotBlank()) {
-                                DesktopWatchHistoryManager.applySnapshotRecovery(email, localSnap, persistShelfSnapshot = true)
-                            }
-                            val resolved = DesktopWatchHistoryManager.resolveLatestContinueWatching(email) ?: localSnap
-                            HeroSlotStateMachine.onContinueWatchingResolved(resolved, explicitClear = (resolved == null))
-                        }
-                    } else {
-                        val cwItem = DesktopWatchHistoryManager.resolveLatestContinueWatching(email)
-                        if (cwItem != null) {
-                            HeroSlotStateMachine.onContinueWatchingResolved(cwItem, explicitClear = false)
-                        }
-                    }
-
-                    // Push authoritative local V2 payload so Android/other devices catch up
-                    executeDirectUpload(
-                        priority = DesktopSyncPriority.CRITICAL_WATCH_STATE,
-                        updateArchive = false,
-                        overrideToken = overrideToken
-                    )
-                    println("[ClotubeSync] Local newer ($localLatestTs > $remoteLatestTs): kept local snapshot & pushed V2 payload to Drive")
-                }
-
-                else -> {
-                    val ramIsEmpty = DesktopWatchHistoryManager.snapshotEntries().isEmpty()
-                    if (ramIsEmpty && (activeEntries.isNotEmpty() || archivedIds.isNotEmpty())) {
-                        val promotedFromArchive = DesktopWatchHistoryManager.replaceAllFromDrive(
-                            activeEntries = activeEntries,
-                            archiveIds = archivedIds,
-                            archiveMetadata = archivedMetadata,
-                            remoteLatestTs = remoteLatestTs
-                        )
-                        val cwItem = DesktopWatchHistoryManager.resolveLatestContinueWatching(email)
-                        if (email.isNotBlank()) {
-                            val snapshotPayload = cwItem ?: ContinueWatchingDisplayData(
-                                mediaId = "",
-                                confirmedEmpty = true,
-                                updatedAt = remoteLatestTs
-                            )
-                            DesktopContinueWatchingSnapshotStore.writeSnapshot(email, snapshotPayload)
-                            val cachedLib = DesktopLibraryCache.loadSync(email)
-                            val shelfItems = DesktopWatchHistoryManager.getContinueWatching(
-                                email,
-                                cachedLib?.movies.orEmpty(),
-                                cachedLib?.series.orEmpty()
-                            )
-                            DesktopContinueWatchingSnapshotStore.writeShelfSnapshot(
-                                userEmail = email,
-                                items = shelfItems,
-                                updatedAt = remoteLatestTs,
-                                confirmedEmpty = shelfItems.isEmpty()
-                            )
-                        }
-                        HeroSlotStateMachine.onContinueWatchingResolved(
-                            item = cwItem,
-                            explicitClear = (cwItem == null)
-                        )
-                        if (promotedFromArchive) {
-                            pushHistoryAsync(force = true, updateArchive = true)
-                        }
-                    } else if (ramIsEmpty && activeJson == null && archiveJson == null) {
-                        if (email.isNotBlank() && localSnap == null) {
-                            DesktopContinueWatchingSnapshotStore.writeSnapshot(
-                                email,
-                                ContinueWatchingDisplayData(
-                                    mediaId = "",
-                                    confirmedEmpty = true,
-                                    updatedAt = 0L
-                                )
-                            )
-                            DesktopContinueWatchingSnapshotStore.writeShelfSnapshot(
-                                userEmail = email,
-                                items = emptyList(),
-                                updatedAt = 0L,
-                                confirmedEmpty = true
-                            )
-                        }
-                        HeroSlotStateMachine.onContinueWatchingResolved(null, explicitClear = true)
-                    } else if (!HeroSlotStateMachine.hasResolvedContinueWatchingLatch &&
-                        !HeroSlotStateMachine.hasConfirmedEmptyHistoryLatch
-                    ) {
-                        val cwItem = DesktopWatchHistoryManager.resolveLatestContinueWatching(email)
-                        HeroSlotStateMachine.onContinueWatchingResolved(
-                            item = cwItem,
-                            explicitClear = (cwItem == null)
-                        )
-                    }
-                    println("[ClotubeSync] Drive & local timestamps aligned ($remoteLatestTs)")
-                }
+            } else if (!mergeResult.wasDirty && !mergeResult.changedLocal) {
+                DesktopWatchHistoryManager.markLedgerUploaded(
+                    email = email,
+                    uploadedGeneration = mergeResult.genAtMerge,
+                    expectedProfileSessionGeneration = startSessionGen
+                )
             }
 
             lastCloudPullTimeMs.set(System.currentTimeMillis())
+            println("[ClotubeSync] V3 LWW sync ok: items=${merged.items.size}, remoteV3=$remoteV3Exists, uploaded=$shouldUpload, clearedAt=${merged.clearedAt}")
             succeeded = true
             true
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
-            println("[ClotubeSync] Direct Drive pull failed: ${e.message}")
+            println("[ClotubeSync] V3 Drive sync failed: ${e.message}")
             false
         } finally {
             isPullingFromCloud.set(false)
@@ -614,7 +658,7 @@ object DesktopWatchHistorySync {
         }
     }
 
-    private fun parseActiveSyncJson(remoteJson: String): ParsedActiveSync {
+    internal fun parseActiveSyncJson(remoteJson: String): ParsedActiveSync {
         val result = mutableMapOf<String, DesktopTypedEntry>()
         val root = JsonParser.parseString(remoteJson).asJsonObject
         val updatedAt = normalizeTimestampMs(optLong(root, "updatedAt") ?: 0L)
@@ -722,13 +766,48 @@ object DesktopWatchHistorySync {
         return ParsedActiveSync(entries = result, latestTimestampMs = maxTs)
     }
 
-    private fun parseArchiveJson(archiveJson: String): ParsedArchiveSync {
+    internal fun mergeParsedArchives(archives: List<ParsedArchiveSync>): ParsedArchiveSync {
+        val mergedIds = LinkedHashSet<String>()
+        val mergedItems = LinkedHashMap<String, DesktopArchivedHistoryEntry>()
+        var maxRootTs = 0L
+        var maxItemTs = 0L
+
+        for (archive in archives) {
+            maxRootTs = maxOf(maxRootTs, archive.latestTimestampMs)
+            maxItemTs = maxOf(maxItemTs, archive.latestItemTimestampMs)
+            mergedIds.addAll(archive.watchedIds)
+            for ((id, item) in archive.items) {
+                val existing = mergedItems[id]
+                val itemTs = normalizeTimestampMs(item.timestamp)
+                val existingTs = normalizeTimestampMs(existing?.timestamp ?: 0L)
+                if (existing == null || itemTs >= existingTs) {
+                    mergedItems[id] = item
+                }
+            }
+        }
+        for (item in mergedItems.values) {
+            if (item.isWatched) {
+                mergedIds.add(item.id)
+            } else {
+                mergedIds.remove(item.id)
+            }
+        }
+        return ParsedArchiveSync(
+            watchedIds = mergedIds,
+            items = mergedItems,
+            latestTimestampMs = maxOf(maxRootTs, maxItemTs),
+            latestItemTimestampMs = maxItemTs
+        )
+    }
+
+    internal fun parseArchiveJson(archiveJson: String): ParsedArchiveSync {
         val ids = mutableSetOf<String>()
         val items = mutableMapOf<String, DesktopArchivedHistoryEntry>()
-        var maxTs = 0L
+        var rootUpdatedAt = 0L
+        var maxItemTs = 0L
         try {
             val root = JsonParser.parseString(archiveJson).asJsonObject
-            maxTs = normalizeTimestampMs(optLong(root, "updatedAt") ?: 0L)
+            rootUpdatedAt = normalizeTimestampMs(optLong(root, "updatedAt") ?: 0L)
 
             root.get("watchedIds")?.takeIf { it.isJsonArray }?.asJsonArray?.forEach { el ->
                 if (el != null && !el.isJsonNull && el.isJsonPrimitive) {
@@ -748,7 +827,7 @@ object DesktopWatchHistorySync {
                 val ts = normalizeTimestampMs(
                     optLong(obj, "ts") ?: optLong(obj, "timestamp") ?: optLong(obj, "timestampMs") ?: 0L
                 )
-                if (ts > maxTs) maxTs = ts
+                if (ts > maxItemTs) maxItemTs = ts
 
                 val isWatched = optBoolean(obj, "w") ?: optBoolean(obj, "isWatched") ?: true
                 val seriesId = (optString(obj, "sid") ?: optString(obj, "seriesId"))?.trim()?.ifBlank { null }
@@ -771,7 +850,12 @@ object DesktopWatchHistorySync {
         } catch (e: Exception) {
             println("[ClotubeSync] Could not parse $ARCHIVE_SYNC_FILE: ${e.message}")
         }
-        return ParsedArchiveSync(watchedIds = ids, items = items, latestTimestampMs = maxTs)
+        return ParsedArchiveSync(
+            watchedIds = ids,
+            items = items,
+            latestTimestampMs = if (items.isNotEmpty()) maxItemTs else maxOf(rootUpdatedAt, maxItemTs),
+            latestItemTimestampMs = maxItemTs
+        )
     }
 
     private fun optString(obj: JsonObject, key: String): String? {
@@ -798,7 +882,10 @@ object DesktopWatchHistorySync {
         return runCatching { el.asBoolean }.getOrNull()
     }
 
-    private fun buildActiveSyncJsonString(entries: Map<String, DesktopTypedEntry>): String {
+    internal fun buildActiveSyncPayload(
+        entries: Map<String, DesktopTypedEntry>,
+        maxPayloadBytes: Int = MAX_V2_PAYLOAD_BYTES
+    ): BuiltActivePayload {
         val itemSuffixes = listOf(
             "_title", "_pos", "_dur", "_fraction", "_timestamp",
             "_is_watched", "_is_series", "_series_id", "_season_num", "_episode_num"
@@ -820,8 +907,18 @@ object DesktopWatchHistorySync {
 
         val watchedArr = JsonArray()
         val activeArr = JsonArray()
+        val includedActiveIds = LinkedHashSet<String>()
+        val overflowItems = mutableListOf<DesktopArchivedHistoryEntry>()
+        val overflowWatchedIds = LinkedHashSet<String>()
         var maxPayloadTs = normalizeTimestampMs(
             (entries["global_latest_timestamp"]?.value as? Number)?.toLong() ?: 0L
+        )
+
+        data class PreparedItem(
+            val id: String,
+            val ts: Long,
+            val entry: DesktopArchivedHistoryEntry,
+            val jsonObj: JsonObject
         )
 
         val sortedItems = itemIds.mapNotNull { id ->
@@ -835,13 +932,23 @@ object DesktopWatchHistorySync {
             val explicitWatched = entries["${id}_is_watched"]?.value as? Boolean
             val isWatched = explicitWatched ?: (frac >= 0.90f)
             val seriesId = (entries["${id}_series_id"]?.value as? String)?.ifBlank { null }
-            val sNum = (entries["${id}_season_num"]?.value as? Number)?.toInt()
-            val eNum = (entries["${id}_episode_num"]?.value as? Number)?.toInt()
+            val sNum = (entries["${id}_season_num"]?.value as? Number)?.toInt() ?: 0
+            val eNum = (entries["${id}_episode_num"]?.value as? Number)?.toInt() ?: 0
 
-            if (isWatched) watchedArr.add(id)
             if (ts <= 0L && pos <= 0L && dur <= 0L && !isWatched) return@mapNotNull null
 
-            ts to JsonObject().apply {
+            val archivedCopy = DesktopArchivedHistoryEntry(
+                id = id,
+                title = title,
+                positionMs = pos,
+                durationMs = dur,
+                timestamp = ts,
+                isWatched = isWatched,
+                seriesId = seriesId,
+                seasonNumber = sNum,
+                episodeNumber = eNum
+            )
+            val jsonObj = JsonObject().apply {
                 addProperty("id", id)
                 addProperty("t", title)
                 addProperty("p", pos)
@@ -849,16 +956,28 @@ object DesktopWatchHistorySync {
                 addProperty("ts", ts)
                 addProperty("w", isWatched)
                 if (!seriesId.isNullOrBlank()) addProperty("sid", seriesId)
-                if (sNum != null && sNum > 0) addProperty("sn", sNum)
-                if (eNum != null && eNum > 0) addProperty("en", eNum)
+                if (sNum > 0) addProperty("sn", sNum)
+                if (eNum > 0) addProperty("en", eNum)
             }
-        }.sortedByDescending { it.first }
+            PreparedItem(id, ts, archivedCopy, jsonObj)
+        }.sortedByDescending { it.ts }
 
-        for ((_, obj) in sortedItems) {
-            activeArr.add(obj)
-            if (gson.toJson(activeArr).toByteArray(Charsets.UTF_8).size > MAX_V2_PAYLOAD_BYTES) {
-                activeArr.remove(activeArr.size() - 1)
-                break
+        var payloadFull = false
+        for (item in sortedItems) {
+            if (!payloadFull) {
+                activeArr.add(item.jsonObj)
+                if (gson.toJson(activeArr).toByteArray(Charsets.UTF_8).size > maxPayloadBytes) {
+                    activeArr.remove(activeArr.size() - 1)
+                    payloadFull = true
+                } else {
+                    includedActiveIds.add(item.id)
+                    if (item.entry.isWatched) watchedArr.add(item.id)
+                    continue
+                }
+            }
+            overflowItems.add(item.entry)
+            if (item.entry.isWatched) {
+                overflowWatchedIds.add(item.id)
             }
         }
 
@@ -892,10 +1011,93 @@ object DesktopWatchHistorySync {
             add("resume", resumeObj)
             add("watchedIds", watchedArr)
         }
-        return gson.toJson(root)
+        return BuiltActivePayload(
+            json = gson.toJson(root),
+            activeIds = includedActiveIds,
+            overflowItems = overflowItems,
+            overflowWatchedIds = overflowWatchedIds
+        )
     }
 
-    private fun buildArchiveJsonString(
+    internal fun mergeArchiveState(
+        remoteParsed: ParsedArchiveSync,
+        localArchivedItems: Map<String, DesktopArchivedHistoryEntry>,
+        localArchivedIds: Set<String>,
+        activeSnapshot: Map<String, DesktopTypedEntry>,
+        overflowItems: List<DesktopArchivedHistoryEntry>,
+        overflowWatchedIds: Set<String>,
+        pendingArchiveDeletes: Set<String>
+    ): Pair<Set<String>, Map<String, DesktopArchivedHistoryEntry>> {
+        val mergedItems = LinkedHashMap<String, DesktopArchivedHistoryEntry>()
+        for ((id, remoteItem) in remoteParsed.items) {
+            if (id in pendingArchiveDeletes) continue
+            mergedItems[id] = remoteItem
+        }
+
+        fun upsertItem(item: DesktopArchivedHistoryEntry) {
+            if (item.id in pendingArchiveDeletes) return
+            val existing = mergedItems[item.id]
+            val itemTs = normalizeTimestampMs(item.timestamp)
+            val existingTs = normalizeTimestampMs(existing?.timestamp ?: 0L)
+            if (existing == null || itemTs >= existingTs) {
+                mergedItems[item.id] = item
+            }
+        }
+
+        localArchivedItems.values.forEach(::upsertItem)
+        overflowItems.forEach(::upsertItem)
+
+        // Mirror currently watched active items into archive as a durable backup so
+        // truncations or single-file overwrites never lose completed episodes.
+        val activeWatchedSuffix = "_is_watched"
+        val unwatchedOverrides = mutableSetOf<String>()
+        val activeIds = activeSnapshot.keys
+            .filter { it.endsWith(activeWatchedSuffix) && !it.startsWith("series_resume_") && !it.startsWith("global_") }
+            .map { it.removeSuffix(activeWatchedSuffix) }
+            .distinct()
+
+        for (id in activeIds) {
+            if (id in pendingArchiveDeletes) continue
+            val isWatched = activeSnapshot["${id}_is_watched"]?.value as? Boolean ?: continue
+            val ts = normalizeTimestampMs((activeSnapshot["${id}_timestamp"]?.value as? Number)?.toLong() ?: 0L)
+            if (isWatched) {
+                upsertItem(
+                    DesktopArchivedHistoryEntry(
+                        id = id,
+                        title = (activeSnapshot["${id}_title"]?.value as? String).orEmpty(),
+                        positionMs = (activeSnapshot["${id}_pos"]?.value as? Number)?.toLong() ?: 0L,
+                        durationMs = (activeSnapshot["${id}_dur"]?.value as? Number)?.toLong() ?: 0L,
+                        timestamp = ts,
+                        isWatched = true,
+                        seriesId = (activeSnapshot["${id}_series_id"]?.value as? String)?.ifBlank { null },
+                        seasonNumber = (activeSnapshot["${id}_season_num"]?.value as? Number)?.toInt() ?: 0,
+                        episodeNumber = (activeSnapshot["${id}_episode_num"]?.value as? Number)?.toInt() ?: 0
+                    )
+                )
+            } else {
+                val remoteTs = normalizeTimestampMs(mergedItems[id]?.timestamp ?: 0L)
+                if (ts >= remoteTs) {
+                    mergedItems.remove(id)
+                    unwatchedOverrides.add(id)
+                }
+            }
+        }
+
+        val mergedIds = LinkedHashSet<String>()
+        remoteParsed.watchedIds.filterTo(mergedIds) { it !in pendingArchiveDeletes && it !in unwatchedOverrides }
+        localArchivedIds.filterTo(mergedIds) { it !in pendingArchiveDeletes && it !in unwatchedOverrides }
+        overflowWatchedIds.filterTo(mergedIds) { it !in pendingArchiveDeletes }
+        for (item in mergedItems.values) {
+            if (item.isWatched) {
+                mergedIds.add(item.id)
+            } else {
+                mergedIds.remove(item.id)
+            }
+        }
+        return mergedIds to mergedItems
+    }
+
+    internal fun buildArchiveJsonString(
         archiveIds: Set<String>,
         archivedItems: Map<String, DesktopArchivedHistoryEntry>
     ): String {
@@ -903,13 +1105,16 @@ object DesktopWatchHistorySync {
         archiveIds.sorted().forEach { arr.add(it) }
 
         val itemsArr = JsonArray()
+        var maxItemTs = 0L
         archivedItems.values.sortedByDescending { it.timestamp }.forEach { item ->
+            val normalizedTs = normalizeTimestampMs(item.timestamp)
+            if (normalizedTs > maxItemTs) maxItemTs = normalizedTs
             itemsArr.add(JsonObject().apply {
                 addProperty("id", item.id)
                 addProperty("t", item.title)
                 addProperty("p", item.positionMs)
                 addProperty("d", item.durationMs)
-                addProperty("ts", normalizeTimestampMs(item.timestamp))
+                addProperty("ts", normalizedTs)
                 addProperty("w", item.isWatched)
                 if (!item.seriesId.isNullOrBlank()) addProperty("sid", item.seriesId)
                 if (item.seasonNumber > 0) addProperty("sn", item.seasonNumber)
@@ -919,94 +1124,186 @@ object DesktopWatchHistorySync {
 
         val root = JsonObject().apply {
             addProperty("v", 2)
-            addProperty("updatedAt", System.currentTimeMillis())
+            addProperty("updatedAt", maxItemTs)
             add("watchedIds", arr)
             add("items", itemsArr)
         }
         return gson.toJson(root)
     }
 
-    suspend fun executeDirectUpload(
-        priority: DesktopSyncPriority = DesktopSyncPriority.CRITICAL_WATCH_STATE,
-        updateArchive: Boolean = false,
-        overrideToken: String = ""
-    ): Boolean = uploadMutex.withLock {
-        withContext(NonCancellable + Dispatchers.IO) {
-            try {
-                val drive = buildDriveService(overrideToken) ?: return@withContext false
-                val historyFolderId = resolveHistoryFolderId(drive)
-
-                val activeSnapshot = DesktopWatchHistoryManager.snapshotEntries()
-                val activeJson = buildActiveSyncJsonString(activeSnapshot)
-                val activeMedia = ByteArrayContent.fromString("application/json", activeJson)
-
-                val activeOk = upsertHistoryFile(
+    private suspend fun uploadV3LedgerLockedSafe(
+        drive: Drive,
+        historyFolderId: String,
+        payload: HistoryLedgerPayloadV3,
+        priority: DesktopSyncPriority
+    ): Boolean {
+        activeUploadCount.incrementAndGet()
+        try {
+            return uploadMutex.withLock {
+                upsertBinaryHistoryFile(
                     drive = drive,
                     historyFolderId = historyFolderId,
-                    fileName = ACTIVE_SYNC_FILE,
-                    cachedIdRef = cachedActiveFileId,
-                    mediaContent = activeMedia,
+                    fileName = HISTORY_V3_FILE,
+                    cachedIdRef = cachedV3FileId,
+                    mimeType = "application/gzip",
+                    bytes = DesktopHistoryLedgerV3.encodeGzip(payload),
                     priority = priority
                 )
+            }
+        } finally {
+            activeUploadCount.decrementAndGet()
+        }
+    }
 
-                if (updateArchive) {
-                    val activeItemIds = activeSnapshot.keys
-                        .filter { it.endsWith("_timestamp") && !it.startsWith("series_resume_") && !it.startsWith("global_") }
-                        .map { it.removeSuffix("_timestamp") }
-                        .toSet()
-
-                    val archiveFileId = cachedArchiveFileId.get()
-                        ?: findFileInHistoryFolder(drive, historyFolderId, ARCHIVE_SYNC_FILE)?.also {
-                            cachedArchiveFileId.set(it)
-                        }
-                    val remoteArchiveRaw = archiveFileId?.let { downloadJsonFile(drive, it) }
-                    val remoteParsed = if (!remoteArchiveRaw.isNullOrBlank()) {
-                        parseArchiveJson(remoteArchiveRaw)
-                    } else {
-                        ParsedArchiveSync(emptySet(), emptyMap(), 0L)
-                    }
-
-                    val mergedItems = LinkedHashMap<String, DesktopArchivedHistoryEntry>()
-                    for ((id, remoteItem) in remoteParsed.items) {
-                        if (id !in activeItemIds) {
-                            mergedItems[id] = remoteItem
-                        }
-                    }
-                    for ((id, localItem) in DesktopWatchHistoryManager.snapshotArchivedItems()) {
-                        if (id in activeItemIds) continue
-                        val existing = mergedItems[id]
-                        if (existing == null || normalizeTimestampMs(localItem.timestamp) >= normalizeTimestampMs(existing.timestamp)) {
-                            mergedItems[id] = localItem
+    suspend fun pushClearedLedgerNow(email: String = ""): Boolean {
+        val effectiveEmail = email.ifBlank { activeUserEmail }.ifBlank { DesktopProfileManager.getActiveEmail().orEmpty() }
+        if (effectiveEmail.isNotBlank() && effectiveEmail != activeUserEmail) {
+            configure(effectiveEmail, activeAccessToken)
+        }
+        if (!isCloudHistorySyncEnabled()) return false
+        val ok = executeDirectUpload(DesktopSyncPriority.CRITICAL_WATCH_STATE, updateArchive = true)
+        if (ok) {
+            // Delete legacy V2 files so fresh devices don't re-migrate pre-clear history
+            runCatching {
+                val drive = buildDriveService(expectedEmail = effectiveEmail) ?: return@runCatching
+                val historyFolderId = resolveHistoryFolderId(drive)
+                listOf(
+                    ACTIVE_SYNC_FILE to cachedActiveFileId,
+                    ARCHIVE_SYNC_FILE to cachedArchiveFileId
+                ).forEach { (fileName, ref) ->
+                    val id = ref.get() ?: findFileInHistoryFolder(drive, historyFolderId, fileName)
+                    if (id != null) {
+                        runCatching {
+                            drive.files().delete(id).setSupportsAllDrives(true).execute()
+                            println("[ClotubeSync] Deleted legacy $fileName after V3 clear ($id)")
                         }
                     }
-
-                    val mergedIds = LinkedHashSet<String>()
-                    remoteParsed.watchedIds.filterTo(mergedIds) { it !in activeItemIds }
-                    DesktopWatchHistoryManager.snapshotArchivedIds().filterTo(mergedIds) { it !in activeItemIds }
-                    mergedItems.values.filter { it.isWatched }.mapTo(mergedIds) { it.id }
-
-                    val archiveJson = buildArchiveJsonString(
-                        archiveIds = mergedIds,
-                        archivedItems = mergedItems
-                    )
-                    val archiveMedia = ByteArrayContent.fromString("application/json", archiveJson)
-                    upsertHistoryFile(
-                        drive = drive,
-                        historyFolderId = historyFolderId,
-                        fileName = ARCHIVE_SYNC_FILE,
-                        cachedIdRef = cachedArchiveFileId,
-                        mediaContent = archiveMedia,
-                        priority = priority
-                    )
                 }
-
-                lastUploadTime.set(System.currentTimeMillis())
-                activeOk
-            } catch (e: Exception) {
-                println("[ClotubeSync] Direct Drive upload failed: ${e.message}")
-                false
+                cachedActiveFileId.set(null)
+                cachedArchiveFileId.set(null)
             }
         }
+        return ok
+    }
+
+    suspend fun executeDirectUpload(
+        priority: DesktopSyncPriority = DesktopSyncPriority.CRITICAL_WATCH_STATE,
+        @Suppress("UNUSED_PARAMETER") updateArchive: Boolean = false,
+        overrideToken: String = ""
+    ): Boolean {
+        activeUploadCount.incrementAndGet()
+        try {
+            return uploadMutex.withLock {
+                withContext(NonCancellable + Dispatchers.IO) {
+                    val email = activeUserEmail.ifBlank { DesktopProfileManager.getActiveEmail().orEmpty() }
+                    val startSessionGen = DesktopWatchHistoryManager.getProfileSessionGeneration()
+                    DesktopWatchHistoryManager.flushLocalLedgerBlocking(
+                        email = email,
+                        expectedProfileSessionGeneration = startSessionGen
+                    )
+                    if (!isCloudHistorySyncEnabled()) return@withContext false
+                    try {
+                        val drive = buildDriveService(overrideToken, expectedEmail = email) ?: return@withContext false
+                        val historyFolderId = resolveHistoryFolderId(drive)
+
+                        // Pre-pull & CRDT merge atomically against the current local ledger so concurrent
+                        // local writes while downloading are never overwritten or acknowledged as uploaded.
+                        val v3Fetch = downloadAndMergeV3Files(drive, historyFolderId)
+                        val remoteV3Exists = v3Fetch.mergedLedger != null
+                        val remoteLedger = v3Fetch.mergedLedger ?: migrateLegacyV2FromDrive(drive, historyFolderId) ?: HistoryLedgerPayloadV3()
+                        val mergeResult = DesktopWatchHistoryManager.mergeAndApplyLedgerV3(
+                            email = email,
+                            remoteLedger = remoteLedger,
+                            expectedProfileSessionGeneration = startSessionGen,
+                            persistIfChanged = true
+                        ) ?: return@withContext false
+                        val merged = mergeResult.merged
+
+                        if (remoteV3Exists && v3Fetch.fileCount == 1 && !merged.differsFrom(remoteLedger)) {
+                            val acked = DesktopWatchHistoryManager.markLedgerUploaded(
+                                email = email,
+                                uploadedGeneration = mergeResult.genAtMerge,
+                                expectedProfileSessionGeneration = startSessionGen
+                            )
+                            if (acked) {
+                                lastUploadTime.set(System.currentTimeMillis())
+                            }
+                            return@withContext acked
+                        }
+
+                        val gzippedBytes = DesktopHistoryLedgerV3.encodeGzip(merged)
+                        val ok = upsertBinaryHistoryFile(
+                            drive = drive,
+                            historyFolderId = historyFolderId,
+                            fileName = HISTORY_V3_FILE,
+                            cachedIdRef = cachedV3FileId,
+                            mimeType = "application/gzip",
+                            bytes = gzippedBytes,
+                            priority = priority
+                        )
+                        if (ok) {
+                            val acked = DesktopWatchHistoryManager.markLedgerUploaded(
+                                email = email,
+                                uploadedGeneration = mergeResult.genAtMerge,
+                                expectedProfileSessionGeneration = startSessionGen
+                            )
+                            if (acked) {
+                                lastUploadTime.set(System.currentTimeMillis())
+                                println("[ClotubeSync] V3 upload ok (${gzippedBytes.size} bytes gzipped, ${merged.items.size} items)")
+                            }
+                        }
+                        ok
+                    } catch (e: Exception) {
+                        println("[ClotubeSync] Direct V3 Drive upload failed: ${e.message}")
+                        false
+                    }
+                }
+            }
+        } finally {
+            activeUploadCount.decrementAndGet()
+        }
+    }
+
+    private fun upsertBinaryHistoryFile(
+        drive: Drive,
+        historyFolderId: String,
+        fileName: String,
+        cachedIdRef: AtomicReference<String?>,
+        mimeType: String,
+        bytes: ByteArray,
+        priority: DesktopSyncPriority
+    ): Boolean {
+        val mediaContent = ByteArrayContent(mimeType, bytes)
+        var fileId = cachedIdRef.get() ?: findFileInHistoryFolder(drive, historyFolderId, fileName)
+        if (fileId != null) {
+            try {
+                drive.files().update(fileId, null, mediaContent)
+                    .setSupportsAllDrives(true)
+                    .execute()
+                cachedIdRef.set(fileId)
+                println("[ClotubeSync] SUCCESS! [${priority.name}] Updated $fileName directly on Drive ($fileId)")
+                return true
+            } catch (e: GoogleJsonResponseException) {
+                if (e.statusCode == 404 || e.statusCode == 403) {
+                    cachedIdRef.set(null)
+                    fileId = null
+                } else {
+                    throw e
+                }
+            }
+        }
+
+        val metadata = com.google.api.services.drive.model.File().apply {
+            name = fileName
+            this.mimeType = mimeType
+            parents = listOf(historyFolderId)
+        }
+        val created = drive.files().create(metadata, mediaContent)
+            .setSupportsAllDrives(true)
+            .execute()
+        cachedIdRef.set(created.id)
+        println("[ClotubeSync] SUCCESS! [${priority.name}] Created $fileName directly on Drive (${created.id})")
+        return true
     }
 
     private fun upsertHistoryFile(
@@ -1056,32 +1353,60 @@ object DesktopWatchHistorySync {
         if (email.isNotBlank() || accessToken.isNotBlank()) {
             configure(email, accessToken)
         }
+        if (!isCloudHistorySyncEnabled()) return false
         return executeDirectUpload(
             priority = if (force) DesktopSyncPriority.CRITICAL_WATCH_STATE else DesktopSyncPriority.TIMESTAMPS_AND_SEEK,
-            updateArchive = false,
+            updateArchive = DesktopWatchHistoryManager.isArchiveDirty(),
             overrideToken = accessToken
         )
     }
 
     fun pushHistoryAsync(force: Boolean = false, updateArchive: Boolean = false) {
+        if (updateArchive) {
+            DesktopWatchHistoryManager.markArchiveDirty()
+        }
+        if (!isCloudHistorySyncEnabled()) {
+            debouncedProgressJob?.cancel()
+            debouncedProgressJob = null
+            return
+        }
         if (force) {
             debouncedProgressJob?.cancel()
+            activeUploadCount.incrementAndGet()
             syncScope.launch {
-                executeDirectUpload(DesktopSyncPriority.CRITICAL_WATCH_STATE, updateArchive = updateArchive)
+                try {
+                    executeDirectUpload(
+                        DesktopSyncPriority.CRITICAL_WATCH_STATE,
+                        updateArchive = updateArchive || DesktopWatchHistoryManager.isArchiveDirty()
+                    )
+                } finally {
+                    activeUploadCount.decrementAndGet()
+                }
             }
         } else {
             val now = System.currentTimeMillis()
             if (now - lastUploadTime.get() >= PROGRESS_UPLOAD_INTERVAL_MS) {
                 debouncedProgressJob?.cancel()
+                activeUploadCount.incrementAndGet()
                 syncScope.launch {
-                    executeDirectUpload(DesktopSyncPriority.TIMESTAMPS_AND_SEEK, updateArchive = false)
+                    try {
+                        executeDirectUpload(
+                            DesktopSyncPriority.TIMESTAMPS_AND_SEEK,
+                            updateArchive = DesktopWatchHistoryManager.isArchiveDirty()
+                        )
+                    } finally {
+                        activeUploadCount.decrementAndGet()
+                    }
                 }
                 return
             }
             if (debouncedProgressJob?.isActive == true) return
             debouncedProgressJob = syncScope.launch {
                 delay(PROGRESS_UPLOAD_INTERVAL_MS)
-                executeDirectUpload(DesktopSyncPriority.TIMESTAMPS_AND_SEEK, updateArchive = false)
+                executeDirectUpload(
+                    DesktopSyncPriority.TIMESTAMPS_AND_SEEK,
+                    updateArchive = DesktopWatchHistoryManager.isArchiveDirty()
+                )
             }
         }
     }
@@ -1091,6 +1416,7 @@ object DesktopWatchHistorySync {
         debouncedProgressJob?.cancel()
         val email = activeUserEmail.ifBlank { DesktopProfileManager.getActiveEmail().orEmpty() }
         if (email.isNotBlank()) {
+            DesktopWatchHistoryManager.flushLocalLedgerBlocking(email)
             val latestTs = DesktopWatchHistoryManager.getLatestTimestampMs()
             val cachedLib = DesktopLibraryCache.loadSync(email)
             val cachedMovies = cachedLib?.movies.orEmpty()
@@ -1112,8 +1438,10 @@ object DesktopWatchHistorySync {
             )
         }
 
-        val hasHistoryToUpload = DesktopWatchHistoryManager.snapshotEntries().isNotEmpty() ||
-            DesktopWatchHistoryManager.getLatestTimestampMs() > 0L
+        val hasHistoryToUpload = isCloudHistorySyncEnabled() && (
+            DesktopWatchHistoryManager.snapshotEntries().isNotEmpty() ||
+                DesktopWatchHistoryManager.getLatestTimestampMs() > 0L
+            )
         val hasWatchlistToUpload = email.isNotBlank() && DesktopWatchlistSync.hasPendingPush()
         if (!hasHistoryToUpload && !hasWatchlistToUpload) return
         if (!isInternetAvailable()) return
@@ -1125,7 +1453,10 @@ object DesktopWatchHistorySync {
                     coroutineScope {
                         if (hasHistoryToUpload) {
                             launch {
-                                executeDirectUpload(DesktopSyncPriority.CRITICAL_WATCH_STATE, updateArchive = false)
+                                executeDirectUpload(
+                                    DesktopSyncPriority.CRITICAL_WATCH_STATE,
+                                    updateArchive = DesktopWatchHistoryManager.isArchiveDirty()
+                                )
                             }
                         }
                         if (hasWatchlistToUpload) {
@@ -1148,10 +1479,17 @@ object DesktopWatchHistorySync {
         if (email.isNotBlank() || effectiveToken.isNotBlank()) {
             configure(email, effectiveToken)
         }
+        if (!isCloudHistorySyncEnabled()) {
+            stopAutoRecoveryWorker()
+            return
+        }
         if (backgroundPullJob?.isActive == true) return
         backgroundPullJob = syncScope.launch {
             while (isActive) {
                 delay(30_000L)
+                if (!isCloudHistorySyncEnabled()) {
+                    continue
+                }
                 val currentToken = tokenProvider?.invoke().orEmpty()
                 if (currentToken.isNotBlank()) {
                     activeAccessToken = currentToken
@@ -1170,10 +1508,13 @@ object DesktopWatchHistorySync {
 
     suspend fun deleteRemoteHistoryFiles(): Boolean = uploadMutex.withLock {
         withContext(NonCancellable + Dispatchers.IO) {
+            if (!isCloudHistorySyncEnabled()) return@withContext false
             try {
-                val drive = buildDriveService() ?: return@withContext false
+                val email = activeUserEmail.ifBlank { DesktopProfileManager.getActiveEmail().orEmpty() }
+                val drive = buildDriveService(expectedEmail = email) ?: return@withContext false
                 val historyFolderId = resolveHistoryFolderId(drive)
                 listOf(
+                    HISTORY_V3_FILE to cachedV3FileId,
                     ACTIVE_SYNC_FILE to cachedActiveFileId,
                     ARCHIVE_SYNC_FILE to cachedArchiveFileId
                 ).forEach { (fileName, ref) ->

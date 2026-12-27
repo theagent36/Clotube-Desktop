@@ -10,8 +10,8 @@ data class HistoryItemEntityV2(
     @SerializedName("ts") val timestamp: Long = 0L,
     @SerializedName("w") val isWatched: Boolean = false,
     @SerializedName("sid") val seriesId: String? = null,
-    @SerializedName("s") val seasonNumber: Int? = null,
-    @SerializedName("e") val episodeNumber: Int? = null
+    @SerializedName(value = "sn", alternate = ["s"]) val seasonNumber: Int? = null,
+    @SerializedName(value = "en", alternate = ["e"]) val episodeNumber: Int? = null
 ) {
     val progressFraction: Float
         get() = if (durationMs > 0L) (positionMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f) else 0f

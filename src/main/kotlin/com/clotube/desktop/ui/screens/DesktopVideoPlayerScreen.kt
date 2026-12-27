@@ -28,6 +28,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.clotube.desktop.ui.components.PacedLoadingSpinner
 import com.clotube.desktop.ui.components.SleekVideoScrubber
 import com.clotube.desktop.ui.components.SleekVolumeSlider
 import com.clotube.desktop.media.LocalStreamServer
@@ -333,10 +334,10 @@ fun DesktopVideoPlayerScreen(
                     modifier = Modifier.fillMaxSize(),
                     contentAlignment = Alignment.Center
                 ) {
-                    CircularProgressIndicator(
+                    PacedLoadingSpinner(
                         color = Color(0xFF00E5FF),
                         strokeWidth = 3.dp,
-                        modifier = Modifier.size(54.dp)
+                        size = 54.dp
                     )
                 }
             }

@@ -9,6 +9,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -29,7 +30,7 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import com.clotube.desktop.lifecycle.AppLifecycleManager
-import com.clotube.desktop.media.DirectMemoryVideoPlayer
+import com.clotube.desktop.media.VideoPlayer
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import org.jetbrains.skia.Bitmap
@@ -54,11 +55,15 @@ object LiveAmbientBackdropState {
     var currentBitmap by mutableStateOf<ImageBitmap?>(null)
     var viewportBoundsInRoot by mutableStateOf<Rect?>(null)
     var isEnabled by mutableStateOf(false)
+    var averageColor by mutableStateOf(Color(0xFF5B9BF8))
+    var averageLuminance by mutableFloatStateOf(0.18f)
 
     fun clear() {
         isEnabled = false
         viewportBoundsInRoot = null
         currentBitmap = null
+        averageColor = Color(0xFF5B9BF8)
+        averageLuminance = 0.18f
     }
 }
 
@@ -107,7 +112,7 @@ private class MonotonicEmaAmbientResources {
  */
 @Composable
 fun LiveVideoAmbientProducer(
-    player: DirectMemoryVideoPlayer?,
+    player: VideoPlayer?,
     viewportBoundsInRoot: Rect?,
     enabled: Boolean
 ) {
@@ -155,7 +160,7 @@ fun LiveVideoAmbientProducer(
 
             // 1. Sample player frame at most once every 400ms
             if ((now - lastSampleAtMs) >= FRAME_SAMPLE_INTERVAL_MS || !hasTarget) {
-                val frame = player.currentFrame
+                val frame = player.sampleAmbientFrame(SAMPLE_W, SAMPLE_H)
                 if (frame != null && player.isFirstFrameRendered) {
                     try {
                         val srcBitmap = frame.asSkiaBitmap()
@@ -231,14 +236,37 @@ fun LiveVideoAmbientProducer(
                         }
                     }
 
+                    var sumR = 0f
+                    var sumG = 0f
+                    var sumB = 0f
                     for (p in 0 until PIXEL_COUNT) {
                         val floatIdx = p * 3
                         val byteIdx = p * 4
+                        val r = emaStage2[floatIdx].coerceIn(0f, 1f)
+                        val g = emaStage2[floatIdx + 1].coerceIn(0f, 1f)
+                        val b = emaStage2[floatIdx + 2].coerceIn(0f, 1f)
+                        sumR += r
+                        sumG += g
+                        sumB += b
                         // BGRA_8888 pixel layout
-                        emaBytes[byteIdx] = (emaStage2[floatIdx + 2].coerceIn(0f, 1f) * 255f + 0.5f).toInt().toByte()
-                        emaBytes[byteIdx + 1] = (emaStage2[floatIdx + 1].coerceIn(0f, 1f) * 255f + 0.5f).toInt().toByte()
-                        emaBytes[byteIdx + 2] = (emaStage2[floatIdx].coerceIn(0f, 1f) * 255f + 0.5f).toInt().toByte()
+                        emaBytes[byteIdx] = (b * 255f + 0.5f).toInt().toByte()
+                        emaBytes[byteIdx + 1] = (g * 255f + 0.5f).toInt().toByte()
+                        emaBytes[byteIdx + 2] = (r * 255f + 0.5f).toInt().toByte()
                         emaBytes[byteIdx + 3] = 255.toByte()
+                    }
+                    val invCount = 1f / PIXEL_COUNT.toFloat()
+                    val avgR = (sumR * invCount).coerceIn(0f, 1f)
+                    val avgG = (sumG * invCount).coerceIn(0f, 1f)
+                    val avgB = (sumB * invCount).coerceIn(0f, 1f)
+                    val avgLum = (0.2126f * avgR + 0.7152f * avgG + 0.0722f * avgB).coerceIn(0f, 1f)
+                    if (abs(avgLum - LiveAmbientBackdropState.averageLuminance) >= 0.02f) {
+                        LiveAmbientBackdropState.averageLuminance = avgLum
+                        LiveAmbientBackdropState.averageColor = Color(
+                            red = avgR.coerceAtLeast(0.18f),
+                            green = avgG.coerceAtLeast(0.22f),
+                            blue = avgB.coerceAtLeast(0.35f),
+                            alpha = 1f
+                        )
                     }
 
                     emaBitmap.installPixels(EmaPixelInfo, emaBytes, SAMPLE_W * 4)

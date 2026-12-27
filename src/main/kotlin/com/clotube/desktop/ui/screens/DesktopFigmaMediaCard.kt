@@ -74,7 +74,11 @@ fun DesktopFigmaMediaCard(
             isHovered -> 1.022f
             else -> 1.0f
         },
-        animationSpec = com.clotube.desktop.ui.motion.FluidMotionKit.SilkSpring,
+        animationSpec = if (isPressed) {
+            com.clotube.desktop.ui.motion.FluidMotionKit.TactilePress
+        } else {
+            com.clotube.desktop.ui.motion.FluidMotionKit.InteractiveSpring
+        },
         label = "media_card_scale"
     )
 

@@ -2,6 +2,7 @@ package com.clotube.desktop.ui.components
 
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
@@ -41,6 +42,7 @@ import com.clotube.desktop.data.DesktopContinueWatchingItem
 import com.clotube.desktop.data.DesktopOnlineMetadataResolver
 import com.clotube.desktop.lifecycle.AppLifecycleManager
 import com.clotube.desktop.model.DesktopMediaItem
+import com.clotube.desktop.ui.motion.FluidMotionKit
 import kotlinx.coroutines.delay
 import kotlin.math.abs
 import kotlin.math.floor
@@ -133,7 +135,7 @@ fun HeroStackedCarousel(
                 try {
                     positionAnim.animateTo(
                         targetValue = target,
-                        animationSpec = tween(durationMillis = 650, easing = FastOutSlowInEasing)
+                        animationSpec = FluidMotionKit.Smooth
                     )
                 } finally {
                     resolvedState.isTransitioning = false
@@ -366,12 +368,26 @@ fun HeroStackedCarousel(
                     ) {
                         for (dotIdx in 0 until dotCount) {
                             val isSelected = dotIdx == activeDot
+                            val dotScaleX by animateFloatAsState(
+                                targetValue = if (isSelected) 1f else 0.35f,
+                                animationSpec = FluidMotionKit.Snappy,
+                                label = "hero_dot_scale_$dotIdx"
+                            )
+                            val dotAlpha by animateFloatAsState(
+                                targetValue = if (isSelected) 1f else 0.42f,
+                                animationSpec = tween(200, easing = FluidMotionKit.CinemaDecel),
+                                label = "hero_dot_alpha_$dotIdx"
+                            )
                             Box(
                                 modifier = Modifier
-                                    .width(if (isSelected) 20.dp else 7.dp)
+                                    .width(20.dp)
                                     .height(6.dp)
+                                    .graphicsLayer {
+                                        scaleX = dotScaleX
+                                        alpha = dotAlpha
+                                    }
                                     .clip(RoundedCornerShape(3.dp))
-                                    .background(if (isSelected) Color(0xFF42A5F5) else Color(0x66FFFFFF))
+                                    .background(if (isSelected) Color(0xFF42A5F5) else Color.White)
                                     .clickable {
                                         val delta = (dotIdx - activeDot + dotCount) % dotCount
                                         if (delta > 0) updateVirtualIndex(virtualIndex + delta)

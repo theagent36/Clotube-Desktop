@@ -233,10 +233,10 @@ fun OfflineConnectionPopup(
                                     contentAlignment = Alignment.Center
                                 ) {
                                     if (isCheckingNow) {
-                                        CircularProgressIndicator(
+                                        PacedLoadingSpinner(
                                             color = Color.White,
                                             strokeWidth = 2.dp,
-                                            modifier = Modifier.size(15.dp)
+                                            size = 15.dp
                                         )
                                     } else {
                                         Row(

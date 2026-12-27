@@ -59,10 +59,11 @@ fun MediaCard(
             isHovered -> 1.035f
             else -> 1.0f
         },
-        animationSpec = spring(
-            dampingRatio = Spring.DampingRatioMediumBouncy,
-            stiffness = Spring.StiffnessMedium
-        ),
+        animationSpec = if (isPressed) {
+            com.clotube.desktop.ui.motion.FluidMotionKit.TactilePress
+        } else {
+            com.clotube.desktop.ui.motion.FluidMotionKit.InteractiveSpring
+        },
         label = "CardScale"
     )
 

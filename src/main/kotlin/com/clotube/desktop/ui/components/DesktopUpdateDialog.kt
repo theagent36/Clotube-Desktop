@@ -607,10 +607,10 @@ private fun UpdateInstallingContent(state: UpdateUiState.Installing) {
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(16.dp)
     ) {
-        CircularProgressIndicator(
+        PacedLoadingSpinner(
             color = Color(0xFF60A5FA),
             strokeWidth = 2.5.dp,
-            modifier = Modifier.size(28.dp)
+            size = 28.dp
         )
         Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Text(

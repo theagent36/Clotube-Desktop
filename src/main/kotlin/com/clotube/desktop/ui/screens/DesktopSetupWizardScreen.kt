@@ -30,6 +30,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.clotube.desktop.auth.DesktopAuthManager
+import com.clotube.desktop.ui.motion.FluidMotionKit
 import com.clotube.desktop.ui.utils.NativeDarkFilePicker
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -195,23 +196,29 @@ fun DesktopSetupWizardScreen(
                         transitionSpec = {
                             if (isMovingForward) {
                                 (slideInHorizontally(
-                                    initialOffsetX = { fullWidth -> fullWidth },
-                                    animationSpec = tween(420, easing = FastOutSlowInEasing)
-                                ) + fadeIn(tween(300))).togetherWith(
+                                    initialOffsetX = { 64 },
+                                    animationSpec = tween(300, easing = FluidMotionKit.CinemaDecel)
+                                ) + fadeIn(tween(240, easing = FluidMotionKit.CinemaDecel)) + scaleIn(
+                                    initialScale = 0.985f,
+                                    animationSpec = tween(300, easing = FluidMotionKit.CinemaDecel)
+                                )).togetherWith(
                                     slideOutHorizontally(
-                                        targetOffsetX = { fullWidth -> -fullWidth },
-                                        animationSpec = tween(420, easing = FastOutSlowInEasing)
-                                    ) + fadeOut(tween(240))
+                                        targetOffsetX = { -64 },
+                                        animationSpec = tween(220, easing = FastOutSlowInEasing)
+                                    ) + fadeOut(tween(180))
                                 )
                             } else {
                                 (slideInHorizontally(
-                                    initialOffsetX = { fullWidth -> -fullWidth },
-                                    animationSpec = tween(420, easing = FastOutSlowInEasing)
-                                ) + fadeIn(tween(300))).togetherWith(
+                                    initialOffsetX = { -64 },
+                                    animationSpec = tween(300, easing = FluidMotionKit.CinemaDecel)
+                                ) + fadeIn(tween(240, easing = FluidMotionKit.CinemaDecel)) + scaleIn(
+                                    initialScale = 0.985f,
+                                    animationSpec = tween(300, easing = FluidMotionKit.CinemaDecel)
+                                )).togetherWith(
                                     slideOutHorizontally(
-                                        targetOffsetX = { fullWidth -> fullWidth },
-                                        animationSpec = tween(420, easing = FastOutSlowInEasing)
-                                    ) + fadeOut(tween(240))
+                                        targetOffsetX = { 64 },
+                                        animationSpec = tween(220, easing = FastOutSlowInEasing)
+                                    ) + fadeOut(tween(180))
                                 )
                             }
                         },

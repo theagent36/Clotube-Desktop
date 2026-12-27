@@ -20,11 +20,13 @@ import uk.co.caprica.vlcj.binding.support.runtime.RuntimeUtil
 import uk.co.caprica.vlcj.factory.MediaPlayerFactory
 import uk.co.caprica.vlcj.player.base.MediaPlayer
 import uk.co.caprica.vlcj.player.base.MediaPlayerEventAdapter
+import uk.co.caprica.vlcj.player.base.MediaPlayerEventListener
 import uk.co.caprica.vlcj.player.embedded.EmbeddedMediaPlayer
 import uk.co.caprica.vlcj.player.embedded.videosurface.callback.BufferFormat
 import uk.co.caprica.vlcj.player.embedded.videosurface.callback.BufferFormatCallback
 import uk.co.caprica.vlcj.player.embedded.videosurface.callback.RenderCallback
 import java.nio.ByteBuffer
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
@@ -34,25 +36,27 @@ import java.util.concurrent.atomic.AtomicInteger
 private fun MediaPlayer.subtitles() = this.subpictures()
 
 class DirectMemoryVideoPlayer(
-    val mediaUrl: String,
-    val initialSeekMs: Long = 0L,
-    val boundMediaId: String = "",
+    override val mediaUrl: String,
+    override val initialSeekMs: Long = 0L,
+    override val boundMediaId: String = "",
     val onFirstFrame: () -> Unit = {},
-    val audioStreamUrl: String? = null
-) {
+    override val audioStreamUrl: String? = null
+) : VideoPlayer {
+    override val engineType: VideoEngineType = VideoEngineType.LIBVLC
+
     val settings = DesktopAppSettings.state
 
-    var playbackSpeed by mutableFloatStateOf(settings.defaultSpeed)
+    override var playbackSpeed by mutableFloatStateOf(settings.defaultSpeed)
         private set
 
-    var externalSubtitleName by mutableStateOf<String?>(null)
+    override var externalSubtitleName by mutableStateOf<String?>(null)
         private set
-    var externalSubtitlePath: String? = null
+    override var externalSubtitlePath: String? = null
         private set
-    var externalSubtitleCues by mutableStateOf<List<com.clotube.desktop.ui.components.SubtitleCue>>(emptyList())
+    override var externalSubtitleCues by mutableStateOf<List<com.clotube.desktop.ui.components.SubtitleCue>>(emptyList())
         private set
 
-    var currentSubtitleScalePercent by mutableIntStateOf(settings.subtitleScalePercent.coerceIn(25, 300))
+    override var currentSubtitleScalePercent by mutableIntStateOf(settings.subtitleScalePercent.coerceIn(25, 300))
         private set
 
     private val factory: MediaPlayerFactory by lazy {
@@ -76,23 +80,23 @@ class DirectMemoryVideoPlayer(
 
     val mediaPlayer: EmbeddedMediaPlayer = factory.mediaPlayers().newEmbeddedMediaPlayer()
 
-    var currentFrame by mutableStateOf<ImageBitmap?>(null)
+    override var currentFrame by mutableStateOf<ImageBitmap?>(null)
         private set
-    var videoAspectRatio by mutableFloatStateOf(16f / 9f)
+    override var videoAspectRatio by mutableFloatStateOf(16f / 9f)
         private set
-    var hasDetectedAspectRatio by mutableStateOf(false)
+    override var hasDetectedAspectRatio by mutableStateOf(false)
         private set
-    var isPlaying by mutableStateOf(false)
-    var isBuffering by mutableStateOf(true)
-    var hasPlaybackError by mutableStateOf(false)
+    override var isPlaying by mutableStateOf(false)
+    override var isBuffering by mutableStateOf(true)
+    override var hasPlaybackError by mutableStateOf(false)
         private set
-    var isFirstFrameRendered by mutableStateOf(false)
-    var currentTimeMs by mutableLongStateOf(initialSeekMs.coerceAtLeast(0L))
-    var totalDurationMs by mutableLongStateOf(0L)
-    var positionFraction by mutableFloatStateOf(0f)
+    override var isFirstFrameRendered by mutableStateOf(false)
+    override var currentTimeMs by mutableLongStateOf(initialSeekMs.coerceAtLeast(0L))
+    override var totalDurationMs by mutableLongStateOf(0L)
+    override var positionFraction by mutableFloatStateOf(0f)
 
     private val targetResumeMs: Long = initialSeekMs.coerceAtLeast(0L)
-    var isResumeSeekSettled by mutableStateOf(targetResumeMs <= 1500L)
+    override var isResumeSeekSettled by mutableStateOf(targetResumeMs <= 1500L)
         private set
     private var postSeekFramePainted by mutableStateOf(false)
 
@@ -106,7 +110,7 @@ class DirectMemoryVideoPlayer(
      */
     private var hasEverReachedReady by mutableStateOf(false)
 
-    val isTargetFrameReady: Boolean
+    override val isTargetFrameReady: Boolean
         get() {
             if (isDisposed) return false
             if (hasEverReachedReady) return true
@@ -121,17 +125,21 @@ class DirectMemoryVideoPlayer(
             return readyNow
         }
 
-    val isPlaybackFrameReady: Boolean
+    override val isPlaybackFrameReady: Boolean
         get() = isTargetFrameReady
 
-    var volume by mutableIntStateOf(
+    override var volume by mutableIntStateOf(
         if (settings.rememberVolume) DesktopTrackPreferences.stickyVolume else 100
     )
 
-    var isMuted by mutableStateOf(false)
+    private var _isMuted by mutableStateOf(false)
+    override val isMuted: Boolean
+        get() = _isMuted
 
-    var frameTick by mutableIntStateOf(0)
+    override var frameTick by mutableIntStateOf(0)
         private set
+
+    private val frameRateMeter = FrameRateMeter()
 
     private val frameLock = Any()
     private var pixelBufferA: ByteArray? = null
@@ -147,25 +155,26 @@ class DirectMemoryVideoPlayer(
     private val nativeLifecycleLock = Any()
     private val isReleased = AtomicBoolean(false)
 
-    val isDisposed: Boolean
+    override val isDisposed: Boolean
         get() = isReleased.get()
     private val hasAppliedPreferences = AtomicBoolean(false)
     private val hasAppliedInitialSeek = AtomicBoolean(false)
     @Volatile
     private var desiredPlayingState: Boolean? = null
-    val intendedPlayingState: Boolean?
+    override val intendedPlayingState: Boolean?
         get() = desiredPlayingState
     @Volatile
-    var onUserTogglePlayPause: ((targetIsPlaying: Boolean, posMs: Long) -> Unit)? = null
+    override var onUserTogglePlayPause: ((targetIsPlaying: Boolean, posMs: Long) -> Unit)? = null
     @Volatile
     private var userSelectedAudioTrackId: Int = -1
     @Volatile
     private var selectedAudioTrackId: Int = -1
     @Volatile
-    var lastTrackSwitchEpochMs: Long = 0L
+    override var lastTrackSwitchEpochMs: Long = 0L
         private set
     @Volatile
-    var onLocalTrackSwitchStart: (() -> Unit)? = null
+    override var onLocalTrackSwitchStart: (() -> Unit)? = null
+    private val eventBridges = ConcurrentHashMap<VideoPlayerEventListener, MediaPlayerEventListener>()
     private val asyncExecutor = Executors.newScheduledThreadPool(2) { r ->
         Thread(r, "Clotube-VLC-Async").apply { isDaemon = true }
     }
@@ -409,6 +418,7 @@ class DirectMemoryVideoPlayer(
                         ensureWatchdogStarted()
                     }
 
+                    frameRateMeter.markFrame()
                     frameTick++
                 }
             },
@@ -471,7 +481,7 @@ class DirectMemoryVideoPlayer(
                     try {
                         asyncExecutor.schedule({
                             if (!isDisposed && userSelectedAudioTrackId == -1) {
-                                DesktopTrackPreferences.applyStickyPreferences(mp)
+                                DesktopTrackPreferences.applyStickyPreferences(this@DirectMemoryVideoPlayer)
                             } else if (!isDisposed && userSelectedAudioTrackId != -1) {
                                 restoreAudioTrackIfReverted(userSelectedAudioTrackId)
                             }
@@ -612,7 +622,7 @@ class DirectMemoryVideoPlayer(
         return mediaArgs.toTypedArray()
     }
 
-    fun setPlaybackRate(rate: Float) {
+    override fun setPlaybackRate(rate: Float) {
         if (isDisposed) return
         playbackSpeed = rate
         try {
@@ -624,7 +634,7 @@ class DirectMemoryVideoPlayer(
      * Applies a transient rate directly to LibVLC (e.g., Watch Party PLL drift nudging)
      * without mutating [playbackSpeed] or persisted `DesktopAppSettings.state.defaultSpeed`.
      */
-    fun applyTemporarySyncRate(rate: Float) {
+    override fun applyTemporarySyncRate(rate: Float) {
         if (isDisposed) return
         val clamped = rate.coerceIn(0.5f, 2.0f)
         try {
@@ -632,7 +642,7 @@ class DirectMemoryVideoPlayer(
         } catch (_: Throwable) {}
     }
 
-    fun seekToFraction(fraction: Float, isUserScrub: Boolean = true) {
+    override fun seekToFraction(fraction: Float, isUserScrub: Boolean) {
         if (isDisposed || !isFirstFrameRendered) return
         if (isUserScrub) {
             isResumeSeekSettled = true
@@ -650,7 +660,7 @@ class DirectMemoryVideoPlayer(
         } catch (_: Throwable) {}
     }
 
-    fun seekToTime(timeMs: Long, isUserScrub: Boolean = true) {
+    override fun seekToTime(timeMs: Long, isUserScrub: Boolean) {
         if (isDisposed || !isFirstFrameRendered) return
         if (isUserScrub) {
             isResumeSeekSettled = true
@@ -666,7 +676,7 @@ class DirectMemoryVideoPlayer(
         } catch (_: Throwable) {}
     }
 
-    fun play() {
+    override fun play() {
         if (isDisposed) return
         desiredPlayingState = true
         updatePlayingState(true)
@@ -693,7 +703,7 @@ class DirectMemoryVideoPlayer(
         } catch (_: Throwable) {}
     }
 
-    fun pause() {
+    override fun pause() {
         if (isDisposed) return
         desiredPlayingState = false
         updatePlayingState(false)
@@ -712,7 +722,24 @@ class DirectMemoryVideoPlayer(
         } catch (_: Throwable) {}
     }
 
-    fun togglePlayPauseAndReturnTarget(notifyCallback: Boolean = false): Boolean {
+    override fun stop() {
+        if (isDisposed) return
+        desiredPlayingState = null
+        updatePlayingState(false)
+        try {
+            asyncExecutor.execute {
+                if (isReleased.get()) return@execute
+                synchronized(nativeLifecycleLock) {
+                    if (isReleased.get()) return@synchronized
+                    try {
+                        mediaPlayer.controls().stop()
+                    } catch (_: Throwable) {}
+                }
+            }
+        } catch (_: Throwable) {}
+    }
+
+    override fun togglePlayPauseAndReturnTarget(notifyCallback: Boolean): Boolean {
         if (isDisposed) return false
         val targetPlay = !(desiredPlayingState ?: isPlaying)
         val curPos = currentTimeMs
@@ -723,20 +750,19 @@ class DirectMemoryVideoPlayer(
         return targetPlay
     }
 
-    fun togglePlayPause() {
+    override fun togglePlayPause() {
         togglePlayPauseAndReturnTarget(notifyCallback = true)
     }
 
-    @JvmName("changeMuted")
-    fun setMuted(muted: Boolean) {
+    override fun setMuted(muted: Boolean) {
         if (isDisposed) return
-        isMuted = muted
+        _isMuted = muted
         try {
             mediaPlayer.audio().setMute(muted)
         } catch (_: Throwable) {}
     }
 
-    fun toggleMute() {
+    override fun toggleMute() {
         if (isDisposed) return
         if (isMuted || volume == 0) {
             setMuted(false)
@@ -746,13 +772,13 @@ class DirectMemoryVideoPlayer(
         }
     }
 
-    fun adjustVolume(delta: Int) {
+    override fun adjustVolume(delta: Int) {
         if (isDisposed) return
         val nextVol = ((if (isMuted) 0 else volume) + delta).coerceIn(0, 100)
         setVolumeLevel(nextVol)
     }
 
-    fun setVolumeLevel(vol: Int) {
+    override fun setVolumeLevel(vol: Int) {
         if (isDisposed) return
         volume = vol.coerceIn(0, 100)
         DesktopTrackPreferences.saveVolume(volume)
@@ -760,15 +786,15 @@ class DirectMemoryVideoPlayer(
             mediaPlayer.audio().setVolume(volume)
             if (volume > 0) {
                 mediaPlayer.audio().setMute(false)
-                isMuted = false
+                _isMuted = false
             } else {
                 mediaPlayer.audio().setMute(true)
-                isMuted = true
+                _isMuted = true
             }
         } catch (_: Throwable) {}
     }
 
-    fun getAudioTracks(): List<Pair<Int, String>> {
+    override fun getAudioTracks(): List<Pair<Int, String>> {
         if (isDisposed) return emptyList()
         return try {
             mediaPlayer.audio().trackDescriptions()?.map { it.id() to it.description() } ?: emptyList()
@@ -777,7 +803,7 @@ class DirectMemoryVideoPlayer(
         }
     }
 
-    fun getSubtitleTracks(): List<Pair<Int, String>> {
+    override fun getSubtitleTracks(): List<Pair<Int, String>> {
         if (isDisposed) return emptyList()
         return try {
             mediaPlayer.subtitles().trackDescriptions()?.map { it.id() to it.description() } ?: emptyList()
@@ -814,7 +840,7 @@ class DirectMemoryVideoPlayer(
         } catch (_: Throwable) {}
     }
 
-    fun setAudioTrack(trackId: Int, description: String = "") {
+    override fun setAudioTrack(trackId: Int, description: String) {
         if (isDisposed) return
         try {
             val currentNative = if (selectedAudioTrackId != -1) selectedAudioTrackId else getActiveAudioTrackId()
@@ -840,7 +866,7 @@ class DirectMemoryVideoPlayer(
         } catch (_: Throwable) {}
     }
 
-    fun setSubtitleTrack(trackId: Int, description: String = "", isOff: Boolean = (trackId == -1)) {
+    override fun setSubtitleTrack(trackId: Int, description: String, isOff: Boolean) {
         if (isDisposed) return
         try {
             val targetAudio = if (userSelectedAudioTrackId != -1) userSelectedAudioTrackId else getActiveAudioTrackId()
@@ -853,7 +879,7 @@ class DirectMemoryVideoPlayer(
         } catch (_: Throwable) {}
     }
 
-    fun loadExternalSubtitle(filePath: String): Boolean {
+    override fun loadExternalSubtitle(filePath: String): Boolean {
         if (isDisposed) return false
         return try {
             val file = java.io.File(filePath)
@@ -888,25 +914,25 @@ class DirectMemoryVideoPlayer(
         }
     }
 
-    fun reactivateExternalSubtitle(): Boolean {
+    override fun reactivateExternalSubtitle(): Boolean {
         if (isDisposed) return false
         val path = externalSubtitlePath ?: return false
         return loadExternalSubtitle(path)
     }
 
-    fun getActiveAudioTrackId(): Int = try {
+    override fun getActiveAudioTrackId(): Int = try {
         mediaPlayer?.audio()?.track() ?: -1
     } catch (_: Throwable) {
         -1
     }
 
-    fun getActiveSubtitleTrackId(): Int = try {
+    override fun getActiveSubtitleTrackId(): Int = try {
         mediaPlayer?.subtitles()?.track() ?: -1
     } catch (_: Throwable) {
         -1
     }
 
-    fun applySubtitleScale(newScalePercent: Int) {
+    override fun applySubtitleScale(newScalePercent: Int) {
         val clamped = newScalePercent.coerceIn(25, 300)
         currentSubtitleScalePercent = clamped
         pendingSubtitleScalePercent.set(clamped)
@@ -927,6 +953,48 @@ class DirectMemoryVideoPlayer(
         } catch (_: Throwable) {
             null
         }
+    }
+
+    override fun addPlaybackListener(listener: VideoPlayerEventListener): Boolean {
+        if (isReleased.get()) return false
+        if (eventBridges.containsKey(listener)) return true
+        val adapter = object : MediaPlayerEventAdapter() {
+            override fun playing(mp: MediaPlayer) {
+                if (!isReleased.get()) listener.onPlaying()
+            }
+
+            override fun paused(mp: MediaPlayer) {
+                if (!isReleased.get()) listener.onPaused()
+            }
+
+            override fun stopped(mp: MediaPlayer) {
+                if (!isReleased.get()) listener.onStopped()
+            }
+
+            override fun finished(mp: MediaPlayer) {
+                if (!isReleased.get()) listener.onFinished()
+            }
+
+            override fun buffering(mp: MediaPlayer, newCache: Float) {
+                if (!isReleased.get()) listener.onBuffering(newCache)
+            }
+
+            override fun error(mp: MediaPlayer) {
+                if (!isReleased.get()) listener.onError("Playback error")
+            }
+        }
+        val existing = eventBridges.putIfAbsent(listener, adapter)
+        if (existing != null) return true
+        val attached = addSafeEventListener(adapter)
+        if (!attached) {
+            eventBridges.remove(listener, adapter)
+        }
+        return attached
+    }
+
+    override fun removePlaybackListener(listener: VideoPlayerEventListener) {
+        val adapter = eventBridges.remove(listener) ?: return
+        removeSafeEventListener(adapter)
     }
 
     fun addSafeEventListener(listener: uk.co.caprica.vlcj.player.base.MediaPlayerEventListener): Boolean {
@@ -950,7 +1018,7 @@ class DirectMemoryVideoPlayer(
         }
     }
 
-    fun release() {
+    override fun release() {
         if (!isReleased.compareAndSet(false, true)) return
         desiredPlayingState = null
         synchronized(nativeLifecycleLock) {
@@ -994,8 +1062,9 @@ class DirectMemoryVideoPlayer(
         }
     }
 
-    fun restartStream(newMediaUrl: String, seekMs: Long = 0L, newAudioStreamUrl: String? = audioStreamUrl) {
+    override fun restartStream(newMediaUrl: String, seekMs: Long, newAudioStreamUrl: String?) {
         if (isReleased.get()) return
+        frameRateMeter.reset()
         try {
             if (mediaPlayer.status().isPlaying) {
                 mediaPlayer.controls().stop()
@@ -1019,6 +1088,80 @@ class DirectMemoryVideoPlayer(
         } catch (t: Throwable) {
             System.err.println("[DirectMemoryVideoPlayer] restartStream failed: ${t.message}")
         }
+    }
+
+    override fun getPlaybackStats(): EnginePlaybackStats {
+        if (isReleased.get()) return EnginePlaybackStats(engineName = "LibVLC")
+        val renderedFps = frameRateMeter.getFps()
+        val fallbackDim = synchronized(frameLock) {
+            val info = imageInfo
+            if (info != null && info.width > 0 && info.height > 0) info.width to info.height else 0 to 0
+        }
+        val decoderMode = if (settings.hardwareAcceleration) "Hardware (Auto)" else "Software"
+
+        var rawCodec = ""
+        var codecDesc = ""
+        var videoW = fallbackDim.first
+        var videoH = fallbackDim.second
+        var sourceFps = 0.0
+        var droppedFrames = -1L
+        var inputBytesPerSec = 0.0
+
+        synchronized(nativeLifecycleLock) {
+            if (!isReleased.get()) {
+                try {
+                    val infoApi = mediaPlayer.media().info()
+                    val vTrack = infoApi?.videoTracks()?.firstOrNull()
+                    if (vTrack != null) {
+                        rawCodec = vTrack.codecName().orEmpty().ifBlank { vTrack.originalCodecName().orEmpty() }
+                        codecDesc = vTrack.codecDescription().orEmpty()
+                        if (vTrack.width() > 0 && vTrack.height() > 0) {
+                            videoW = vTrack.width()
+                            videoH = vTrack.height()
+                        }
+                        val num = vTrack.frameRate()
+                        val den = vTrack.frameRateBase()
+                        if (num > 0 && den > 0) {
+                            val calc = num.toDouble() / den.toDouble()
+                            if (calc.isFinite() && calc in 1.0..240.0) {
+                                sourceFps = calc
+                            }
+                        }
+                    }
+                    if (videoW <= 0 || videoH <= 0) {
+                        val dim = mediaPlayer.video().videoDimension()
+                        if (dim != null && dim.width > 0 && dim.height > 0) {
+                            videoW = dim.width
+                            videoH = dim.height
+                        }
+                    }
+                    val stats = infoApi?.statistics()
+                    if (stats != null) {
+                        droppedFrames = stats.picturesLost().toLong().coerceAtLeast(0L)
+                        // LibVLC f_input_bitrate is bytes per microsecond (MB/s).
+                        val rawBitrate = stats.inputBitrate().toDouble()
+                        if (rawBitrate.isFinite() && rawBitrate > 0.0) {
+                            inputBytesPerSec = rawBitrate * 1_000_000.0
+                        }
+                    }
+                } catch (_: Throwable) {}
+            }
+        }
+
+        return EnginePlaybackStats(
+            engineName = "LibVLC",
+            videoCodec = VideoStatsFormatter.formatCodec(rawCodec, codecDesc),
+            codecRaw = rawCodec,
+            decoderMode = decoderMode,
+            videoWidth = videoW,
+            videoHeight = videoH,
+            sourceFps = sourceFps,
+            renderedFps = renderedFps,
+            droppedFrames = droppedFrames,
+            inputBitrateBytesPerSec = inputBytesPerSec,
+            hdrInfo = HdrInfo(state = HdrDetectionState.UNKNOWN),
+            containerHdrProbeNeeded = true
+        )
     }
 
     private object LibVlcLiveSubScale {

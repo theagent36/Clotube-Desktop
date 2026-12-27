@@ -45,6 +45,7 @@ import androidx.compose.material.icons.automirrored.filled.VolumeDown
 import androidx.compose.material.icons.automirrored.filled.VolumeMute
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.*
+import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -60,6 +61,10 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
 import com.clotube.desktop.ui.motion.FluidMotionKit
+import com.clotube.desktop.ui.motion.LiquidGlassPill
+import com.clotube.desktop.ui.motion.NumericRollingText
+import com.clotube.desktop.ui.motion.rememberKeyframeBadgeState
+import com.clotube.desktop.ui.motion.symbolBounce
 import androidx.compose.ui.input.key.*
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.PointerIcon
@@ -68,13 +73,19 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.onSizeChanged
 import com.clotube.desktop.ui.components.AmbientModeIcon
 import com.clotube.desktop.ui.components.CinemaColorFilter
 import com.clotube.desktop.ui.components.DesktopPauseOverlay
+import com.clotube.desktop.ui.components.HoverRevealVolumeControl
 import com.clotube.desktop.ui.components.LiveVideoAmbientProducer
 import com.clotube.desktop.ui.components.PacedBufferingSpinner
+import com.clotube.desktop.ui.components.PlayerSettingsMenuOverlay
+import com.clotube.desktop.ui.components.PlayerSettingsPage
+import com.clotube.desktop.ui.components.SettingsGearButton
 import com.clotube.desktop.ui.components.SubtitleCanvasOverlay
 import com.clotube.desktop.ui.components.SubtitleScaleOsdBadge
+import com.clotube.desktop.ui.components.VideoPlaybackStatsContent
 import com.clotube.desktop.ui.components.WatchPartyCallbackBridge
 import com.clotube.desktop.ui.components.WatchPartyPipSnapshot
 import com.clotube.desktop.ui.components.onCtrlScrollSubtitleScale
@@ -102,7 +113,11 @@ import com.clotube.desktop.data.WatchlistStatus
 import com.clotube.desktop.image.ArtworkProvenance
 import com.clotube.desktop.image.DesktopCanonicalImageCache
 import com.clotube.desktop.image.rememberCanonicalArtwork
-import com.clotube.desktop.media.DirectMemoryVideoPlayer
+import com.clotube.desktop.media.RenderVideo
+import com.clotube.desktop.media.VideoEngineType
+import com.clotube.desktop.media.VideoPlayer
+import com.clotube.desktop.media.VideoPlayerEventListener
+import com.clotube.desktop.media.VideoPlayerFactory
 import com.clotube.desktop.media.LanShareServer
 import com.clotube.desktop.media.LocalStreamServer
 import com.clotube.desktop.media.SharedFanOutBuffer
@@ -112,8 +127,6 @@ import com.clotube.desktop.model.DesktopMediaItem
 import com.clotube.desktop.ui.state.HeroSlotStateMachine
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
-import uk.co.caprica.vlcj.player.base.MediaPlayer
-import uk.co.caprica.vlcj.player.base.MediaPlayerEventAdapter
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -196,10 +209,10 @@ fun DesktopMoviePlayerScreen(
     initialSeekMs: Long = 0L,
     isFullscreen: Boolean = false,
     onToggleFullscreen: () -> Unit = {},
-    reusedPlayer: DirectMemoryVideoPlayer? = null,
-    onEnterPip: ((DesktopMediaItem, DirectMemoryVideoPlayer) -> Unit)? = null,
-    onActivePlayerChanged: ((DesktopMediaItem, DirectMemoryVideoPlayer?) -> Unit)? = null,
-    isPlayerOwnedByPip: (DirectMemoryVideoPlayer) -> Boolean = { false },
+    reusedPlayer: VideoPlayer? = null,
+    onEnterPip: ((DesktopMediaItem, VideoPlayer) -> Unit)? = null,
+    onActivePlayerChanged: ((DesktopMediaItem, VideoPlayer?) -> Unit)? = null,
+    isPlayerOwnedByPip: (VideoPlayer) -> Boolean = { false },
     fromContinueWatching: Boolean = false,
     initialDurationMs: Long = 0L,
     isGuestWatchParty: Boolean = false,
@@ -347,7 +360,6 @@ fun DesktopMoviePlayerScreen(
     }
 
     val cinemaColor = DesktopAppSettings.state.cinemaColorEnhancement
-    val activeColorFilter = if (cinemaColor) CinemaColorFilter.ToneMappedColorFilter else null
     val shouldResume = DesktopAppSettings.state.resumePlayback
     val ambientEnabled = DesktopAppSettings.state.ambientModeEnabled
 
@@ -467,7 +479,7 @@ fun DesktopMoviePlayerScreen(
 
     var hasCompletedEntryTransition by remember { mutableStateOf(false) }
     var player by remember(currentPlayingMovie.id, activeStreamUrl, cinemaColor) {
-        mutableStateOf<DirectMemoryVideoPlayer?>(if (isReusingValidPlayer) reusedPlayer else null)
+        mutableStateOf<VideoPlayer?>(if (isReusingValidPlayer) reusedPlayer else null)
     }
     var handedOffToPip by remember(currentPlayingMovie.id) { mutableStateOf(false) }
 
@@ -479,7 +491,9 @@ fun DesktopMoviePlayerScreen(
         mutableStateOf(!isGuestMode && reusedIsWatchPartyHost && reusedSyncController != null)
     }
     var isStartingWatchParty by remember(currentPlayingMovie.id) { mutableStateOf(false) }
-    var showWatchPartyPanel by remember(currentPlayingMovie.id) { mutableStateOf(false) }
+    var showSettingsMenu by remember(currentPlayingMovie.id) { mutableStateOf(false) }
+    var settingsMenuPage by remember(currentPlayingMovie.id) { mutableStateOf(PlayerSettingsPage.ROOT) }
+    var videoViewportSize by remember { mutableStateOf(IntSize.Zero) }
     var watchPartyShareUrl by remember(currentPlayingMovie.id) {
         mutableStateOf(if (!isGuestMode && reusedIsWatchPartyHost) reusedHostShareUrl else "")
     }
@@ -561,7 +575,7 @@ fun DesktopMoviePlayerScreen(
             isWatchPartyHostActive = false
             isStartingWatchParty = false
             if (!keepPopupOpen) {
-                showWatchPartyPanel = false
+                showSettingsMenu = false
             }
             watchPartyShareUrl = ""
             watchPartySyncUrl = ""
@@ -709,7 +723,8 @@ fun DesktopMoviePlayerScreen(
             if (targetInterface == null) {
                 isStartingWatchParty = false
                 watchPartyErrorText = "No LAN or Tailscale adapter detected."
-                showWatchPartyPanel = true
+                settingsMenuPage = PlayerSettingsPage.WATCH_PARTY
+                showSettingsMenu = true
             } else {
                 val createdBuffer = try {
                     SharedFanOutBuffer(
@@ -721,7 +736,8 @@ fun DesktopMoviePlayerScreen(
                 } catch (e: Exception) {
                     isStartingWatchParty = false
                     watchPartyErrorText = "Unable to allocate fan-out buffer."
-                    showWatchPartyPanel = true
+                    settingsMenuPage = PlayerSettingsPage.WATCH_PARTY
+                    showSettingsMenu = true
                     null
                 }
                 if (createdBuffer != null) {
@@ -756,7 +772,8 @@ fun DesktopMoviePlayerScreen(
                         createdBuffer.close()
                         isStartingWatchParty = false
                         watchPartyErrorText = "Failed to bind LAN HTTP listener."
-                        showWatchPartyPanel = true
+                        settingsMenuPage = PlayerSettingsPage.WATCH_PARTY
+                        showSettingsMenu = true
                     } else {
                         val bridge = WatchPartyCallbackBridge(
                             listener = createMovieSyncListener(null),
@@ -779,7 +796,8 @@ fun DesktopMoviePlayerScreen(
                             createdBuffer.close()
                             isStartingWatchParty = false
                             watchPartyErrorText = "Failed to start LAN sync listener."
-                            showWatchPartyPanel = true
+                            settingsMenuPage = PlayerSettingsPage.WATCH_PARTY
+                            showSettingsMenu = true
                         } else {
                             ownedFanOutBuffer = createdBuffer
                             watchPartyCallbackBridge = bridge
@@ -796,7 +814,8 @@ fun DesktopMoviePlayerScreen(
                             watchPartyStatusText = "Ready on ${targetInterface.kind.name.lowercase().replaceFirstChar { it.uppercase() }}"
                             isStartingWatchParty = false
                             isWatchPartyHostActive = true
-                            showWatchPartyPanel = true
+                            settingsMenuPage = PlayerSettingsPage.WATCH_PARTY
+                            showSettingsMenu = true
                             latestOnWatchPartyStateForPip?.invoke(buildCurrentWatchPartyPipSnapshot())
                         }
                     }
@@ -831,8 +850,8 @@ fun DesktopMoviePlayerScreen(
                 val p = latestPlayerForSync
                 try {
                     p?.setMuted(true)
-                    p?.mediaPlayer?.controls()?.pause()
-                    p?.mediaPlayer?.controls()?.stop()
+                    p?.pause()
+                    p?.stop()
                 } catch (_: Throwable) {}
                 watchPartyStatusText = "Host ended session"
                 latestOnWatchPartyEndedByHost?.invoke(reason)
@@ -938,7 +957,7 @@ fun DesktopMoviePlayerScreen(
             }
         }
         if (resolvedStreamUrl.isBlank()) return@LaunchedEffect
-        player = DirectMemoryVideoPlayer(
+        player = VideoPlayerFactory.create(
             mediaUrl = resolvedStreamUrl,
             initialSeekMs = resolvedInitialSeekMs,
             boundMediaId = currentPlayingMovie.id
@@ -1147,21 +1166,21 @@ fun DesktopMoviePlayerScreen(
         val boundMovieId = currentPlayingMovie.id
         val boundMovieTitle = currentPlayingMovie.title
         val endListener = if (p != null) {
-            object : MediaPlayerEventAdapter() {
-                override fun playing(mp: MediaPlayer) {
+            object : VideoPlayerEventListener {
+                override fun onPlaying() {
                     // Explicit user play/pause actions emit directly via sendLocalPlayState;
-                    // never broadcast passive LibVLC callbacks (prevents buffering/seek echoes).
+                    // never broadcast passive engine callbacks (prevents buffering/seek echoes).
                 }
 
-                override fun paused(mp: MediaPlayer) {
+                override fun onPaused() {
                     // Explicit user play/pause actions emit directly via sendLocalPlayState.
                 }
 
-                override fun buffering(mp: MediaPlayer, newCache: Float) {
+                override fun onBuffering(percent: Float) {
                     // Never emit local track-switch or transient local buffering pauses to the peer.
                 }
 
-                override fun finished(mp: MediaPlayer) {
+                override fun onFinished() {
                     if (isGuestMode) return
                     val email = userEmail
                     val token = accessToken
@@ -1187,12 +1206,12 @@ fun DesktopMoviePlayerScreen(
         } else null
 
         val attached = if (p != null && endListener != null) {
-            p.addSafeEventListener(endListener)
+            p.addPlaybackListener(endListener)
         } else false
 
         onDispose {
             if (attached && p != null && endListener != null) {
-                p.removeSafeEventListener(endListener)
+                p.removePlaybackListener(endListener)
             }
             if (!isGuestMode && latestCanRecordPlaybackProgress) {
                 latestSaveMovieProgress()
@@ -1230,7 +1249,6 @@ fun DesktopMoviePlayerScreen(
     }
 
     var showRemainingTime by remember { mutableStateOf(false) }
-    var activePopup by remember { mutableStateOf(PlayerPopupType.NONE) }
     var seekFeedbackDirection by remember { mutableStateOf<SeekFeedbackDirection?>(null) }
     var seekFeedbackTrigger by remember { mutableIntStateOf(0) }
 
@@ -1254,9 +1272,9 @@ fun DesktopMoviePlayerScreen(
         val p = activePlayer
         if (p != null && p.isFirstFrameRendered) {
             if (currentSubtitleId != -99) {
-                currentSubtitleId = try { p.mediaPlayer.subpictures().track() } catch (_: Throwable) { -1 }
+                currentSubtitleId = p.getActiveSubtitleTrackId()
             }
-            currentAudioId = try { p.mediaPlayer.audio().track() } catch (_: Throwable) { -1 }
+            currentAudioId = p.getActiveAudioTrackId()
         }
     }
 
@@ -1269,18 +1287,18 @@ fun DesktopMoviePlayerScreen(
         }
     }
 
-    // Auto-hide controls timer (paused if a menu is open, Watch Together is open, or scrubbing)
-    LaunchedEffect(controlsVisible, activePlayer?.isPlaying, isScrubbing, activePopup, showWatchPartyPanel, areVideoControlsReady, isVideoFrameReady) {
+    // Auto-hide controls timer (paused if the settings menu is open or scrubbing)
+    LaunchedEffect(controlsVisible, activePlayer?.isPlaying, isScrubbing, showSettingsMenu, areVideoControlsReady, isVideoFrameReady) {
         val isPlaying = activePlayer?.isPlaying == true
-        if (areVideoControlsReady && isVideoFrameReady && controlsVisible && isPlaying && !isScrubbing && activePopup == PlayerPopupType.NONE && !showWatchPartyPanel) {
+        if (areVideoControlsReady && isVideoFrameReady && controlsVisible && isPlaying && !isScrubbing && !showSettingsMenu) {
             delay(3500L)
             controlsVisible = false
         }
     }
 
     // Enforce immediate hide in normal mode when the pointer is outside the player viewport
-    LaunchedEffect(isFullscreen, isPointerOverPlayer, isVideoFrameReady, isScrubbing, activePopup, showWatchPartyPanel) {
-        if (!isFullscreen && isVideoFrameReady && !isPointerOverPlayer && !isScrubbing && activePopup == PlayerPopupType.NONE && !showWatchPartyPanel) {
+    LaunchedEffect(isFullscreen, isPointerOverPlayer, isVideoFrameReady, isScrubbing, showSettingsMenu) {
+        if (!isFullscreen && isVideoFrameReady && !isPointerOverPlayer && !isScrubbing && !showSettingsMenu) {
             controlsVisible = false
         }
     }
@@ -1292,13 +1310,13 @@ fun DesktopMoviePlayerScreen(
         activePlayer?.isPlaying,
         isVideoFrameReady,
         isScrubbing,
-        activePopup
+        showSettingsMenu
     ) {
         if (activePlayer != null &&
             isVideoFrameReady &&
             !activePlayer.isPlaying &&
             !isScrubbing &&
-            activePopup == PlayerPopupType.NONE
+            !showSettingsMenu
         ) {
             delay(2000L)
             showPauseOverlay = true
@@ -1319,7 +1337,7 @@ fun DesktopMoviePlayerScreen(
         !controlsVisible &&
         (activePlayer?.isPlaying == true) &&
         !isScrubbing &&
-        activePopup == PlayerPopupType.NONE &&
+        !showSettingsMenu &&
         (isFullscreen || isPointerOverPlayer)
 
     LaunchedEffect(isCursorHidden, isFullscreen) {
@@ -1375,7 +1393,7 @@ fun DesktopMoviePlayerScreen(
     // =========================================================================
     // BULLETPROOF AWT KEY EVENT DISPATCHER (Immune to Compose focus loss)
     // =========================================================================
-    DisposableEffect(activePlayer, isFullscreen, activePopup, seekStepMs, areVideoControlsReady) {
+    DisposableEffect(activePlayer, isFullscreen, showSettingsMenu, seekStepMs, areVideoControlsReady) {
         val dispatcher = KeyEventDispatcher { e ->
             val p = activePlayer
             if (handedOffToPip || (p != null && latestIsPlayerOwnedByPip(p))) {
@@ -1432,11 +1450,8 @@ fun DesktopMoviePlayerScreen(
                             true
                         }
                         KeyEvent.VK_ESCAPE -> {
-                            if (showWatchPartyPanel) {
-                                showWatchPartyPanel = false
-                                true
-                            } else if (activePopup != PlayerPopupType.NONE) {
-                                activePopup = PlayerPopupType.NONE
+                            if (showSettingsMenu) {
+                                showSettingsMenu = false
                                 true
                             } else if (isFullscreen) {
                                 onToggleFullscreen()
@@ -1524,42 +1539,30 @@ fun DesktopMoviePlayerScreen(
                         }
                     }
             ) {
-                Canvas(
+                val activeColorFilter = if (cinemaColor && activePlayer?.handlesNativeHdrToneMapping != true) {
+                    CinemaColorFilter.ToneMappedColorFilter
+                } else {
+                    null
+                }
+                activePlayer?.RenderVideo(
                     modifier = Modifier
                         .fillMaxSize()
+                        .onSizeChanged { videoViewportSize = it }
                         .pointerInput(Unit) {
                             detectTapGestures(
                                 onDoubleTap = { onToggleFullscreen() },
                                 onTap = {
-                                    if (activePopup != PlayerPopupType.NONE) {
-                                        activePopup = PlayerPopupType.NONE
+                                    if (showSettingsMenu) {
+                                        showSettingsMenu = false
                                     } else {
                                         controlsVisible = !controlsVisible
                                     }
                                 }
                             )
-                        }
-                ) {
-                    val tick = activePlayer?.frameTick ?: 0
-                    val frame = if (tick >= 0) activePlayer?.currentFrame else null
-                    if (frame != null && size.width > 0f && size.height > 0f) {
-                        val frameRatio = activePlayer?.videoAspectRatio
-                            ?.takeIf { it.isFinite() && it > 0.1f }
-                            ?: (frame.width.toFloat() / frame.height.toFloat())
-                        val scale = min(size.width / frameRatio, size.height)
-                        val targetW = (frameRatio * scale).roundToInt()
-                        val targetH = scale.roundToInt()
-                        val offsetX = ((size.width - targetW) / 2f).roundToInt()
-                        val offsetY = ((size.height - targetH) / 2f).roundToInt()
-
-                        drawImage(
-                            image = frame,
-                            dstOffset = IntOffset(offsetX, offsetY),
-                            dstSize = IntSize(targetW, targetH),
-                            colorFilter = activeColorFilter
-                        )
-                    }
-                }
+                        },
+                    contentScale = ContentScale.Fit,
+                    applyColorFilter = activeColorFilter
+                )
 
                 DesktopPauseOverlay(
                     visible = showPauseOverlay,
@@ -1614,6 +1617,7 @@ fun DesktopMoviePlayerScreen(
                     SeekFeedbackIndicator(
                         direction = SeekFeedbackDirection.REWIND,
                         visible = seekFeedbackDirection == SeekFeedbackDirection.REWIND,
+                        trigger = seekFeedbackTrigger,
                         modifier = Modifier
                             .align(Alignment.CenterStart)
                             .padding(start = 48.dp)
@@ -1623,13 +1627,14 @@ fun DesktopMoviePlayerScreen(
                     SeekFeedbackIndicator(
                         direction = SeekFeedbackDirection.FORWARD,
                         visible = seekFeedbackDirection == SeekFeedbackDirection.FORWARD,
+                        trigger = seekFeedbackTrigger,
                         modifier = Modifier
                             .align(Alignment.CenterEnd)
                             .padding(end = 48.dp)
                     )
 
                     AnimatedVisibility(
-                        visible = controlsVisible || isScrubbing,
+                        visible = controlsVisible || isScrubbing || showSettingsMenu,
                         enter = fadeIn(),
                         exit = fadeOut(),
                         modifier = Modifier.fillMaxSize()
@@ -1686,21 +1691,21 @@ fun DesktopMoviePlayerScreen(
                                 onToggleRemainingTime = { showRemainingTime = !showRemainingTime },
                                 onScrubbingStateChange = { isScrubbing = it },
                                 isFullscreen = true,
-                                currentSpeed = currentSpeed,
-                                activePopup = activePopup,
-                                onTogglePopup = { popup ->
-                                    showWatchPartyPanel = false
-                                    val p = activePlayer
-                                    if (p != null) {
-                                        if (popup == PlayerPopupType.SUBTITLES) {
+                                isSettingsMenuOpen = showSettingsMenu,
+                                onToggleSettingsMenu = {
+                                    if (showSettingsMenu) {
+                                        showSettingsMenu = false
+                                    } else {
+                                        val p = activePlayer
+                                        if (p != null) {
                                             if (currentSubtitleId != -99) {
-                                                currentSubtitleId = try { p.mediaPlayer.subpictures().track() } catch (_: Throwable) { -1 }
+                                                currentSubtitleId = p.getActiveSubtitleTrackId()
                                             }
-                                        } else if (popup == PlayerPopupType.AUDIO) {
-                                            currentAudioId = try { p.mediaPlayer.audio().track() } catch (_: Throwable) { -1 }
+                                            currentAudioId = p.getActiveAudioTrackId()
                                         }
+                                        settingsMenuPage = PlayerSettingsPage.ROOT
+                                        showSettingsMenu = true
                                     }
-                                    activePopup = if (activePopup == popup) PlayerPopupType.NONE else popup
                                 },
                                 onToggleFullscreen = onToggleFullscreen,
                                 onEnterPip = if (onEnterPip != null && activePlayer != null) {
@@ -1727,7 +1732,7 @@ fun DesktopMoviePlayerScreen(
                                     if (liveDur > 0L && resolvedInitialDurationMs <= 0L) {
                                         resolvedInitialDurationMs = liveDur
                                     }
-                                    activePlayer?.seekToTime(targetMs)
+                                    activePlayer?.seekToTime(targetMs, isUserScrub = true, exact = false)
                                     watchPartySyncController?.sendSeek(targetMs, isFinal = true)
                                     val effDur = if (liveDur > 0L) liveDur else lastKnownDurationMs
                                     if (!isGuestMode && userEmail.isNotBlank()) {
@@ -1743,15 +1748,7 @@ fun DesktopMoviePlayerScreen(
                                         DesktopWatchHistorySync.pushHistoryAsync(force = true)
                                     }
                                 },
-                                isWatchPartyActive = isWatchPartyHostActive || isGuestMode,
                                 isWatchPartyGuest = isGuestMode,
-                                onToggleWatchParty = if (!isGuestMode) {
-                                    {
-                                        val next = !showWatchPartyPanel
-                                        if (next) activePopup = PlayerPopupType.NONE
-                                        showWatchPartyPanel = next
-                                    }
-                                } else null,
                                 onSyncPlayPause = { targetIsPlaying, posMs ->
                                     watchPartySyncController?.sendLocalPlayState(isPlaying = targetIsPlaying, posMs = posMs)
                                 },
@@ -1771,94 +1768,119 @@ fun DesktopMoviePlayerScreen(
                         }
                     }
 
-                    if (!isGuestMode && showWatchPartyPanel) {
+                    // Outside-click dismiss scrim leaves the bottom transport bar clickable so the gear icon collapses directly.
+                    if (showSettingsMenu) {
                         Box(
                             modifier = Modifier
                                 .fillMaxSize()
+                                .padding(bottom = 72.dp)
                                 .clickable(
                                     interactionSource = remember { MutableInteractionSource() },
                                     indication = null
-                                ) { showWatchPartyPanel = false }
+                                ) { showSettingsMenu = false }
                         )
                     }
 
-                    AnimatedVisibility(
-                        visible = !isGuestMode && showWatchPartyPanel,
-                        enter = scaleIn(
-                            initialScale = 0.90f,
-                            transformOrigin = TransformOrigin(0.92f, 1.0f),
-                            animationSpec = tween(durationMillis = 220, easing = CubicBezierEasing(0.16f, 1f, 0.3f, 1f))
-                        ) + fadeIn(animationSpec = tween(durationMillis = 150)),
-                        exit = scaleOut(
-                            targetScale = 0.92f,
-                            transformOrigin = TransformOrigin(0.92f, 1.0f),
-                            animationSpec = tween(durationMillis = 170, easing = FastOutLinearInEasing)
-                        ) + fadeOut(animationSpec = tween(durationMillis = 140)),
+                    val fullscreenSettingsMaxHeight = with(LocalDensity.current) {
+                        if (videoViewportSize.height > 0) {
+                            (videoViewportSize.height.toDp() - 104.dp).coerceIn(260.dp, 500.dp)
+                        } else {
+                            480.dp
+                        }
+                    }
+                    PlayerSettingsMenuOverlay(
+                        visible = showSettingsMenu,
+                        activePage = settingsMenuPage,
+                        onNavigatePage = { nextPage ->
+                            val p = activePlayer
+                            if (p != null) {
+                                if (nextPage == PlayerSettingsPage.CAPTIONS && currentSubtitleId != -99) {
+                                    currentSubtitleId = p.getActiveSubtitleTrackId()
+                                } else if (nextPage == PlayerSettingsPage.AUDIO) {
+                                    currentAudioId = p.getActiveAudioTrackId()
+                                }
+                            }
+                            settingsMenuPage = nextPage
+                        },
+                        player = activePlayer,
+                        ambientEnabled = ambientEnabled,
+                        onToggleAmbient = {
+                            DesktopAppSettings.update { copy(ambientModeEnabled = !ambientEnabled) }
+                        },
+                        currentSubtitleId = currentSubtitleId,
+                        currentAudioId = currentAudioId,
+                        currentSpeed = currentSpeed,
+                        onSelectSubtitle = { id ->
+                            val p = activePlayer ?: return@PlayerSettingsMenuOverlay
+                            watchPartySyncController?.suppressDriftCorrectionFor(WatchPartySyncController.DEFAULT_TRACK_SWITCH_SUPPRESS_MS)
+                            currentSubtitleId = id
+                            if (id == -99) {
+                                p.reactivateExternalSubtitle()
+                            } else {
+                                p.setSubtitleTrack(id, isOff = (id == -1))
+                            }
+                        },
+                        onSelectAudio = { id, _ ->
+                            val p = activePlayer ?: return@PlayerSettingsMenuOverlay
+                            watchPartySyncController?.suppressDriftCorrectionFor(WatchPartySyncController.DEFAULT_TRACK_SWITCH_SUPPRESS_MS)
+                            currentAudioId = id
+                            p.setAudioTrack(id)
+                        },
+                        onSelectSpeed = { speed ->
+                            val p = activePlayer ?: return@PlayerSettingsMenuOverlay
+                            currentSpeed = speed
+                            watchPartySyncController?.notifyUserPlaybackRateChanged(speed)
+                            p.setPlaybackRate(speed)
+                        },
+                        watchPartyActive = isWatchPartyHostActive,
+                        watchPartyGuestCount = watchPartyGuestCount,
+                        watchPartyContent = if (!isGuestMode) {
+                            {
+                                WatchTogetherJoinPanel(
+                                    isActive = isWatchPartyHostActive,
+                                    shareUrl = watchPartyShareUrl,
+                                    syncUrl = watchPartySyncUrl,
+                                    sessionToken = watchPartyToken,
+                                    guestCount = watchPartyGuestCount,
+                                    statusText = watchPartyStatusText,
+                                    onStopSharing = { stopMovieWatchParty(true) },
+                                    onDismiss = { showSettingsMenu = false },
+                                    onStartSharing = { startMovieWatchParty(selectedLanAddress) },
+                                    isStarting = isStartingWatchParty,
+                                    errorText = watchPartyErrorText,
+                                    onSyncAll = {
+                                        watchPartySyncController?.syncAllGuests(
+                                            posMs = effectiveCurrentTimeMs(),
+                                            durationMs = effectiveTotalDurationMs(),
+                                            isPlaying = activePlayer?.isPlaying == true
+                                        ) ?: 0
+                                    },
+                                    availableInterfaces = availableLanInterfaces,
+                                    selectedInterfaceAddress = selectedLanAddress,
+                                    onSelectInterface = handleSelectLanInterface,
+                                    embeddedInMenu = true
+                                )
+                            }
+                        } else null,
+                        infoContent = {
+                            VideoPlaybackStatsContent(
+                                active = showSettingsMenu && settingsMenuPage == PlayerSettingsPage.INFO,
+                                player = activePlayer,
+                                driveFileId = currentPlayingMovie.id,
+                                accessToken = accessToken,
+                                viewportSize = videoViewportSize,
+                                cinemaColorFilterActive = activeColorFilter != null,
+                                isGuestWatchParty = isGuestMode,
+                                fallbackTitle = currentPlayingMovie.title,
+                                showHeader = false,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                        },
+                        maxHeight = fullscreenSettingsMaxHeight,
                         modifier = Modifier
                             .align(Alignment.BottomEnd)
-                            .padding(bottom = 80.dp, end = 24.dp)
-                    ) {
-                        WatchTogetherJoinPanel(
-                            isActive = isWatchPartyHostActive,
-                            shareUrl = watchPartyShareUrl,
-                            syncUrl = watchPartySyncUrl,
-                            sessionToken = watchPartyToken,
-                            guestCount = watchPartyGuestCount,
-                            statusText = watchPartyStatusText,
-                            onStopSharing = { stopMovieWatchParty(true) },
-                            onDismiss = { showWatchPartyPanel = false },
-                            onStartSharing = { startMovieWatchParty(selectedLanAddress) },
-                            isStarting = isStartingWatchParty,
-                            errorText = watchPartyErrorText,
-                            onSyncAll = {
-                                watchPartySyncController?.syncAllGuests(
-                                    posMs = effectiveCurrentTimeMs(),
-                                    durationMs = effectiveTotalDurationMs(),
-                                    isPlaying = activePlayer?.isPlaying == true
-                                ) ?: 0
-                            },
-                            availableInterfaces = availableLanInterfaces,
-                            selectedInterfaceAddress = selectedLanAddress,
-                            onSelectInterface = handleSelectLanInterface
-                        )
-                    }
-
-                    // In-Player Floating Settings Panel (Inside Viewport, Highest Z-Order)
-                    if (activePlayer != null) {
-                        InPlayerSettingsPopup(
-                            activePopup = activePopup,
-                            player = activePlayer,
-                            currentSubtitleId = currentSubtitleId,
-                            currentAudioId = currentAudioId,
-                            currentSpeed = currentSpeed,
-                            onSelectSubtitle = { id ->
-                                watchPartySyncController?.suppressDriftCorrectionFor(WatchPartySyncController.DEFAULT_TRACK_SWITCH_SUPPRESS_MS)
-                                currentSubtitleId = id
-                                if (id == -99) {
-                                    activePlayer.reactivateExternalSubtitle()
-                                } else {
-                                    activePlayer.setSubtitleTrack(id, isOff = (id == -1))
-                                }
-                                activePopup = PlayerPopupType.NONE
-                            },
-                            onSelectAudio = { id ->
-                                watchPartySyncController?.suppressDriftCorrectionFor(WatchPartySyncController.DEFAULT_TRACK_SWITCH_SUPPRESS_MS)
-                                currentAudioId = id
-                                activePlayer.setAudioTrack(id)
-                                activePopup = PlayerPopupType.NONE
-                            },
-                            onSelectSpeed = { speed ->
-                                currentSpeed = speed
-                                watchPartySyncController?.notifyUserPlaybackRateChanged(speed)
-                                activePlayer.setPlaybackRate(speed)
-                                activePopup = PlayerPopupType.NONE
-                            },
-                            onDismiss = { activePopup = PlayerPopupType.NONE },
-                            modifier = Modifier
-                                .align(Alignment.BottomEnd)
-                                .padding(end = 24.dp, bottom = 80.dp)
-                        )
-                    }
+                            .padding(end = 24.dp, bottom = 80.dp)
+                    )
 
                     SubtitleCanvasOverlay(
                         cues = activePlayer?.externalSubtitleCues ?: emptyList(),
@@ -1961,6 +1983,7 @@ fun DesktopMoviePlayerScreen(
                                         when {
                                             isGuestMode -> Color(0xFF38BDF8)
                                             isWatchPartyHostActive -> Color(0xFF38BDF8)
+                                            activePlayer == null -> Color(0xFF64748B)
                                             else -> Color(0xFF10B981)
                                         }
                                     )
@@ -1969,7 +1992,10 @@ fun DesktopMoviePlayerScreen(
                                 text = when {
                                     isGuestMode -> "Watch Together • Guest${if (watchPartyStatusText.isNotBlank()) " ($watchPartyStatusText)" else ""}"
                                     isWatchPartyHostActive -> "Watch Together • $watchPartyGuestCount joined"
-                                    else -> "Hardware Direct Stream Active"
+                                    activePlayer == null -> "Direct Stream Ready"
+                                    activePlayer.engineType == VideoEngineType.LIBMPV && activePlayer.handlesNativeHdrToneMapping -> "libmpv • GPU HDR Active"
+                                    activePlayer.engineType == VideoEngineType.LIBMPV -> "libmpv • SW Fallback Active"
+                                    else -> "LibVLC • Direct Stream Active"
                                 },
                                 color = Color(0xFFCBD5E1),
                                 fontSize = 11.sp,
@@ -2042,7 +2068,7 @@ fun DesktopMoviePlayerScreen(
                                                         }
                                                         PointerEventType.Exit -> {
                                                             isPointerOverPlayer = false
-                                                            if (isVideoFrameReady && !isScrubbing && activePopup == PlayerPopupType.NONE) {
+                                                            if (isVideoFrameReady && !isScrubbing && !showSettingsMenu) {
                                                                 controlsVisible = false
                                                             }
                                                         }
@@ -2052,56 +2078,28 @@ fun DesktopMoviePlayerScreen(
                                         }
                                 ) {
                                     Box(modifier = Modifier.fillMaxSize().background(Color.Black)) {
-                                        Canvas(
+                                        val activeColorFilter = if (cinemaColor && activePlayer?.handlesNativeHdrToneMapping != true) {
+                                            CinemaColorFilter.ToneMappedColorFilter
+                                        } else {
+                                            null
+                                        }
+                                        activePlayer?.RenderVideo(
                                             modifier = Modifier
                                                 .fillMaxSize()
+                                                .onSizeChanged { videoViewportSize = it }
                                                 .pointerInput(Unit) {
                                                     detectTapGestures(
                                                         onDoubleTap = { onToggleFullscreen() },
                                                         onTap = {
-                                                            if (activePopup != PlayerPopupType.NONE) {
-                                                                activePopup = PlayerPopupType.NONE
+                                                            if (showSettingsMenu) {
+                                                                showSettingsMenu = false
                                                             }
                                                         }
                                                     )
-                                                }
-                                        ) {
-                                            val tick = activePlayer?.frameTick ?: 0
-                                            val frame = if (tick >= 0) activePlayer?.currentFrame else null
-                                            if (frame != null && size.width > 0f && size.height > 0f) {
-                                                val canvasRatio = size.width / size.height
-                                                val frameRatio = activePlayer?.videoAspectRatio
-                                                    ?.takeIf { it.isFinite() && it > 0.1f }
-                                                    ?: (frame.width.toFloat() / frame.height.toFloat())
-
-                                                if (abs(canvasRatio - frameRatio) < 0.02f) {
-                                                    // Flush edge-to-edge draw when adaptive viewport matches video DAR
-                                                    drawImage(
-                                                        image = frame,
-                                                        dstOffset = IntOffset.Zero,
-                                                        dstSize = IntSize(size.width.roundToInt(), size.height.roundToInt()),
-                                                        colorFilter = activeColorFilter
-                                                    )
-                                                } else {
-                                                    // During the brief 220ms transition animation, preserve aspect using DAR and roundToInt
-                                                    val scaleW = size.width
-                                                    val scaleH = size.width / frameRatio
-                                                    val (targetW, targetH) = if (scaleH <= size.height) {
-                                                        scaleW.roundToInt() to scaleH.roundToInt()
-                                                    } else {
-                                                        (size.height * frameRatio).roundToInt() to size.height.roundToInt()
-                                                    }
-                                                    val offsetX = ((size.width - targetW) / 2f).roundToInt()
-                                                    val offsetY = ((size.height - targetH) / 2f).roundToInt()
-                                                    drawImage(
-                                                        image = frame,
-                                                        dstOffset = IntOffset(offsetX, offsetY),
-                                                        dstSize = IntSize(targetW, targetH),
-                                                        colorFilter = activeColorFilter
-                                                    )
-                                                }
-                                            }
-                                        }
+                                                },
+                                            contentScale = ContentScale.Fit,
+                                            applyColorFilter = activeColorFilter
+                                        )
 
                                 DesktopPauseOverlay(
                                     visible = showPauseOverlay,
@@ -2156,6 +2154,7 @@ fun DesktopMoviePlayerScreen(
                                     SeekFeedbackIndicator(
                                         direction = SeekFeedbackDirection.REWIND,
                                         visible = seekFeedbackDirection == SeekFeedbackDirection.REWIND,
+                                        trigger = seekFeedbackTrigger,
                                         modifier = Modifier
                                             .align(Alignment.CenterStart)
                                             .padding(start = 36.dp)
@@ -2165,6 +2164,7 @@ fun DesktopMoviePlayerScreen(
                                     SeekFeedbackIndicator(
                                         direction = SeekFeedbackDirection.FORWARD,
                                         visible = seekFeedbackDirection == SeekFeedbackDirection.FORWARD,
+                                        trigger = seekFeedbackTrigger,
                                         modifier = Modifier
                                             .align(Alignment.CenterEnd)
                                             .padding(end = 36.dp)
@@ -2172,7 +2172,7 @@ fun DesktopMoviePlayerScreen(
 
                                     // Docked Bottom Transport Controls
                                     androidx.compose.animation.AnimatedVisibility(
-                                        visible = areVideoControlsReady && (controlsVisible || isScrubbing || activePopup != PlayerPopupType.NONE),
+                                        visible = areVideoControlsReady && (controlsVisible || isScrubbing || showSettingsMenu),
                                         enter = fadeIn(tween(150)),
                                         exit = fadeOut(tween(180)),
                                         modifier = Modifier
@@ -2197,21 +2197,21 @@ fun DesktopMoviePlayerScreen(
                                                 onToggleRemainingTime = { showRemainingTime = !showRemainingTime },
                                                 onScrubbingStateChange = { isScrubbing = it },
                                                 isFullscreen = false,
-                                                currentSpeed = currentSpeed,
-                                                activePopup = activePopup,
-                                                onTogglePopup = { popup ->
-                                                    showWatchPartyPanel = false
-                                                    val p = activePlayer
-                                                    if (p != null) {
-                                                        if (popup == PlayerPopupType.SUBTITLES) {
+                                                isSettingsMenuOpen = showSettingsMenu,
+                                                onToggleSettingsMenu = {
+                                                    if (showSettingsMenu) {
+                                                        showSettingsMenu = false
+                                                    } else {
+                                                        val p = activePlayer
+                                                        if (p != null) {
                                                             if (currentSubtitleId != -99) {
-                                                                currentSubtitleId = try { p.mediaPlayer.subpictures().track() } catch (_: Throwable) { -1 }
+                                                                currentSubtitleId = p.getActiveSubtitleTrackId()
                                                             }
-                                                        } else if (popup == PlayerPopupType.AUDIO) {
-                                                            currentAudioId = try { p.mediaPlayer.audio().track() } catch (_: Throwable) { -1 }
+                                                            currentAudioId = p.getActiveAudioTrackId()
                                                         }
+                                                        settingsMenuPage = PlayerSettingsPage.ROOT
+                                                        showSettingsMenu = true
                                                     }
-                                                    activePopup = if (activePopup == popup) PlayerPopupType.NONE else popup
                                                 },
                                                 onToggleFullscreen = onToggleFullscreen,
                                                 onEnterPip = if (onEnterPip != null && activePlayer != null) {
@@ -2238,7 +2238,7 @@ fun DesktopMoviePlayerScreen(
                                                     if (liveDur > 0L && resolvedInitialDurationMs <= 0L) {
                                                         resolvedInitialDurationMs = liveDur
                                                     }
-                                                    activePlayer?.seekToTime(targetMs)
+                                                    activePlayer?.seekToTime(targetMs, isUserScrub = true, exact = false)
                                                     watchPartySyncController?.sendSeek(targetMs, isFinal = true)
                                                     val effDur = if (liveDur > 0L) liveDur else lastKnownDurationMs
                                                     if (!isGuestMode && userEmail.isNotBlank()) {
@@ -2254,15 +2254,7 @@ fun DesktopMoviePlayerScreen(
                                                         DesktopWatchHistorySync.pushHistoryAsync(force = true)
                                                     }
                                                 },
-                                                isWatchPartyActive = isWatchPartyHostActive || isGuestMode,
                                                 isWatchPartyGuest = isGuestMode,
-                                                onToggleWatchParty = if (!isGuestMode) {
-                                                    {
-                                                        val next = !showWatchPartyPanel
-                                                        if (next) activePopup = PlayerPopupType.NONE
-                                                        showWatchPartyPanel = next
-                                                    }
-                                                } else null,
                                                 onSyncPlayPause = { targetIsPlaying, posMs ->
                                                     watchPartySyncController?.sendLocalPlayState(isPlaying = targetIsPlaying, posMs = posMs)
                                                 },
@@ -2279,93 +2271,121 @@ fun DesktopMoviePlayerScreen(
                                         }
                                     }
 
-                                    if (!isGuestMode && showWatchPartyPanel) {
+                                    // Outside-click dismiss scrim leaves the bottom transport bar clickable so the gear icon collapses directly.
+                                    if (showSettingsMenu) {
                                         Box(
                                             modifier = Modifier
                                                 .fillMaxSize()
+                                                .padding(bottom = 54.dp)
                                                 .clickable(
                                                     interactionSource = remember { MutableInteractionSource() },
                                                     indication = null
-                                                ) { showWatchPartyPanel = false }
+                                                ) { showSettingsMenu = false }
                                         )
                                     }
 
-                                    androidx.compose.animation.AnimatedVisibility(
-                                        visible = !isGuestMode && showWatchPartyPanel,
-                                        enter = scaleIn(
-                                            initialScale = 0.90f,
-                                            transformOrigin = TransformOrigin(0.92f, 1.0f),
-                                            animationSpec = tween(durationMillis = 220, easing = CubicBezierEasing(0.16f, 1f, 0.3f, 1f))
-                                        ) + fadeIn(animationSpec = tween(durationMillis = 150)),
-                                        exit = scaleOut(
-                                            targetScale = 0.92f,
-                                            transformOrigin = TransformOrigin(0.92f, 1.0f),
-                                            animationSpec = tween(durationMillis = 170, easing = FastOutLinearInEasing)
-                                        ) + fadeOut(animationSpec = tween(durationMillis = 140)),
-                                        modifier = Modifier
-                                            .align(Alignment.BottomEnd)
-                                            .padding(bottom = 58.dp, end = 16.dp)
-                                    ) {
-                                        WatchTogetherJoinPanel(
-                                            isActive = isWatchPartyHostActive,
-                                            shareUrl = watchPartyShareUrl,
-                                            syncUrl = watchPartySyncUrl,
-                                            sessionToken = watchPartyToken,
-                                            guestCount = watchPartyGuestCount,
-                                            statusText = watchPartyStatusText,
-                                            onStopSharing = { stopMovieWatchParty(true) },
-                                            onDismiss = { showWatchPartyPanel = false },
-                                            onStartSharing = { startMovieWatchParty(selectedLanAddress) },
-                                            isStarting = isStartingWatchParty,
-                                            errorText = watchPartyErrorText,
-                                            onSyncAll = {
-                                                watchPartySyncController?.syncAllGuests(
-                                                    posMs = effectiveCurrentTimeMs(),
-                                                    durationMs = effectiveTotalDurationMs(),
-                                                    isPlaying = activePlayer?.isPlaying == true
-                                                ) ?: 0
-                                            },
-                                            availableInterfaces = availableLanInterfaces,
-                                            selectedInterfaceAddress = selectedLanAddress,
-                                            onSelectInterface = handleSelectLanInterface
-                                        )
+                                    val windowedSettingsMaxHeight = with(LocalDensity.current) {
+                                        if (videoViewportSize.height > 0) {
+                                            (videoViewportSize.height.toDp() - 80.dp).coerceIn(220.dp, 420.dp)
+                                        } else {
+                                            380.dp
+                                        }
                                     }
-
-                                    // IN-PLAYER FLOATING SETTINGS MENU (Renders strictly inside the 16:9.5 viewport above transport bar)
-                                    if (activePlayer != null) {
-                                        InPlayerSettingsPopup(
-                                        activePopup = activePopup,
+                                    PlayerSettingsMenuOverlay(
+                                        visible = showSettingsMenu,
+                                        activePage = settingsMenuPage,
+                                        onNavigatePage = { nextPage ->
+                                            val p = activePlayer
+                                            if (p != null) {
+                                                if (nextPage == PlayerSettingsPage.CAPTIONS && currentSubtitleId != -99) {
+                                                    currentSubtitleId = p.getActiveSubtitleTrackId()
+                                                } else if (nextPage == PlayerSettingsPage.AUDIO) {
+                                                    currentAudioId = p.getActiveAudioTrackId()
+                                                }
+                                            }
+                                            settingsMenuPage = nextPage
+                                        },
                                         player = activePlayer,
+                                        ambientEnabled = ambientEnabled,
+                                        onToggleAmbient = {
+                                            DesktopAppSettings.update { copy(ambientModeEnabled = !ambientEnabled) }
+                                        },
                                         currentSubtitleId = currentSubtitleId,
                                         currentAudioId = currentAudioId,
                                         currentSpeed = currentSpeed,
                                         onSelectSubtitle = { id ->
+                                            val p = activePlayer ?: return@PlayerSettingsMenuOverlay
                                             watchPartySyncController?.suppressDriftCorrectionFor(WatchPartySyncController.DEFAULT_TRACK_SWITCH_SUPPRESS_MS)
                                             currentSubtitleId = id
                                             if (id == -99) {
-                                                activePlayer.reactivateExternalSubtitle()
+                                                p.reactivateExternalSubtitle()
                                             } else {
-                                                activePlayer.setSubtitleTrack(id, isOff = (id == -1))
+                                                p.setSubtitleTrack(id, isOff = (id == -1))
                                             }
-                                            activePopup = PlayerPopupType.NONE
                                         },
-                                        onSelectAudio = { id ->
+                                        onSelectAudio = { id, _ ->
+                                            val p = activePlayer ?: return@PlayerSettingsMenuOverlay
                                             watchPartySyncController?.suppressDriftCorrectionFor(WatchPartySyncController.DEFAULT_TRACK_SWITCH_SUPPRESS_MS)
                                             currentAudioId = id
-                                            activePlayer.setAudioTrack(id)
-                                            activePopup = PlayerPopupType.NONE
+                                            p.setAudioTrack(id)
                                         },
                                         onSelectSpeed = { speed ->
+                                            val p = activePlayer ?: return@PlayerSettingsMenuOverlay
                                             currentSpeed = speed
                                             watchPartySyncController?.notifyUserPlaybackRateChanged(speed)
-                                            activePlayer.setPlaybackRate(speed)
-                                            activePopup = PlayerPopupType.NONE
+                                            p.setPlaybackRate(speed)
                                         },
-                                        onDismiss = { activePopup = PlayerPopupType.NONE },
+                                        watchPartyActive = isWatchPartyHostActive,
+                                        watchPartyGuestCount = watchPartyGuestCount,
+                                        watchPartyContent = if (!isGuestMode) {
+                                            {
+                                                WatchTogetherJoinPanel(
+                                                    isActive = isWatchPartyHostActive,
+                                                    shareUrl = watchPartyShareUrl,
+                                                    syncUrl = watchPartySyncUrl,
+                                                    sessionToken = watchPartyToken,
+                                                    guestCount = watchPartyGuestCount,
+                                                    statusText = watchPartyStatusText,
+                                                    onStopSharing = { stopMovieWatchParty(true) },
+                                                    onDismiss = { showSettingsMenu = false },
+                                                    onStartSharing = { startMovieWatchParty(selectedLanAddress) },
+                                                    isStarting = isStartingWatchParty,
+                                                    errorText = watchPartyErrorText,
+                                                    onSyncAll = {
+                                                        watchPartySyncController?.syncAllGuests(
+                                                            posMs = effectiveCurrentTimeMs(),
+                                                            durationMs = effectiveTotalDurationMs(),
+                                                            isPlaying = activePlayer?.isPlaying == true
+                                                        ) ?: 0
+                                                    },
+                                                    availableInterfaces = availableLanInterfaces,
+                                                    selectedInterfaceAddress = selectedLanAddress,
+                                                    onSelectInterface = handleSelectLanInterface,
+                                                    embeddedInMenu = true
+                                                )
+                                            }
+                                        } else null,
+                                        infoContent = {
+                                            VideoPlaybackStatsContent(
+                                                active = showSettingsMenu && settingsMenuPage == PlayerSettingsPage.INFO,
+                                                player = activePlayer,
+                                                driveFileId = currentPlayingMovie.id,
+                                                accessToken = accessToken,
+                                                viewportSize = videoViewportSize,
+                                                cinemaColorFilterActive = activeColorFilter != null,
+                                                isGuestWatchParty = isGuestMode,
+                                                fallbackTitle = currentPlayingMovie.title,
+                                                showHeader = false,
+                                                modifier = Modifier.fillMaxWidth()
+                                            )
+                                        },
+                                        maxHeight = windowedSettingsMaxHeight,
                                         modifier = Modifier
                                             .align(Alignment.BottomEnd)
                                             .padding(bottom = 58.dp, end = 16.dp)
                                     )
+
+                                    if (activePlayer != null) {
 
                                     SubtitleCanvasOverlay(
                                         cues = activePlayer.externalSubtitleCues,
@@ -2875,43 +2895,56 @@ fun DesktopMoviePlayerScreen(
 private fun SeekFeedbackIndicator(
     direction: SeekFeedbackDirection,
     visible: Boolean,
+    trigger: Int = 0,
     modifier: Modifier = Modifier
 ) {
-    AnimatedVisibility(
-        visible = visible,
-        enter = fadeIn(animationSpec = tween(120)) + scaleIn(initialScale = 0.85f, animationSpec = tween(140)),
-        exit = fadeOut(animationSpec = tween(200)) + scaleOut(targetScale = 1.05f, animationSpec = tween(200)),
-        modifier = modifier
-    ) {
-        Surface(
-            shape = CircleShape,
-            color = Color(0xB30C111C),
-            border = BorderStroke(1.dp, Color(0xFF222B3D)),
-            elevation = 12.dp
+    val directionSign = if (direction == SeekFeedbackDirection.REWIND) -1f else 1f
+    val (kfScale, kfOffsetX, kfAlpha) = rememberKeyframeBadgeState(
+        trigger = if (visible) trigger else 0,
+        directionSign = directionSign,
+        nudgeDp = 14f,
+        durationMs = 560
+    )
+
+    if (visible || kfAlpha > 0.01f) {
+        Box(
+            modifier = modifier.graphicsLayer {
+                scaleX = kfScale
+                scaleY = kfScale
+                translationX = kfOffsetX * density
+                alpha = kfAlpha.coerceIn(0f, 1f)
+            }
         ) {
-            Column(
-                modifier = Modifier
-                    .size(76.dp)
-                    .padding(8.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.Center
+            Surface(
+                shape = CircleShape,
+                color = Color(0xB80C111C),
+                border = BorderStroke(1.dp, Color(0x33FFFFFF)),
+                elevation = 12.dp
             ) {
-                Icon(
-                    imageVector = if (direction == SeekFeedbackDirection.REWIND) Icons.Default.FastRewind else Icons.Default.FastForward,
-                    contentDescription = null,
-                    tint = ClotubeStudioTokens.CinemaCobalt,
-                    modifier = Modifier.size(26.dp)
-                )
-                Spacer(modifier = Modifier.height(2.dp))
-                val seekSec = DesktopAppSettings.state.seekStepSeconds
-                Text(
-                    text = if (direction == SeekFeedbackDirection.REWIND) "-$seekSec" else "+$seekSec",
-                    color = Color.White,
-                    fontSize = 13.sp,
-                    fontFamily = FontFamily.Monospace,
-                    fontWeight = FontWeight.Bold,
-                    style = ClotubeStudioTokens.TabularNumericStyle
-                )
+                Column(
+                    modifier = Modifier
+                        .size(76.dp)
+                        .padding(8.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.Center
+                ) {
+                    Icon(
+                        imageVector = if (direction == SeekFeedbackDirection.REWIND) Icons.Default.FastRewind else Icons.Default.FastForward,
+                        contentDescription = null,
+                        tint = ClotubeStudioTokens.CinemaCobalt,
+                        modifier = Modifier.size(26.dp)
+                    )
+                    Spacer(modifier = Modifier.height(2.dp))
+                    val seekSec = DesktopAppSettings.state.seekStepSeconds
+                    Text(
+                        text = if (direction == SeekFeedbackDirection.REWIND) "-$seekSec" else "+$seekSec",
+                        color = Color.White,
+                        fontSize = 13.sp,
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.Bold,
+                        style = ClotubeStudioTokens.TabularNumericStyle
+                    )
+                }
             }
         }
     }
@@ -2923,7 +2956,7 @@ private fun SeekFeedbackIndicator(
 @Composable
 private fun InPlayerSettingsPopup(
     activePopup: PlayerPopupType,
-    player: DirectMemoryVideoPlayer,
+    player: VideoPlayer,
     currentSubtitleId: Int,
     currentAudioId: Int,
     currentSpeed: Float,
@@ -3051,13 +3084,13 @@ private fun InPlayerSettingsPopup(
                         )
 
                         // 4. Embedded Streams from Media Container
-                        val spuTracks = player.mediaPlayer.subpictures().trackDescriptions() ?: emptyList()
-                        spuTracks.filter { it.id() != -1 }.forEach { track ->
+                        val spuTracks = player.getSubtitleTracks()
+                        spuTracks.filter { it.first != -1 }.forEach { track ->
                             MenuOptionItem(
-                                label = track.description(),
-                                isSelected = currentSubtitleId == track.id(),
+                                label = track.second,
+                                isSelected = currentSubtitleId == track.first,
                                 onClick = {
-                                    onSelectSubtitle(track.id())
+                                    onSelectSubtitle(track.first)
                                 }
                             )
                         }
@@ -3073,7 +3106,7 @@ private fun InPlayerSettingsPopup(
                             modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)
                         )
 
-                        val audioTracks = player.mediaPlayer.audio().trackDescriptions() ?: emptyList()
+                        val audioTracks = player.getAudioTracks()
                         if (audioTracks.isEmpty()) {
                             MenuOptionItem(
                                 label = "Default Audio",
@@ -3083,9 +3116,9 @@ private fun InPlayerSettingsPopup(
                         } else {
                             audioTracks.forEach { track ->
                                 MenuOptionItem(
-                                    label = track.description(),
-                                    isSelected = track.id() == currentAudioId,
-                                    onClick = { onSelectAudio(track.id()) }
+                                    label = track.second,
+                                    isSelected = track.first == currentAudioId,
+                                    onClick = { onSelectAudio(track.first) }
                                 )
                             }
                         }
@@ -3160,11 +3193,19 @@ private fun MenuOptionItem(
 fun SlickVolumeSlider(
     volume: Int,
     onVolumeChange: (Int) -> Unit,
+    onDragStateChange: (Boolean) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val currentOnVolumeChange by rememberUpdatedState(onVolumeChange)
+    val currentOnDragStateChange by rememberUpdatedState(onDragStateChange)
     var isDragging by remember { mutableStateOf(false) }
     val volumeFraction = (volume / 100f).coerceIn(0f, 1f)
+
+    DisposableEffect(Unit) {
+        onDispose {
+            if (isDragging) currentOnDragStateChange(false)
+        }
+    }
 
     BoxWithConstraints(
         modifier = modifier
@@ -3176,6 +3217,7 @@ fun SlickVolumeSlider(
                     val down = awaitFirstDown(requireUnconsumed = false)
                     down.consume()
                     isDragging = true
+                    currentOnDragStateChange(true)
                     val width = size.width.toFloat()
                     if (width > 0f) {
                         val frac = (down.position.x / width).coerceIn(0f, 1f)
@@ -3183,24 +3225,28 @@ fun SlickVolumeSlider(
                     }
 
                     val pointerId = down.id
-                    while (true) {
-                        val event = awaitPointerEvent()
-                        val change = event.changes.firstOrNull { it.id == pointerId } ?: break
-                        if (!change.pressed) {
-                            change.consume()
-                            if (width > 0f) {
-                                val frac = (change.position.x / width).coerceIn(0f, 1f)
-                                currentOnVolumeChange((frac * 100).roundToInt())
-                            }
-                            isDragging = false
-                            break
-                        } else {
-                            change.consume()
-                            if (width > 0f) {
-                                val frac = (change.position.x / width).coerceIn(0f, 1f)
-                                currentOnVolumeChange((frac * 100).roundToInt())
+                    try {
+                        while (true) {
+                            val event = awaitPointerEvent()
+                            val change = event.changes.firstOrNull { it.id == pointerId } ?: break
+                            if (!change.pressed) {
+                                change.consume()
+                                if (width > 0f) {
+                                    val frac = (change.position.x / width).coerceIn(0f, 1f)
+                                    currentOnVolumeChange((frac * 100).roundToInt())
+                                }
+                                break
+                            } else {
+                                change.consume()
+                                if (width > 0f) {
+                                    val frac = (change.position.x / width).coerceIn(0f, 1f)
+                                    currentOnVolumeChange((frac * 100).roundToInt())
+                                }
                             }
                         }
+                    } finally {
+                        isDragging = false
+                        currentOnDragStateChange(false)
                     }
                 }
             },
@@ -3254,7 +3300,7 @@ fun SlickVolumeSlider(
 
 @Composable
 private fun InteractivePlayerTimecode(
-    player: DirectMemoryVideoPlayer?,
+    player: VideoPlayer?,
     timeMsProvider: () -> Long,
     durationMsProvider: () -> Long,
     showRemainingTime: Boolean,
@@ -3303,14 +3349,13 @@ private fun InteractivePlayerTimecode(
             )
             .padding(horizontal = 6.dp, vertical = 3.dp)
     ) {
-        Text(
+        NumericRollingText(
             text = formatDuration(displayCurrentMs),
             color = Color(0xFFE2E8F0),
             fontSize = 12.sp,
             fontFamily = FontFamily.Monospace,
             fontWeight = FontWeight.Medium,
-            style = timecodeStyle,
-            maxLines = 1
+            style = timecodeStyle
         )
         Text(
             text = " / ",
@@ -3321,21 +3366,21 @@ private fun InteractivePlayerTimecode(
             style = timecodeStyle,
             maxLines = 1
         )
-        Text(
+        NumericRollingText(
             text = rightSideText,
             color = if (showRemainingTime) ClotubeStudioTokens.SoftIce else Color(0xFFCBD5E1),
             fontSize = 12.sp,
             fontFamily = FontFamily.Monospace,
             fontWeight = FontWeight.Medium,
             style = timecodeStyle,
-            maxLines = 1
+            countsDown = showRemainingTime
         )
     }
 }
 
 @Composable
 private fun IsolatedPlayerScrubber(
-    player: DirectMemoryVideoPlayer?,
+    player: VideoPlayer?,
     timeMsProvider: () -> Long,
     durationMsProvider: () -> Long,
     onScrubbingStateChange: ((Boolean) -> Unit)? = null,
@@ -3356,16 +3401,17 @@ private fun IsolatedPlayerScrubber(
     var optimisticSetAtMs by remember(player?.boundMediaId) { mutableLongStateOf(0L) }
     val density = LocalDensity.current
 
-    // Clear optimistic seek lock once LibVLC catches up or 2500ms timeout elapses
+    // Clear optimistic seek lock once player catches up or timeout elapses (6s, or 8s while buffering)
     LaunchedEffect(optimisticSeekMs) {
         val targetMs = optimisticSeekMs
         if (targetMs < 0L) return@LaunchedEffect
         while (isActive && optimisticSeekMs == targetMs) {
             val elapsed = System.currentTimeMillis() - optimisticSetAtMs
+            val maxWaitMs = if (currentPlayer?.isBuffering == true) 8000L else 6000L
             val curTime = currentTimeProvider().let { t ->
                 if (t > 0L) t else (currentPlayer?.currentTimeMs ?: 0L)
             }
-            if (kotlin.math.abs(curTime - targetMs) <= 2500L || elapsed > 2500L) {
+            if (kotlin.math.abs(curTime - targetMs) <= 2500L || elapsed > maxWaitMs) {
                 optimisticSeekMs = -1L
                 break
             }
@@ -3379,7 +3425,8 @@ private fun IsolatedPlayerScrubber(
                 if (d > 0L) d else (currentPlayer?.totalDurationMs ?: 0L)
             }
             if (totalDur > 0L) {
-                val effTime = if (optimisticSeekMs >= 0L && (System.currentTimeMillis() - optimisticSetAtMs) <= 2500L) {
+                val maxWaitMs = if (currentPlayer?.isBuffering == true) 8000L else 6000L
+                val effTime = if (optimisticSeekMs >= 0L && (System.currentTimeMillis() - optimisticSetAtMs) <= maxWaitMs) {
                     optimisticSeekMs
                 } else {
                     currentTimeProvider().let { t ->
@@ -3472,6 +3519,7 @@ private fun IsolatedPlayerScrubber(
                         }
 
                         scrubProgress = finalFraction
+                        hoverFraction = finalFraction
                         isScrubbing = false
                         currentOnScrubbingStateChange?.invoke(false)
 
@@ -3486,7 +3534,7 @@ private fun IsolatedPlayerScrubber(
                             if (seekHandler != null) {
                                 seekHandler(targetMs)
                             } else {
-                                currentPlayer?.seekToTime(targetMs)
+                                currentPlayer?.seekToTime(targetMs, isUserScrub = true, exact = false)
                             }
                         }
                     }
@@ -3580,22 +3628,19 @@ private fun IsolatedPlayerScrubber(
 
 @Composable
 private fun BottomTransportBar(
-    player: DirectMemoryVideoPlayer?,
+    player: VideoPlayer?,
     timeMsProvider: () -> Long,
     durationMsProvider: () -> Long,
     showRemainingTime: Boolean,
     onToggleRemainingTime: () -> Unit,
     onScrubbingStateChange: (Boolean) -> Unit,
     isFullscreen: Boolean,
-    currentSpeed: Float,
-    activePopup: PlayerPopupType,
-    onTogglePopup: (PlayerPopupType) -> Unit,
+    isSettingsMenuOpen: Boolean,
+    onToggleSettingsMenu: () -> Unit,
     onToggleFullscreen: () -> Unit,
     onEnterPip: (() -> Unit)? = null,
     onSeek: ((Long) -> Unit)? = null,
-    isWatchPartyActive: Boolean = false,
     isWatchPartyGuest: Boolean = false,
-    onToggleWatchParty: (() -> Unit)? = null,
     onSyncPlayPause: ((wasPlaying: Boolean, posMs: Long) -> Unit)? = null,
     onResync: (() -> Unit)? = null,
     resyncConfirmed: Boolean = false,
@@ -3623,7 +3668,10 @@ private fun BottomTransportBar(
             val stepMs = seekSec * 1000L
 
             @Composable
-            fun renderLeftButtons(showVolumeSlider: Boolean) {
+            fun renderLeftButtons(
+                showVolumeSlider: Boolean,
+                trailingContent: @Composable () -> Unit = {}
+            ) {
                 // Rewind Button
                 FluidMovieTransportIconButton(
                     onClick = {
@@ -3659,8 +3707,10 @@ private fun BottomTransportBar(
                     label = "play_btn_scale"
                 )
 
+                var playBounceTrigger by remember { mutableIntStateOf(0) }
                 IconButton(
                     onClick = {
+                        playBounceTrigger++
                         val p = player
                         if (p != null) {
                             val curPos = p.currentTimeMs
@@ -3681,7 +3731,9 @@ private fun BottomTransportBar(
                         imageVector = if (player?.isPlaying == true) Icons.Default.Pause else Icons.Default.PlayArrow,
                         contentDescription = "Play/Pause",
                         tint = Color.White,
-                        modifier = Modifier.size(24.dp)
+                        modifier = Modifier
+                            .size(24.dp)
+                            .symbolBounce(playBounceTrigger, peakScale = 1.24f)
                     )
                 }
 
@@ -3705,164 +3757,74 @@ private fun BottomTransportBar(
                     iconSize = 20.dp
                 )
 
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    val isMuted = player?.isMuted == true || (player?.volume ?: 100) == 0
-                    val vol = player?.volume ?: 100
-                    IconButton(
-                        onClick = {
-                            val p = player
-                            if (p != null) {
-                                if (p.isMuted || p.volume == 0) {
-                                    p.setMuted(false)
-                                    if (p.volume == 0) p.setVolumeLevel(100)
-                                } else {
-                                    p.setMuted(true)
-                                }
+                HoverRevealVolumeControl(
+                    volume = player?.volume ?: 100,
+                    isMuted = player?.isMuted == true,
+                    showSlider = showVolumeSlider,
+                    onToggleMute = {
+                        val p = player
+                        if (p != null) {
+                            if (p.isMuted || p.volume == 0) {
+                                p.setMuted(false)
+                                if (p.volume == 0) p.setVolumeLevel(100)
+                            } else {
+                                p.setMuted(true)
                             }
-                        },
-                        modifier = Modifier
-                            .size(28.dp)
-                            .pointerHoverIcon(PointerIcon.Hand)
-                    ) {
-                        Icon(
-                            imageVector = when {
-                                isMuted -> Icons.AutoMirrored.Filled.VolumeMute
-                                vol < 50 -> Icons.AutoMirrored.Filled.VolumeDown
-                                else -> Icons.AutoMirrored.Filled.VolumeUp
-                            },
-                            contentDescription = "Volume",
-                            tint = Color(0xFFCBD5E1),
-                            modifier = Modifier.size(19.dp)
-                        )
-                    }
-
-                    if (showVolumeSlider) {
+                        }
+                    },
+                    sliderWidth = 80.dp,
+                    iconSize = 28.dp,
+                    iconGlyphSize = 19.dp,
+                    sliderContent = { _, onDragStateChange ->
                         SlickVolumeSlider(
                             volume = if (player?.isMuted == true) 0 else (player?.volume ?: 100),
                             onVolumeChange = { newVol -> player?.setVolumeLevel(newVol) },
-                            modifier = Modifier.padding(end = 4.dp)
+                            onDragStateChange = onDragStateChange
                         )
-                    }
-                }
+                    },
+                    trailingContent = trailingContent
+                )
             }
 
             @Composable
             fun renderRightButtons() {
-                val ambientEnabled = DesktopAppSettings.state.ambientModeEnabled
-                IconButton(
-                    onClick = {
-                        DesktopAppSettings.update { copy(ambientModeEnabled = !ambientEnabled) }
-                    },
-                    modifier = Modifier
-                        .size(30.dp)
-                        .pointerHoverIcon(PointerIcon.Hand)
+                LiquidGlassPill(
+                    modifier = Modifier.padding(horizontal = 0.dp)
                 ) {
-                    AmbientModeIcon(
-                        tint = if (ambientEnabled) ClotubeStudioTokens.CinemaCobalt else Color(0xFF94A3B8),
-                        modifier = Modifier.size(20.dp)
-                    )
-                }
+                    Row(
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(if (isCompact) 4.dp else 6.dp)
+                    ) {
+                        // 1. Unified Settings Menu (Ambient, Captions, Audio, Speed, Watch Party, Info)
+                        SettingsGearButton(
+                            isOpen = isSettingsMenuOpen,
+                            onClick = onToggleSettingsMenu,
+                            size = 30.dp,
+                            iconSize = 19.dp
+                        )
 
-                // 1. Caption / Subtitles Button
-                FluidMovieTransportIconButton(
-                    onClick = { onTogglePopup(PlayerPopupType.SUBTITLES) },
-                    icon = Icons.Default.ClosedCaption,
-                    contentDescription = "Subtitles",
-                    active = activePopup == PlayerPopupType.SUBTITLES,
-                    size = 30.dp,
-                    iconSize = 20.dp
-                )
-
-                // 2. Audio Track Button
-                FluidMovieTransportIconButton(
-                    onClick = { onTogglePopup(PlayerPopupType.AUDIO) },
-                    icon = Icons.Default.Audiotrack,
-                    contentDescription = "Audio Tracks",
-                    active = activePopup == PlayerPopupType.AUDIO,
-                    size = 30.dp,
-                    iconSize = 20.dp
-                )
-
-                // 3. Playback Speed Button / Chip
-                val speedLabel = if (currentSpeed % 1.0f == 0f) {
-                    "${currentSpeed.toInt()}.0x"
-                } else {
-                    "${currentSpeed}x"
-                }
-                val speedInteraction = remember { MutableInteractionSource() }
-                val isSpeedHovered by speedInteraction.collectIsHoveredAsState()
-                val isSpeedPressed by speedInteraction.collectIsPressedAsState()
-                val speedScale by animateFloatAsState(
-                    targetValue = when {
-                        isSpeedPressed -> 0.92f
-                        isSpeedHovered -> 1.08f
-                        else -> 1.0f
-                    },
-                    animationSpec = if (isSpeedPressed) FluidMotionKit.TactilePress
-                                    else FluidMotionKit.SilkSpring,
-                    label = "speed_badge_scale"
-                )
-
-                Surface(
-                    shape = RoundedCornerShape(6.dp),
-                    color = Color(0xFF141924),
-                    border = BorderStroke(1.dp, Color(0xFF222B3D)),
-                    modifier = Modifier
-                        .graphicsLayer {
-                            scaleX = speedScale
-                            scaleY = speedScale
+                        // 2. Picture-in-Picture Toggle
+                        if (onEnterPip != null) {
+                            FluidMovieTransportIconButton(
+                                onClick = onEnterPip,
+                                icon = Icons.Rounded.PictureInPictureAlt,
+                                contentDescription = "Picture in Picture",
+                                size = 30.dp,
+                                iconSize = 18.dp
+                            )
                         }
-                        .clickable(
-                            interactionSource = speedInteraction,
-                            indication = null
-                        ) { onTogglePopup(PlayerPopupType.SPEED) }
-                        .pointerHoverIcon(PointerIcon.Hand)
-                        .padding(horizontal = 2.dp)
-                ) {
-                    Text(
-                        text = speedLabel,
-                        color = Color(0xFFCBD5E1),
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Bold,
-                        style = ClotubeStudioTokens.TabularNumericStyle,
-                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp)
-                    )
-                }
 
-                // 4. Watch Together Toggle (Host only; hidden in Guest mode)
-                if (onToggleWatchParty != null && !isWatchPartyGuest) {
-                    FluidMovieTransportIconButton(
-                        onClick = onToggleWatchParty,
-                        icon = Icons.Rounded.Groups,
-                        contentDescription = if (isWatchPartyActive) "Watch Together Active" else "Start Watch Together",
-                        active = isWatchPartyActive,
-                        size = 30.dp,
-                        iconSize = 19.dp
-                    )
+                        // 3. Fullscreen Toggle
+                        FluidMovieTransportIconButton(
+                            onClick = onToggleFullscreen,
+                            icon = if (isFullscreen) Icons.Default.FullscreenExit else Icons.Default.Fullscreen,
+                            contentDescription = "Toggle Fullscreen",
+                            size = 30.dp,
+                            iconSize = 20.dp
+                        )
+                    }
                 }
-
-                // 5. Picture-in-Picture Toggle
-                if (onEnterPip != null) {
-                    FluidMovieTransportIconButton(
-                        onClick = onEnterPip,
-                        icon = Icons.Rounded.PictureInPictureAlt,
-                        contentDescription = "Picture in Picture",
-                        size = 30.dp,
-                        iconSize = 18.dp
-                    )
-                }
-
-                // 5. Fullscreen Toggle
-                FluidMovieTransportIconButton(
-                    onClick = onToggleFullscreen,
-                    icon = if (isFullscreen) Icons.Default.FullscreenExit else Icons.Default.Fullscreen,
-                    contentDescription = "Toggle Fullscreen",
-                    size = 30.dp,
-                    iconSize = 20.dp
-                )
             }
 
             if (isUltraCompact) {
@@ -3900,33 +3862,38 @@ private fun BottomTransportBar(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    // Left Controls: [Rewind] -> [Play/Pause] -> [Forward] -> [Volume Group] -> [Timer Block]
+                    // Left Controls: [Rewind] -> [Play/Pause] -> [Forward] -> [Volume Group + Sliding Timecode]
                     Row(
                         modifier = Modifier.weight(1f, fill = false),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(if (isCompact) 4.dp else 10.dp)
                     ) {
-                        renderLeftButtons(showVolumeSlider = !isCompact)
+                        renderLeftButtons(
+                            showVolumeSlider = !isUltraCompact,
+                            trailingContent = {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(if (isCompact) 6.dp else 10.dp),
+                                    modifier = Modifier.padding(start = if (isCompact) 2.dp else 6.dp)
+                                ) {
+                                    InteractivePlayerTimecode(
+                                        player = player,
+                                        timeMsProvider = timeMsProvider,
+                                        durationMsProvider = durationMsProvider,
+                                        showRemainingTime = showRemainingTime,
+                                        onToggleRemainingTime = onToggleRemainingTime
+                                    )
 
-                        if (!isCompact) {
-                            Spacer(modifier = Modifier.width(4.dp))
-                        }
-
-                        InteractivePlayerTimecode(
-                            player = player,
-                            timeMsProvider = timeMsProvider,
-                            durationMsProvider = durationMsProvider,
-                            showRemainingTime = showRemainingTime,
-                            onToggleRemainingTime = onToggleRemainingTime
+                                    if (isWatchPartyGuest && onResync != null) {
+                                        GuestResyncTransportPill(
+                                            onClick = onResync,
+                                            confirmed = resyncConfirmed,
+                                            trigger = resyncTrigger
+                                        )
+                                    }
+                                }
+                            }
                         )
-
-                        if (isWatchPartyGuest && onResync != null) {
-                            GuestResyncTransportPill(
-                                onClick = onResync,
-                                confirmed = resyncConfirmed,
-                                trigger = resyncTrigger
-                            )
-                        }
                     }
 
                     // Right Controls: [Ambient Mode] -> [Caption] -> [Audio Track] -> [Speed] -> [Fullscreen]
@@ -4022,6 +3989,7 @@ private fun FluidMovieTransportIconButton(
     val interactionSource = remember { MutableInteractionSource() }
     val isHovered by interactionSource.collectIsHoveredAsState()
     val isPressed by interactionSource.collectIsPressedAsState()
+    var bounceTrigger by remember { mutableIntStateOf(0) }
 
     val scale by animateFloatAsState(
         targetValue = when {
@@ -4036,7 +4004,10 @@ private fun FluidMovieTransportIconButton(
     )
 
     IconButton(
-        onClick = onClick,
+        onClick = {
+            bounceTrigger++
+            onClick()
+        },
         enabled = enabled,
         interactionSource = interactionSource,
         modifier = modifier
@@ -4056,7 +4027,9 @@ private fun FluidMovieTransportIconButton(
                 isHovered -> Color(0xFFF1F5F9)
                 else -> ClotubeStudioTokens.TextSecondary
             },
-            modifier = Modifier.size(iconSize)
+            modifier = Modifier
+                .size(iconSize)
+                .symbolBounce(bounceTrigger, peakScale = 1.24f)
         )
     }
 }
@@ -4075,10 +4048,10 @@ fun DesktopMoviePlayerScreen(
     isFullscreen: Boolean = false,
     onFullscreenToggle: ((Boolean) -> Unit)? = null,
     onToggleFullscreen: (() -> Unit)? = null,
-    reusedPlayer: DirectMemoryVideoPlayer? = null,
-    onEnterPip: ((DesktopMediaItem, DirectMemoryVideoPlayer) -> Unit)? = null,
-    onActivePlayerChanged: ((DesktopMediaItem, DirectMemoryVideoPlayer?) -> Unit)? = null,
-    isPlayerOwnedByPip: (DirectMemoryVideoPlayer) -> Boolean = { false },
+    reusedPlayer: VideoPlayer? = null,
+    onEnterPip: ((DesktopMediaItem, VideoPlayer) -> Unit)? = null,
+    onActivePlayerChanged: ((DesktopMediaItem, VideoPlayer?) -> Unit)? = null,
+    isPlayerOwnedByPip: (VideoPlayer) -> Boolean = { false },
     modifier: Modifier = Modifier,
     fromContinueWatching: Boolean = false,
     initialDurationMs: Long = 0L,
@@ -4235,6 +4208,7 @@ internal fun WatchTogetherJoinPanel(
     availableInterfaces: List<LanShareServer.LanInterface> = emptyList(),
     selectedInterfaceAddress: String? = null,
     onSelectInterface: ((String?) -> Unit)? = null,
+    embeddedInMenu: Boolean = false,
     modifier: Modifier = Modifier
 ) {
     var copiedLabel by remember { mutableStateOf("") }
@@ -4274,85 +4248,13 @@ internal fun WatchTogetherJoinPanel(
         }
     }
 
-    Card(
-        shape = RoundedCornerShape(14.dp),
-        backgroundColor = Color(0xF20F1420),
-        border = BorderStroke(1.dp, Color(0x1FFFFFFF)),
-        elevation = 16.dp,
+    WatchTogetherPanelShell(
+        embeddedInMenu = embeddedInMenu,
+        isActive = isActive,
+        guestCount = guestCount,
+        onDismiss = onDismiss,
         modifier = modifier
-            .width(if (isActive) 312.dp else 296.dp)
-            .animateContentSize(animationSpec = tween(durationMillis = 220, easing = FastOutSlowInEasing))
-            .clickable(
-                interactionSource = remember { MutableInteractionSource() },
-                indication = null
-            ) { /* Consume clicks to prevent scrim dismissal */ }
     ) {
-        Column(modifier = Modifier.padding(vertical = 10.dp)) {
-            // 1. Header Row
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 14.dp, vertical = 4.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(6.dp)
-                            .clip(CircleShape)
-                            .background(if (isActive) Color(0xFF10B981) else Color(0xFF475569))
-                    )
-                    Text(
-                        text = "WATCH TOGETHER",
-                        color = Color(0xFF64748B),
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.Bold,
-                        letterSpacing = 1.sp
-                    )
-                    if (isActive) {
-                        Surface(
-                            shape = RoundedCornerShape(10.dp),
-                            color = Color(0x145B9BF8)
-                        ) {
-                            Text(
-                                text = "$guestCount joined",
-                                color = ClotubeStudioTokens.CinemaCobalt,
-                                fontSize = 10.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                style = ClotubeStudioTokens.TabularNumericStyle,
-                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
-                            )
-                        }
-                    }
-                }
-                IconButton(
-                    onClick = onDismiss,
-                    modifier = Modifier
-                        .size(24.dp)
-                        .pointerHoverIcon(PointerIcon.Hand)
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Close,
-                        contentDescription = "Hide panel",
-                        tint = Color(0xFF64748B),
-                        modifier = Modifier.size(15.dp)
-                    )
-                }
-            }
-
-            // 2. Hairline Divider
-            Spacer(modifier = Modifier.height(6.dp))
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(1.dp)
-                    .background(Color(0x14FFFFFF))
-            )
-
             // State A — Minimized / Idle (!isActive): clean toggle row only
             if (!isActive) {
                 val toggleRowInteraction = remember { MutableInteractionSource() }
@@ -4392,10 +4294,9 @@ internal fun WatchTogetherJoinPanel(
                             )
                         }
                         if (isStarting) {
-                            CircularProgressIndicator(
+                            PacedBufferingSpinner(
                                 color = ClotubeStudioTokens.CinemaCobalt,
-                                strokeWidth = 2.dp,
-                                modifier = Modifier.size(14.dp)
+                                size = 14.dp
                             )
                         } else {
                             // Studio Obsidian pill toggle switch
@@ -4844,6 +4745,104 @@ internal fun WatchTogetherJoinPanel(
                     }
                 }
             }
+    }
+}
+
+@Composable
+private fun WatchTogetherPanelShell(
+    embeddedInMenu: Boolean,
+    isActive: Boolean,
+    guestCount: Int,
+    onDismiss: () -> Unit,
+    modifier: Modifier = Modifier,
+    content: @Composable ColumnScope.() -> Unit
+) {
+    if (embeddedInMenu) {
+        Column(
+            modifier = modifier
+                .fillMaxWidth()
+                .animateContentSize(animationSpec = tween(durationMillis = 220, easing = FastOutSlowInEasing)),
+            content = content
+        )
+        return
+    }
+
+    Card(
+        shape = RoundedCornerShape(14.dp),
+        backgroundColor = Color(0xF20F1420),
+        border = BorderStroke(1.dp, Color(0x1FFFFFFF)),
+        elevation = 16.dp,
+        modifier = modifier
+            .width(if (isActive) 312.dp else 296.dp)
+            .animateContentSize(animationSpec = tween(durationMillis = 220, easing = FastOutSlowInEasing))
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null
+            ) { /* Consume clicks to prevent scrim dismissal */ }
+    ) {
+        Column(modifier = Modifier.padding(vertical = 10.dp)) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 14.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(6.dp)
+                            .clip(CircleShape)
+                            .background(if (isActive) Color(0xFF10B981) else Color(0xFF475569))
+                    )
+                    Text(
+                        text = "WATCH TOGETHER",
+                        color = Color(0xFF64748B),
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold,
+                        letterSpacing = 1.sp
+                    )
+                    if (isActive) {
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = Color(0x145B9BF8)
+                        ) {
+                            Text(
+                                text = "$guestCount joined",
+                                color = ClotubeStudioTokens.CinemaCobalt,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                style = ClotubeStudioTokens.TabularNumericStyle,
+                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+                            )
+                        }
+                    }
+                }
+                IconButton(
+                    onClick = onDismiss,
+                    modifier = Modifier
+                        .size(24.dp)
+                        .pointerHoverIcon(PointerIcon.Hand)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Close,
+                        contentDescription = "Hide panel",
+                        tint = Color(0xFF64748B),
+                        modifier = Modifier.size(15.dp)
+                    )
+                }
+            }
+            Spacer(modifier = Modifier.height(6.dp))
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(1.dp)
+                    .background(Color(0x14FFFFFF))
+            )
+            content()
         }
     }
 }

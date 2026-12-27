@@ -1,5 +1,8 @@
 package com.clotube.desktop
 
+import com.clotube.desktop.media.LibMpvLoader
+import com.clotube.desktop.media.MpvWarmupManager
+import com.clotube.desktop.media.VideoEngineType
 import com.clotube.desktop.media.VlcWarmupManager
 import androidx.compose.animation.Crossfade
 import androidx.compose.animation.core.tween
@@ -137,7 +140,7 @@ fun getActiveDisplayRefreshRate(): Int {
     }
 }
 
-fun setupLibVlcEnvironment() {
+private fun findBundledVlcDirectory(): File? {
     val resourcesDir = System.getProperty("compose.application.resources.dir")
     val candidateDirs = listOfNotNull(
         resourcesDir?.let { File(it, "windows/vlc") },
@@ -146,23 +149,41 @@ fun setupLibVlcEnvironment() {
         File("vlc")
     )
 
-    val bundledVlc = candidateDirs.firstOrNull { dir ->
+    return candidateDirs.firstOrNull { dir ->
         dir.exists() && File(dir, "libvlc.dll").exists()
     }
+}
 
+private fun registerBundledVlcPathsIfPresent(): Boolean {
+    val bundledVlc = findBundledVlcDirectory()
     VlcWarmupManager.configure(bundledVlc)
+    if (bundledVlc == null) return false
 
-    if (bundledVlc != null) {
-        val vlcPath = bundledVlc.absolutePath
-        val pluginsPath = File(bundledVlc, "plugins").absolutePath
+    val vlcPath = bundledVlc.absolutePath
+    val pluginsPath = File(bundledVlc, "plugins").absolutePath
 
-        NativeLibrary.addSearchPath(RuntimeUtil.getLibVlcLibraryName(), vlcPath)
-        NativeLibrary.addSearchPath(RuntimeUtil.getLibVlcCoreLibraryName(), vlcPath)
+    NativeLibrary.addSearchPath(RuntimeUtil.getLibVlcLibraryName(), vlcPath)
+    NativeLibrary.addSearchPath(RuntimeUtil.getLibVlcCoreLibraryName(), vlcPath)
 
-        System.setProperty("jna.library.path", vlcPath)
-        System.setProperty("VLC_PLUGIN_PATH", pluginsPath)
-        println("[Clotube] Initialized bundled LibVLC from: $vlcPath")
+    System.setProperty("jna.library.path", vlcPath)
+    System.setProperty("VLC_PLUGIN_PATH", pluginsPath)
+    println("[Clotube] Initialized bundled LibVLC from: $vlcPath")
+    return true
+}
+
+private fun setupLibMpvEnvironment(): File? {
+    val bundledMpv = LibMpvLoader.findBundledDirectory()
+    MpvWarmupManager.configure(bundledMpv)
+    if (bundledMpv != null) {
+        println("[Clotube] Configured bundled libmpv from: ${bundledMpv.absolutePath}")
     } else {
+        println("[Clotube] Bundled libmpv not detected.")
+    }
+    return bundledMpv
+}
+
+fun setupLibVlcEnvironment() {
+    if (!registerBundledVlcPathsIfPresent()) {
         println("[Clotube] Bundled VLC not detected; running system NativeDiscovery")
         NativeDiscovery().discover()
     }
@@ -245,28 +266,30 @@ fun main() {
     // 0. Install Global Uncaught Exception Handler to prevent native Swing Error popups on network drops
     val defaultHandler = Thread.getDefaultUncaughtExceptionHandler()
     Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
-        val isNetworkException = generateSequence(throwable) { it.cause }.any {
-            it is java.net.SocketTimeoutException ||
-            it is java.net.UnknownHostException ||
-            it is java.net.NoRouteToHostException ||
-            it is java.net.SocketException ||
-            it is java.io.IOException
+        val isNetworkException = generateSequence(throwable) { it.cause }.let { chain ->
+            val hasZipOrJarError = chain.any { it is java.util.zip.ZipException }
+            !hasZipOrJarError && chain.any {
+                it is java.net.SocketTimeoutException ||
+                it is java.net.UnknownHostException ||
+                it is java.net.NoRouteToHostException ||
+                it is java.net.SocketException ||
+                it is java.io.IOException
+            }
         }
         if (isNetworkException) {
             System.err.println("[Main] Caught network exception safely on thread '${thread.name}': ${throwable.message}")
         } else {
+            System.err.println("[Main] Uncaught exception on thread '${thread.name}': ${throwable.message}")
+            throwable.printStackTrace()
             if (defaultHandler != null) {
                 defaultHandler.uncaughtException(thread, throwable)
-            } else {
-                System.err.println("[Main] Uncaught exception on thread '${thread.name}':")
-                throwable.printStackTrace()
             }
         }
     }
 
     // 1. Network & DNS Stabilization (Fixes UnknownHostException: www.googleapis.com and api.tvmaze.com)
     System.setProperty("java.net.useSystemProxies", "false")
-    System.setProperty("java.net.preferIPv4Stack", "false")
+    System.setProperty("java.net.preferIPv4Stack", "true")
     System.setProperty("java.net.preferIPv6Addresses", "false")
     java.security.Security.setProperty("networkaddress.cache.ttl", "30")
     java.security.Security.setProperty("networkaddress.cache.negative.ttl", "5")
@@ -280,6 +303,8 @@ fun main() {
         val black = AwtColor.BLACK
         UIManager.put("Panel.background", black)
         UIManager.put("Panel.foreground", black)
+        UIManager.put("OptionPane.background", black)
+        UIManager.put("OptionPane.messageForeground", AwtColor.WHITE)
         UIManager.put("Window.background", black)
         UIManager.put("Viewport.background", black)
         UIManager.put("control", black)
@@ -292,8 +317,29 @@ fun main() {
         } catch (_: Throwable) {}
     }, "Clotube-ShutdownHook"))
 
+    // Configure engine warm-up managers synchronously BEFORE application {} mounts DesktopBootScreen
+    runCatching {
+        val bundledMpv = setupLibMpvEnvironment()
+        val requestedEngine = DesktopAppSettings.state.videoEngine
+        val effectiveEngine = if (requestedEngine == VideoEngineType.LIBMPV && bundledMpv != null) {
+            VideoEngineType.LIBMPV
+        } else {
+            VideoEngineType.LIBVLC
+        }
+        if (effectiveEngine == VideoEngineType.LIBMPV) {
+            registerBundledVlcPathsIfPresent()
+            println("[Clotube] Active startup video engine: LIBMPV")
+        } else {
+            setupLibVlcEnvironment()
+            if (requestedEngine == VideoEngineType.LIBMPV) {
+                println("[Clotube] Active startup video engine: LIBVLC (fallback: libmpv-2.dll not found)")
+            } else {
+                println("[Clotube] Active startup video engine: LIBVLC")
+            }
+        }
+    }
+
     Thread({
-        runCatching { setupLibVlcEnvironment() }
         runCatching { LocalStreamServer.start() }
         runCatching {
             val savedAuth = DesktopAuthManager.getSavedAuthState()

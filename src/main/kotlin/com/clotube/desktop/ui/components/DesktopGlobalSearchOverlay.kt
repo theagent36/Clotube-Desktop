@@ -116,11 +116,16 @@ import com.clotube.desktop.data.TrailerQualityOption
 import com.clotube.desktop.data.WatchlistMediaType
 import com.clotube.desktop.data.WatchlistStatus
 import com.clotube.desktop.image.rememberCanonicalArtwork
-import com.clotube.desktop.media.DirectMemoryVideoPlayer
+import com.clotube.desktop.media.RenderVideo
+import com.clotube.desktop.media.VideoPlayer
+import com.clotube.desktop.media.VideoPlayerFactory
 import com.clotube.desktop.media.LocalStreamServer
 import com.clotube.desktop.model.DesktopMediaItem
 import com.clotube.desktop.model.GlobalSearchResult
 import com.clotube.desktop.model.SearchMediaType
+import com.clotube.desktop.ui.motion.FluidMotionKit
+import com.clotube.desktop.ui.motion.LiquidGlassMaterializeContainer
+import com.clotube.desktop.ui.motion.LiquidGlassMorphContainer
 import com.clotube.desktop.ui.motion.LocalPosterTransitionState
 import com.clotube.desktop.ui.motion.trackPosterBounds
 import com.clotube.desktop.ui.theme.ClotubeStudioTokens
@@ -639,8 +644,8 @@ fun DesktopHybridSearchResultsPane(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                CircularProgressIndicator(
-                    modifier = Modifier.size(13.dp),
+                PacedLoadingSpinner(
+                    size = 13.dp,
                     strokeWidth = 1.8.dp,
                     color = IceBlueIcon
                 )
@@ -1054,11 +1059,13 @@ private fun SearchFilterAndSortHeader(
                         onDismissRequest = { isFilterMenuOpen = false },
                         properties = PopupProperties(focusable = true)
                     ) {
-                        Surface(
-                            shape = RoundedCornerShape(12.dp),
-                            color = ClotubeStudioTokens.ElevatedSurface,
-                            border = BorderStroke(1.dp, ClotubeStudioTokens.HairlineDivider),
-                            shadowElevation = 20.dp,
+                        LiquidGlassMorphContainer(
+                            visible = isFilterMenuOpen,
+                            seedSize = 28.dp,
+                            targetCornerRadius = 14.dp,
+                            transformOrigin = TransformOrigin(0.88f, 0.0f),
+                            animateOnMount = true,
+                            consumeClicksWhenVisible = false,
                             modifier = Modifier.width(330.dp)
                         ) {
                             Column(
@@ -1837,10 +1844,10 @@ private fun WatchlistAnimatedPopupMenu(
             properties = PopupProperties(focusable = true)
         ) {
             Surface(
-                shape = RoundedCornerShape(8.dp),
-                color = Color(0xFF121622),
-                border = BorderStroke(1.dp, Color.White.copy(alpha = 0.08f)),
-                shadowElevation = 16.dp,
+                shape = RoundedCornerShape(12.dp),
+                color = Color(0xEC0C1019),
+                border = BorderStroke(1.dp, Color(0x28FFFFFF)),
+                shadowElevation = 18.dp,
                 modifier = Modifier
                     .width(if (triggerWidthPx > 0) menuWidth else 200.dp)
                     .graphicsLayer {
@@ -2251,14 +2258,14 @@ fun ImdbStyleTitleDetailScreen(
     } else {
         null
     }
-    val trailerPlayer: DirectMemoryVideoPlayer? = if (
+    val trailerPlayer: VideoPlayer? = if (
         isTrailerActive &&
         !isResolvingTrailer &&
         !trailerPlaybackError &&
         !activeStreamUrl.isNullOrBlank()
     ) {
         remember(activeStreamUrl, proxiedAudioUrl, trailerRetryCount) {
-            DirectMemoryVideoPlayer(
+            VideoPlayerFactory.create(
                 mediaUrl = activeStreamUrl,
                 initialSeekMs = pendingQualitySeekMs,
                 audioStreamUrl = proxiedAudioUrl
@@ -4220,7 +4227,7 @@ private fun InlineBackdropTrailerPlayer(
     isResolvingTrailer: Boolean,
     resolvedTrailerUrl: String?,
     trailerPlaybackError: Boolean,
-    trailerPlayer: DirectMemoryVideoPlayer?,
+    trailerPlayer: VideoPlayer?,
     trailerQualityOptions: List<TrailerQualityOption> = emptyList(),
     selectedQualityIndex: Int = 0,
     failedQualityIndices: Set<Int> = emptySet(),
@@ -4409,7 +4416,7 @@ private fun InlineBackdropTrailerPlayer(
 
 @Composable
 private fun TrailerPlayerViewport(
-    trailerPlayer: DirectMemoryVideoPlayer,
+    trailerPlayer: VideoPlayer,
     trailer: TrailerInfo,
     title: String,
     isTrailerFullscreen: Boolean,
@@ -4474,10 +4481,7 @@ private fun TrailerPlayerViewport(
                 }
             }
     ) {
-        val tick = trailerPlayer.frameTick
-        val frame = tick.let { trailerPlayer.currentFrame }
-
-        Canvas(
+        trailerPlayer.RenderVideo(
             modifier = Modifier
                 .fillMaxSize()
                 .pointerInput(trailerPlayer) {
@@ -4495,25 +4499,10 @@ private fun TrailerPlayerViewport(
                             onToggleFullscreen()
                         }
                     )
-                }
-        ) {
-            if (frame != null) {
-                val scale = min(
-                    size.width / frame.width.toFloat(),
-                    size.height / frame.height.toFloat()
-                )
-                val targetW = (frame.width * scale).toInt()
-                val targetH = (frame.height * scale).toInt()
-                val offsetX = ((size.width - targetW) / 2f).toInt()
-                val offsetY = ((size.height - targetH) / 2f).toInt()
-
-                drawImage(
-                    image = frame,
-                    dstOffset = IntOffset(offsetX, offsetY),
-                    dstSize = IntSize(targetW, targetH)
-                )
-            }
-        }
+                },
+            contentScale = ContentScale.Fit,
+            applyColorFilter = null
+        )
 
         if (isTrailerCaptionsOn && trailerCaptionCues.isNotEmpty()) {
             SubtitleCanvasOverlay(
@@ -5058,11 +5047,13 @@ private fun TrailerSwitcherPillButton(
                 onDismissRequest = { setExpanded(false) },
                 properties = PopupProperties(focusable = true)
             ) {
-                Surface(
-                    shape = RoundedCornerShape(10.dp),
-                    color = Color(0xF50F1420),
-                    border = BorderStroke(1.dp, Color(0xFF263248)),
-                    shadowElevation = 14.dp,
+                LiquidGlassMorphContainer(
+                    visible = expanded,
+                    seedSize = 26.dp,
+                    targetCornerRadius = 12.dp,
+                    transformOrigin = TransformOrigin(0.85f, 0.0f),
+                    animateOnMount = true,
+                    consumeClicksWhenVisible = false,
                     modifier = Modifier.widthIn(min = 210.dp, max = 300.dp)
                 ) {
                     Column(
@@ -5306,10 +5297,16 @@ fun ExternalTitlePreviewModal(
             ),
         contentAlignment = Alignment.Center
     ) {
+        LiquidGlassMaterializeContainer(
+            visible = true,
+            initialScale = 0.92f,
+            riseOffsetDp = 16f,
+            animateOnMount = true
+        ) {
         Surface(
             shape = RoundedCornerShape(18.dp),
-            color = ObsidianSurface,
-            border = BorderStroke(1.dp, Color(0xFF283145)),
+            color = Color(0xF20C1019),
+            border = BorderStroke(1.dp, Color(0x2BFFFFFF)),
             shadowElevation = 28.dp,
             modifier = Modifier
                 .widthIn(min = 560.dp, max = 680.dp)
@@ -5563,8 +5560,8 @@ fun ExternalTitlePreviewModal(
                                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                                     modifier = Modifier.padding(top = 4.dp)
                                 ) {
-                                    CircularProgressIndicator(
-                                        modifier = Modifier.size(13.dp),
+                                    PacedLoadingSpinner(
+                                        size = 13.dp,
                                         strokeWidth = 1.8.dp,
                                         color = IceBlueIcon
                                     )
@@ -5772,6 +5769,7 @@ fun ExternalTitlePreviewModal(
             }
             }
         }
+        }
     }
 }
 
@@ -5861,10 +5859,10 @@ private fun SaveFranchiseInReleaseOrderButton(
                 horizontalArrangement = Arrangement.Center
             ) {
                 if (isResolvingFranchise) {
-                    CircularProgressIndicator(
+                    PacedLoadingSpinner(
                         color = ClotubeStudioTokens.CinemaCobalt,
                         strokeWidth = 2.dp,
-                        modifier = Modifier.size(14.dp)
+                        size = 14.dp
                     )
                 } else {
                     Icon(

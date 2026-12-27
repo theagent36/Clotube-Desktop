@@ -3,16 +3,21 @@ package com.clotube.desktop.media
 import com.clotube.desktop.auth.DesktopAuthManager
 import com.sun.net.httpserver.HttpExchange
 import com.sun.net.httpserver.HttpServer
+import okhttp3.ConnectionPool
+import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.Request
+import okhttp3.Response
 import java.io.FilterInputStream
 import java.io.InputStream
 import java.io.OutputStream
 import java.net.HttpURLConnection
 import java.net.InetSocketAddress
 import java.net.URI
-import java.net.URL
 import java.net.URLDecoder
 import java.net.URLEncoder
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 object LocalStreamServer {
@@ -26,14 +31,14 @@ object LocalStreamServer {
         val statusCode: Int,
         val totalSize: Long,
         val contentType: String?,
-        private val connection: HttpURLConnection
+        private val response: Response
     ) : FilterInputStream(inputStream) {
         private val closed = AtomicBoolean(false)
 
         override fun close() {
             if (!closed.compareAndSet(false, true)) return
             try { super.close() } catch (_: Exception) {}
-            try { connection.disconnect() } catch (_: Exception) {}
+            try { response.close() } catch (_: Exception) {}
         }
     }
 
@@ -44,6 +49,18 @@ object LocalStreamServer {
     )
 
     private const val MAX_PROBE_TEE_BYTES = 2L * 1024L * 1024L
+
+    private val driveHttpClient: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .connectionPool(ConnectionPool(8, 5, TimeUnit.MINUTES))
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(30, TimeUnit.SECONDS)
+            .retryOnConnectionFailure(true)
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .protocols(listOf(Protocol.HTTP_2, Protocol.HTTP_1_1))
+            .build()
+    }
 
     private var server: HttpServer? = null
     private var workerExecutor: java.util.concurrent.ExecutorService? = null
@@ -82,37 +99,35 @@ object LocalStreamServer {
         val freshToken = resolveFreshAccessToken(fallbackToken)
         if (freshToken.isBlank()) return null
 
-        var conn: HttpURLConnection? = null
         return try {
-            conn = openDriveConnection(fileId, freshToken, "bytes=0-0", "GET")
-            val code = conn.responseCode
-            if (code !in 200..299) {
-                return null
+            openDriveResponse(fileId, freshToken, "bytes=0-0", "GET").use { response ->
+                val code = response.code
+                if (code !in 200..299) {
+                    return null
+                }
+                val contentRangeHeader = response.header("Content-Range")
+                val contentTypeHeader = response.header("Content-Type")
+                val contentLen = response.body?.contentLength() ?: -1L
+                val (_, crTotal) = parseContentRangeBounds(contentRangeHeader)
+                val totalSize = when {
+                    crTotal > 0L -> crTotal
+                    code == 200 && contentLen > 0L -> contentLen
+                    else -> -1L
+                }
+                if (totalSize > 0L || !contentTypeHeader.isNullOrBlank()) {
+                    lastStreamMetadata = CachedStreamMetadata(fileId, totalSize, contentTypeHeader)
+                }
+                DriveStreamMetadata(totalSize = totalSize, contentType = contentTypeHeader)
             }
-            val contentRangeHeader = conn.getHeaderField("Content-Range")
-            val contentTypeHeader = conn.getHeaderField("Content-Type")
-            val (_, crTotal) = parseContentRangeBounds(contentRangeHeader)
-            val totalSize = when {
-                crTotal > 0L -> crTotal
-                code == 200 && conn.contentLengthLong > 0L -> conn.contentLengthLong
-                else -> -1L
-            }
-            if (totalSize > 0L || !contentTypeHeader.isNullOrBlank()) {
-                lastStreamMetadata = CachedStreamMetadata(fileId, totalSize, contentTypeHeader)
-            }
-            DriveStreamMetadata(totalSize = totalSize, contentType = contentTypeHeader)
         } catch (_: Exception) {
             null
-        } finally {
-            try { conn?.inputStream?.close() } catch (_: Exception) {}
-            try { conn?.disconnect() } catch (_: Exception) {}
         }
     }
 
     /**
      * Opens a direct bounded Google Drive `Range` stream for Watch Together fallback probes
-     * (e.g., mid-movie header/footer misses). The returned stream disconnects its underlying
-     * [HttpURLConnection] on `close()`. Never logs tokens or `fileId`.
+     * (e.g., mid-movie header/footer misses). The returned stream closes its underlying
+     * OkHttp [Response] on `close()`. Never logs tokens or `fileId`.
      */
     fun openDriveRangeStream(
         fileId: String,
@@ -130,42 +145,47 @@ object LocalStreamServer {
             "bytes=$startOffset-"
         }
 
-        var conn: HttpURLConnection? = null
+        var response: Response? = null
         return try {
-            conn = openDriveConnection(fileId, freshToken, rangeHeader, "GET")
-            val code = conn.responseCode
+            response = openDriveResponse(fileId, freshToken, rangeHeader, "GET")
+            val code = response.code
             if (code !in 200..299) {
-                conn.disconnect()
+                response.close()
                 return null
             }
-            val contentRangeHeader = conn.getHeaderField("Content-Range")
-            val contentTypeHeader = conn.getHeaderField("Content-Type")
+            val contentRangeHeader = response.header("Content-Range")
+            val contentTypeHeader = response.header("Content-Type")
+            val contentLen = response.body?.contentLength() ?: -1L
             val (crStart, crTotal) = parseContentRangeBounds(contentRangeHeader)
             // Guard against upstream ignoring Range header when a non-zero offset was requested.
             if (startOffset > 0L && ((crStart >= 0L && crStart != startOffset) || code == 200)) {
-                conn.disconnect()
+                response.close()
                 return null
             }
             val totalSize = when {
                 crTotal > 0L -> crTotal
-                code == 200 && conn.contentLengthLong > 0L -> conn.contentLengthLong
+                code == 200 && contentLen > 0L -> contentLen
                 else -> -1L
             }
             if (totalSize > 0L || !contentTypeHeader.isNullOrBlank()) {
                 lastStreamMetadata = CachedStreamMetadata(fileId, totalSize, contentTypeHeader)
             }
-            val stream = conn.inputStream
+            val stream = response.body?.byteStream()
+            if (stream == null) {
+                response.close()
+                return null
+            }
             val wrapped = DriveRangeInputStream(
                 inputStream = stream,
                 statusCode = code,
                 totalSize = totalSize,
                 contentType = contentTypeHeader,
-                connection = conn
+                response = response
             )
-            conn = null
+            response = null
             wrapped
         } catch (_: Exception) {
-            try { conn?.disconnect() } catch (_: Exception) {}
+            try { response?.close() } catch (_: Exception) {}
             null
         }
     }
@@ -269,52 +289,43 @@ object LocalStreamServer {
         return "http://127.0.0.1:$port/proxy?url=$encodedUrl&ref=$encodedRef"
     }
 
-    private fun openDriveConnection(
+    private fun openDriveResponse(
         fileId: String,
         token: String,
         rangeHeader: String?,
         requestMethod: String
-    ): HttpURLConnection {
+    ): Response {
         var currentUrl = "https://www.googleapis.com/drive/v3/files/$fileId?alt=media&supportsAllDrives=true&acknowledgeAbuse=true"
-        var conn: HttpURLConnection
         var redirectCount = 0
 
         val effectiveRange = if (!rangeHeader.isNullOrBlank()) rangeHeader else "bytes=0-"
         val effectiveMethod = if (requestMethod.equals("HEAD", ignoreCase = true)) "GET" else requestMethod
 
         while (true) {
-            @Suppress("DEPRECATION")
-            conn = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
-                this.requestMethod = effectiveMethod
-                if (currentUrl.contains("googleapis.com")) {
-                    setRequestProperty("Authorization", "Bearer $token")
-                }
-                setRequestProperty("User-Agent", "Clotube-Windows/1.0")
-                setRequestProperty("Range", effectiveRange)
-                setRequestProperty("Accept-Encoding", "identity") // Prevent gzip compression from corrupting byte ranges
-                connectTimeout = 12000
-                readTimeout = 20000
-                instanceFollowRedirects = false
+            val reqBuilder = Request.Builder()
+                .url(currentUrl)
+                .method(effectiveMethod, null)
+                .header("User-Agent", "Clotube-Windows/1.0")
+                .header("Range", effectiveRange)
+                .header("Accept-Encoding", "identity") // Prevent gzip compression from corrupting byte ranges
+            if (currentUrl.contains("googleapis.com")) {
+                reqBuilder.header("Authorization", "Bearer $token")
             }
 
-            val status = try {
-                conn.responseCode
-            } catch (e: Exception) {
-                try { conn.disconnect() } catch (_: Exception) {}
-                throw e
-            }
+            val response = driveHttpClient.newCall(reqBuilder.build()).execute()
+            val status = response.code
             if (status in listOf(301, 302, 303, 307, 308) && redirectCount < 5) {
-                val newLocation = conn.getHeaderField("Location")
-                conn.disconnect()
+                val newLocation = response.header("Location")
+                response.close()
                 if (!newLocation.isNullOrBlank()) {
-                    currentUrl = newLocation
+                    currentUrl = runCatching { URI(currentUrl).resolve(newLocation).toString() }
+                        .getOrDefault(newLocation)
                     redirectCount++
                     continue
                 }
             }
-            break
+            return response
         }
-        return conn
     }
 
     private fun handleStream(exchange: HttpExchange) {
@@ -340,33 +351,31 @@ object LocalStreamServer {
         }
         val clientRange = exchange.requestHeaders.getFirst("Range")
 
-        var conn: HttpURLConnection? = null
+        var activeResponse: Response? = null
         var currentInput: InputStream? = null
         var output: OutputStream? = null
 
         try {
-            conn = openDriveConnection(fileId, freshToken, clientRange, exchange.requestMethod)
-            val responseCode = conn.responseCode
+            activeResponse = openDriveResponse(fileId, freshToken, clientRange, exchange.requestMethod)
+            val responseCode = activeResponse.code
 
-            // Always announce byte-range support to LibVLC
+            // Always announce byte-range support to media engine
             exchange.responseHeaders.set("Accept-Ranges", "bytes")
 
-            val contentRangeHeader = conn.getHeaderField("Content-Range")
+            val contentRangeHeader = activeResponse.header("Content-Range")
             contentRangeHeader?.let { cr ->
                 exchange.responseHeaders.set("Content-Range", cr)
             }
-            val contentTypeHeader = conn.getHeaderField("Content-Type")
+            val contentTypeHeader = activeResponse.header("Content-Type")
             contentTypeHeader?.let { ct ->
                 exchange.responseHeaders.set("Content-Type", ct)
             }
 
-            val contentLength = conn.contentLengthLong
+            val contentLength = activeResponse.body?.contentLength() ?: -1L
             val isHeadRequest = exchange.requestMethod.equals("HEAD", ignoreCase = true)
 
             if (isHeadRequest) {
                 exchange.sendResponseHeaders(if (responseCode in 200..299) 200 else responseCode, -1)
-                exchange.close()
-                conn.disconnect()
                 return
             }
 
@@ -413,7 +422,7 @@ object LocalStreamServer {
             exchange.sendResponseHeaders(responseStatus, if (contentLength > 0) contentLength else 0)
 
             output = exchange.responseBody
-            currentInput = if (isValidMediaResponse) conn.inputStream else conn.errorStream
+            currentInput = activeResponse.body?.byteStream()
 
             val buffer = ByteArray(64 * 1024)
             var bytesWritten = 0L
@@ -435,6 +444,7 @@ object LocalStreamServer {
                     try {
                         output.write(buffer, 0, read)
                         bytesWritten += read
+                        ConnectionSpeedTracker.recordBytes(fileId, read)
                     } catch (e: java.io.IOException) {
                         // Client closed connection (player switched episodes / closed old stream). Abort immediately.
                         break
@@ -499,6 +509,9 @@ object LocalStreamServer {
                 } else if (read == -2) {
                     // Try to reconnect if network dropped mid-stream
                     try { currentInput?.close() } catch (_: Exception) {}
+                    try { activeResponse?.close() } catch (_: Exception) {}
+                    activeResponse = null
+                    currentInput = null
                     val retryToken = resolveFreshAccessToken(queryToken)
                     val resumeStartOffset = if (baseStartOffset >= 0L) baseStartOffset + bytesWritten else bytesWritten
                     val resumeRange = "bytes=$resumeStartOffset-"
@@ -506,13 +519,13 @@ object LocalStreamServer {
                     var reconnected = false
                     for (attempt in 1..20) {
                         if (server == null || Thread.currentThread().isInterrupted) break
-                        var retryConn: HttpURLConnection? = null
+                        var retryResp: Response? = null
                         try {
                             Thread.sleep(1500L)
-                            retryConn = openDriveConnection(fileId, retryToken, resumeRange, exchange.requestMethod)
-                            val retryStatus = retryConn.responseCode
+                            retryResp = openDriveResponse(fileId, retryToken, resumeRange, exchange.requestMethod)
+                            val retryStatus = retryResp.code
                             if (retryStatus in 200..299) {
-                                val (retryStart, _) = parseContentRangeBounds(retryConn.getHeaderField("Content-Range"))
+                                val (retryStart, _) = parseContentRangeBounds(retryResp.header("Content-Range"))
                                 val retryAligned = when {
                                     retryStart >= 0L -> retryStart == resumeStartOffset
                                     retryStatus == 200 -> resumeStartOffset == 0L
@@ -523,20 +536,21 @@ object LocalStreamServer {
                                     teeAligned = false
                                     activeTee = null
                                 }
-                                val nextInput = retryConn.inputStream
-                                try { conn?.disconnect() } catch (_: Exception) {}
-                                currentInput = nextInput
-                                conn = retryConn
-                                retryConn = null
-                                reconnected = true
-                                break
+                                val nextInput = retryResp.body?.byteStream()
+                                if (nextInput != null) {
+                                    currentInput = nextInput
+                                    activeResponse = retryResp
+                                    retryResp = null
+                                    reconnected = true
+                                    break
+                                }
                             }
                         } catch (_: InterruptedException) {
                             Thread.currentThread().interrupt()
                             break
                         } catch (_: Exception) {
                         } finally {
-                            try { retryConn?.disconnect() } catch (_: Exception) {}
+                            try { retryResp?.close() } catch (_: Exception) {}
                         }
                     }
                     if (!reconnected) break
@@ -549,7 +563,7 @@ object LocalStreamServer {
         } finally {
             try { currentInput?.close() } catch (_: Exception) {}
             try { output?.close() } catch (_: Exception) {}
-            try { conn?.disconnect() } catch (_: Exception) {}
+            try { activeResponse?.close() } catch (_: Exception) {}
             try { exchange.close() } catch (_: Exception) {}
         }
     }

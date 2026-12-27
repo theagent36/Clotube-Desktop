@@ -59,6 +59,7 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.PointerIcon
 import androidx.compose.ui.input.pointer.pointerHoverIcon
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
@@ -70,7 +71,8 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.clotube.desktop.media.DirectMemoryVideoPlayer
+import com.clotube.desktop.media.RenderVideo
+import com.clotube.desktop.media.VideoPlayer
 import com.clotube.desktop.media.SharedFanOutBuffer
 import com.clotube.desktop.media.WatchPartyMediaMetadata
 import com.clotube.desktop.media.WatchPartySyncController
@@ -161,7 +163,7 @@ data class WatchPartyPipSnapshot(
 
 data class MoviePipSession(
     val movie: DesktopMediaItem,
-    val player: DirectMemoryVideoPlayer,
+    val player: VideoPlayer,
     val seriesMeta: SeriesPipMetadata? = null,
     val guestWatchPartySession: Any? = null,
     val watchPartySyncController: WatchPartySyncController? = null,
@@ -266,7 +268,7 @@ fun DesktopMoviePipOverlay(
                 .clip(pipShape)
                 .background(Color.Black)
         ) {
-            Canvas(
+            session.player.RenderVideo(
                 modifier = Modifier
                     .fillMaxSize()
                     .pointerHoverIcon(PointerIcon(Cursor.getPredefinedCursor(Cursor.MOVE_CURSOR)))
@@ -301,38 +303,16 @@ fun DesktopMoviePipOverlay(
                                 currentOnDragEnd()
                             }
                         )
-                    }
-            ) {
-                drawRect(color = Color.Black)
-
-                val tick = player.frameTick
-                val frame = if (tick >= 0) player.currentFrame else null
-                if (frame == null || frame.width <= 0 || frame.height <= 0 || size.width <= 0f || size.height <= 0f) {
-                    return@Canvas
-                }
-
-                val scale = min(size.width / frame.width.toFloat(), size.height / frame.height.toFloat())
-                val drawWidth = (frame.width * scale).roundToInt().coerceAtLeast(1)
-                val drawHeight = (frame.height * scale).roundToInt().coerceAtLeast(1)
-                val offsetX = ((size.width - drawWidth) * 0.5f).roundToInt()
-                val offsetY = ((size.height - drawHeight) * 0.5f).roundToInt()
-
-                drawImage(
-                    image = frame,
-                    srcOffset = IntOffset.Zero,
-                    srcSize = IntSize(frame.width, frame.height),
-                    dstOffset = IntOffset(offsetX, offsetY),
-                    dstSize = IntSize(drawWidth, drawHeight)
-                )
-            }
+                    },
+                contentScale = ContentScale.Fit,
+                applyColorFilter = null
+            )
 
             if (player.isBuffering) {
-                CircularProgressIndicator(
-                    modifier = Modifier
-                        .size(24.dp)
-                        .align(Alignment.Center),
+                PacedBufferingSpinner(
+                    modifier = Modifier.align(Alignment.Center),
                     color = Color(0xFF60A5FA),
-                    strokeWidth = 2.5.dp
+                    size = 24.dp
                 )
             }
 

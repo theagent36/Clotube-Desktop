@@ -5,7 +5,12 @@ import com.clotube.desktop.image.ArtworkProvenance
 import com.clotube.desktop.image.DesktopCanonicalImageCache
 import com.clotube.desktop.model.DesktopMediaItem
 import com.google.gson.GsonBuilder
+import com.google.gson.JsonObject
 import com.google.gson.JsonParser
+import com.google.gson.TypeAdapter
+import com.google.gson.stream.JsonReader
+import com.google.gson.stream.JsonToken
+import com.google.gson.stream.JsonWriter
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -94,7 +99,98 @@ object DesktopSequenceManager {
         val excludedNormalizedTitles: Set<String> = emptySet()
     )
 
-    private val gson = GsonBuilder().setPrettyPrinting().create()
+    private class LenientIntAdapter(private val defaultIfNull: Int?) : TypeAdapter<Int?>() {
+        override fun write(out: JsonWriter, value: Int?) {
+            if (value == null) out.nullValue() else out.value(value)
+        }
+
+        override fun read(reader: JsonReader): Int? {
+            return when (reader.peek()) {
+                JsonToken.NULL -> {
+                    reader.nextNull()
+                    defaultIfNull
+                }
+                JsonToken.NUMBER -> {
+                    try {
+                        reader.nextLong().toInt()
+                    } catch (_: NumberFormatException) {
+                        reader.nextDouble().toInt()
+                    }
+                }
+                JsonToken.STRING -> {
+                    runCatching { reader.nextString() }.getOrNull()?.trim()?.toIntOrNull() ?: defaultIfNull
+                }
+                else -> {
+                    reader.skipValue()
+                    defaultIfNull
+                }
+            }
+        }
+    }
+
+    private class LenientLongAdapter(private val defaultIfNull: Long?) : TypeAdapter<Long?>() {
+        override fun write(out: JsonWriter, value: Long?) {
+            if (value == null) out.nullValue() else out.value(value)
+        }
+
+        override fun read(reader: JsonReader): Long? {
+            return when (reader.peek()) {
+                JsonToken.NULL -> {
+                    reader.nextNull()
+                    defaultIfNull
+                }
+                JsonToken.NUMBER -> {
+                    try {
+                        reader.nextLong()
+                    } catch (_: NumberFormatException) {
+                        reader.nextDouble().toLong()
+                    }
+                }
+                JsonToken.STRING -> {
+                    runCatching { reader.nextString() }.getOrNull()?.trim()?.toLongOrNull() ?: defaultIfNull
+                }
+                else -> {
+                    reader.skipValue()
+                    defaultIfNull
+                }
+            }
+        }
+    }
+
+    private val gson = GsonBuilder()
+        .setPrettyPrinting()
+        .registerTypeAdapter(Int::class.javaPrimitiveType, LenientIntAdapter(0))
+        .registerTypeAdapter(Int::class.javaObjectType, LenientIntAdapter(null))
+        .registerTypeAdapter(Long::class.javaPrimitiveType, LenientLongAdapter(0L))
+        .registerTypeAdapter(Long::class.javaObjectType, LenientLongAdapter(null))
+        .create()
+
+    private fun optInt(obj: JsonObject, key: String, default: Int = 0): Int {
+        val el = obj.get(key) ?: return default
+        if (el.isJsonNull || !el.isJsonPrimitive) return default
+        val prim = el.asJsonPrimitive
+        if (prim.isNumber) {
+            return runCatching { prim.asLong.toInt() }.getOrElse {
+                runCatching { prim.asDouble.toInt() }.getOrDefault(default)
+            }
+        }
+        return if (prim.isString) {
+            runCatching { prim.asString }.getOrNull()?.trim()?.toIntOrNull() ?: default
+        } else {
+            default
+        }
+    }
+
+    private fun optString(obj: JsonObject, key: String): String {
+        val el = obj.get(key) ?: return ""
+        if (el.isJsonNull || !el.isJsonPrimitive) return ""
+        val prim = el.asJsonPrimitive
+        return if (prim.isString || prim.isNumber) {
+            runCatching { prim.asString }.getOrNull()?.trim().orEmpty()
+        } else {
+            ""
+        }
+    }
     private val memoryCache = ConcurrentHashMap<String, MutableList<WatchSequence>>()
     private val profileLocks = ConcurrentHashMap<String, Any>()
     private val attemptedSequencePosterKeys = ConcurrentHashMap.newKeySet<String>()
@@ -521,7 +617,7 @@ object DesktopSequenceManager {
             if (collectionElem == null || collectionElem.isJsonNull || !collectionElem.isJsonObject) {
                 return@withContext null
             }
-            collectionElem.asJsonObject.get("id")?.asInt?.takeIf { it > 0 } ?: return@withContext null
+            optInt(collectionElem.asJsonObject, "id", 0).takeIf { it > 0 } ?: return@withContext null
         }
 
         val collectionJson = fetchHttpJson(
@@ -531,7 +627,7 @@ object DesktopSequenceManager {
         val collectionObj = runCatching { JsonParser.parseString(collectionJson).asJsonObject }.getOrNull()
             ?: return@withContext null
 
-        val collectionName = collectionObj.get("name")?.takeIf { !it.isJsonNull }?.asString?.trim().orEmpty()
+        val collectionName = optString(collectionObj, "name")
             .ifBlank { "Official Film Collection" }
         val partsArray = collectionObj.getAsJsonArray("parts") ?: return@withContext null
 
@@ -547,13 +643,12 @@ object DesktopSequenceManager {
         val parts = partsArray.mapIndexedNotNull { idx, elem ->
             if (!elem.isJsonObject) return@mapIndexedNotNull null
             val obj = elem.asJsonObject
-            val id = obj.get("id")?.takeIf { !it.isJsonNull }?.asInt ?: return@mapIndexedNotNull null
-            val title = (obj.get("title") ?: obj.get("original_title"))
-                ?.takeIf { !it.isJsonNull }?.asString?.trim().orEmpty()
+            val id = optInt(obj, "id", 0).takeIf { it > 0 } ?: return@mapIndexedNotNull null
+            val title = optString(obj, "title").ifBlank { optString(obj, "original_title") }
             if (title.isBlank()) return@mapIndexedNotNull null
-            val releaseDate = obj.get("release_date")?.takeIf { !it.isJsonNull }?.asString?.trim().orEmpty()
+            val releaseDate = optString(obj, "release_date")
             val releaseYear = parseReleaseYear(releaseDate)
-            val posterPath = obj.get("poster_path")?.takeIf { !it.isJsonNull }?.asString?.trim().orEmpty()
+            val posterPath = optString(obj, "poster_path")
             val posterUrl = posterPath.takeIf { it.isNotBlank() }?.let { path ->
                 val cleanPath = if (path.startsWith("/")) path else "/$path"
                 "https://image.tmdb.org/t/p/w500$cleanPath"
@@ -735,7 +830,7 @@ object DesktopSequenceManager {
         val root = runCatching { JsonParser.parseString(json).asJsonObject }.getOrNull() ?: return null
         val movieResults = root.getAsJsonArray("movie_results") ?: return null
         val first = movieResults.firstOrNull()?.takeIf { it.isJsonObject }?.asJsonObject ?: return null
-        return first.get("id")?.takeIf { !it.isJsonNull }?.asInt?.takeIf { it > 0 }
+        return optInt(first, "id", 0).takeIf { it > 0 }
     }
 
     private fun resolveTmdbMovieIdBySearch(title: String, year: Int?, timeoutMs: Int): Int? {
@@ -753,12 +848,11 @@ object DesktopSequenceManager {
         for (elem in results) {
             if (!elem.isJsonObject) continue
             val obj = elem.asJsonObject
-            val id = obj.get("id")?.takeIf { !it.isJsonNull }?.asInt?.takeIf { it > 0 } ?: continue
-            val candTitle = (obj.get("title") ?: obj.get("original_title"))
-                ?.takeIf { !it.isJsonNull }?.asString?.trim().orEmpty()
+            val id = optInt(obj, "id", 0).takeIf { it > 0 } ?: continue
+            val candTitle = optString(obj, "title").ifBlank { optString(obj, "original_title") }
             val candNorm = DesktopDriveCatalogMatcher.normalizeTitle(candTitle).ifBlank { normalizeEntryTitle(candTitle) }
             if (candNorm != targetNorm) continue
-            val candYear = parseReleaseYear(obj.get("release_date")?.takeIf { !it.isJsonNull }?.asString)
+            val candYear = parseReleaseYear(optString(obj, "release_date").ifBlank { null })
             if (year == null || year <= 0 || candYear <= 0 || abs(candYear - year) <= 1) {
                 return id
             }
@@ -1074,16 +1168,16 @@ object DesktopSequenceManager {
         return items.mapNotNull { elem ->
             if (!elem.isJsonObject) return@mapNotNull null
             val obj = elem.asJsonObject
-            val qid = obj.get("qid")?.takeIf { !it.isJsonNull }?.asString?.trim().orEmpty()
+            val qid = optString(obj, "qid")
             if (!qid.equals("movie", ignoreCase = true)) return@mapNotNull null
-            val title = obj.get("l")?.takeIf { !it.isJsonNull }?.asString?.trim().orEmpty()
+            val title = optString(obj, "l")
             if (title.isBlank()) return@mapNotNull null
-            val id = obj.get("id")?.takeIf { !it.isJsonNull }?.asString?.trim()
-                ?.takeIf { it.startsWith("tt", ignoreCase = true) }
-            val year = obj.get("y")?.takeIf { !it.isJsonNull }?.asInt ?: 0
+            val id = optString(obj, "id").takeIf { it.startsWith("tt", ignoreCase = true) }
+            val year = optInt(obj, "y", 0)
             val poster = obj.get("i")?.takeIf { it.isJsonObject }?.asJsonObject
-                ?.get("imageUrl")?.takeIf { !it.isJsonNull }?.asString?.trim()?.takeIf { it.isNotBlank() }
-            val people = obj.get("s")?.takeIf { !it.isJsonNull }?.asString
+                ?.let { optString(it, "imageUrl").takeIf { url -> url.isNotBlank() } }
+            val people = optString(obj, "s")
+                .takeIf { it.isNotBlank() }
                 ?.split(",")
                 ?.mapNotNull { it.trim().lowercase().takeIf { name -> name.isNotBlank() } }
                 ?.toSet()
@@ -1207,7 +1301,7 @@ object DesktopSequenceManager {
     }
 
     private fun buildReleaseSortKey(item: SequenceEntryItem): String {
-        val date = item.releaseDate.trim()
+        val date = (item.releaseDate as String?)?.trim().orEmpty()
         if (date.matches(Regex("^\\d{4}-\\d{2}-\\d{2}$"))) return date
         if (item.releaseYear in 1800..2199) return "%04d-99-99".format(item.releaseYear)
         val parsedYear = parseReleaseYear(date)
@@ -1287,31 +1381,33 @@ object DesktopSequenceManager {
         return gson.toJson(envelope)
     }
 
+    @Suppress("USELESS_ELVIS", "UNNECESSARY_SAFE_CALL")
     private fun sanitizeSequence(raw: WatchSequence): WatchSequence? {
-        val cleanId = raw.id.trim().ifBlank { UUID.randomUUID().toString() }
-        val cleanName = raw.name.trim()
+        val cleanId = (raw.id as String?)?.trim().orEmpty().ifBlank { UUID.randomUUID().toString() }
+        val cleanName = (raw.name as String?)?.trim().orEmpty()
         if (cleanName.isBlank() && !raw.isDeleted) return null
         val sanitizedItems = raw.items.orEmpty()
-            .filter { it.title.isNotBlank() }
+            .filter { !(it.title as String?).isNullOrBlank() }
             .sortedBy { it.orderIndex }
             .mapIndexed { idx, item ->
-                val cleanTitle = item.title.trim()
+                val cleanTitle = (item.title as String?)?.trim().orEmpty()
                 item.copy(
-                    id = item.id.trim().ifBlank { UUID.randomUUID().toString() },
+                    id = (item.id as String?)?.trim().orEmpty().ifBlank { UUID.randomUUID().toString() },
                     orderIndex = idx + 1,
                     title = cleanTitle,
-                    normalizedTitle = item.normalizedTitle.trim().ifBlank { normalizeEntryTitle(cleanTitle) },
-                    releaseDate = item.releaseDate.trim(),
+                    normalizedTitle = (item.normalizedTitle as String?)?.trim().orEmpty().ifBlank { normalizeEntryTitle(cleanTitle) },
+                    releaseDate = (item.releaseDate as String?)?.trim().orEmpty(),
                     phaseLabel = item.phaseLabel?.trim()?.takeIf { it.isNotBlank() },
                     driveId = item.driveId?.trim()?.takeIf { it.isNotBlank() },
                     imdbId = item.imdbId?.trim()?.takeIf { it.isNotBlank() },
-                    posterUrl = item.posterUrl?.trim()?.takeIf { it.isNotBlank() }
+                    posterUrl = item.posterUrl?.trim()?.takeIf { it.isNotBlank() },
+                    mediaType = (item.mediaType as WatchlistMediaType?) ?: WatchlistMediaType.MOVIE
                 )
             }
         return raw.copy(
             id = cleanId,
             name = cleanName,
-            studioLabel = raw.studioLabel.trim(),
+            studioLabel = (raw.studioLabel as String?)?.trim().orEmpty(),
             presetKey = raw.presetKey?.trim()?.takeIf { it.isNotBlank() },
             items = sanitizedItems
         )
@@ -1335,7 +1431,7 @@ object DesktopSequenceManager {
             }
             parsedList.mapNotNull { sanitizeSequence(it) }
         } catch (e: Exception) {
-            System.err.println("[DesktopSequenceManager] Failed to parse sequence payload: ${e.message}")
+            System.err.println("[DesktopSequenceManager] Failed to parse sequence payload (${e.javaClass.simpleName}): ${e.message}")
             emptyList()
         }
     }

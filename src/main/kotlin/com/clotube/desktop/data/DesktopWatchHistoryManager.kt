@@ -6,9 +6,15 @@ import com.clotube.desktop.image.DesktopCanonicalImageCache
 import com.clotube.desktop.model.DesktopEpisode
 import com.clotube.desktop.model.DesktopMediaItem
 import com.clotube.desktop.ui.state.HeroSlotStateMachine
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
 
 data class DesktopContinueWatchingItem(
     val mediaId: String,
@@ -57,19 +63,488 @@ data class DesktopArchivedHistoryEntry(
 )
 
 /**
- * Watch history RAM state holder paired with Layer 1 profile-scoped `cw_hero_snapshot.json`
- * and Layer 2 `HeroSlotStateMachine`.
- * Never writes full watch history to %APPDATA%; only maintains `cw_hero_snapshot.json`
- * for Frame-1 Continue Watching hydration and syncs full state with Google Drive V2.
+ * Watch history state holder backed by the persistent profile-scoped V3 CRDT LWW ledger
+ * (`history_v3_ledger.json`) with zero 50-item eviction window, paired with Layer 1
+ * `cw_hero_snapshot.json` and Layer 2 `HeroSlotStateMachine`.
+ *
+ * Legacy `volatileEntries` / `archivedItems` / `archivedWatchedIds` maps remain populated
+ * in RAM as read-through projections so existing UI/Watchlist callers stay compatible without
+ * ever evicting watched or in-progress episodes.
  */
 object DesktopWatchHistoryManager {
-    private const val MAX_ACTIVE_WINDOW = 50
-    private const val MAX_PROTECTED_IN_PROGRESS = 20
-
     private val stateLock = Any()
+    private val ledgerPersistLock = Any()
+    private val profileSessionGeneration = AtomicLong(0L)
+    private val v3Items = ConcurrentHashMap<String, HistoryRecordV3>()
+    private val clearedAtMs = AtomicLong(0L)
+    private val lastIssuedTsMs = AtomicLong(0L)
+    private val ledgerDiskScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+    @Volatile
+    private var debouncedLedgerDiskSaveJob: Job? = null
+    @Volatile
+    private var localDeviceId: String = DesktopHistoryLedgerV3.generateDeviceId("d")
+    @Volatile
+    private var loadedLedgerProfileSanitized: String = ""
+
+    private data class LedgerPersistSnapshot(
+        val email: String,
+        val deviceId: String,
+        val dirty: Boolean,
+        val ledger: HistoryLedgerPayloadV3
+    )
+
+    data class MergedLedgerApplyResultV3(
+        val localBefore: HistoryLedgerPayloadV3,
+        val merged: HistoryLedgerPayloadV3,
+        val genAtMerge: Long,
+        val wasDirty: Boolean,
+        val changedLocal: Boolean
+    )
+
     private val volatileEntries = ConcurrentHashMap<String, DesktopTypedEntry>()
     private val archivedWatchedIds = ConcurrentHashMap.newKeySet<String>()
     private val archivedItems = ConcurrentHashMap<String, DesktopArchivedHistoryEntry>()
+    private val archiveGeneration = AtomicLong(0L)
+    private val lastUploadedArchiveGeneration = AtomicLong(0L)
+    private val pendingArchiveDeletes = ConcurrentHashMap<String, Long>()
+
+    private fun nextMutationTimestampMs(): Long {
+        val base = maxOf(System.currentTimeMillis(), clearedAtMs.get() + 1L)
+        return lastIssuedTsMs.updateAndGet { prev -> maxOf(base, prev + 1L) }
+    }
+
+    fun getLocalDeviceId(): String = localDeviceId
+
+    fun getClearedAtMs(): Long = clearedAtMs.get()
+
+    fun getArchiveGeneration(): Long = archiveGeneration.get()
+
+    fun getLedgerGeneration(): Long = getArchiveGeneration()
+
+    fun getProfileSessionGeneration(): Long = profileSessionGeneration.get()
+
+    private fun isLedgerDirtyLocked(): Boolean = archiveGeneration.get() > lastUploadedArchiveGeneration.get()
+
+    fun isArchiveDirty(): Boolean = synchronized(stateLock) { isLedgerDirtyLocked() }
+
+    fun isLedgerDirty(): Boolean = isArchiveDirty()
+
+    private fun markArchiveDirtyLocked(): Long = archiveGeneration.incrementAndGet()
+
+    fun markArchiveDirty(): Long = synchronized(stateLock) { markArchiveDirtyLocked() }
+
+    fun markLedgerDirty(): Long = markArchiveDirty()
+
+    fun recordPendingArchiveDelete(mediaId: String) {
+        if (mediaId.isBlank()) return
+        synchronized(stateLock) {
+            val gen = markArchiveDirtyLocked()
+            pendingArchiveDeletes[mediaId] = gen
+        }
+    }
+
+    fun clearPendingArchiveDelete(mediaId: String) {
+        if (mediaId.isBlank()) return
+        pendingArchiveDeletes.remove(mediaId)
+    }
+
+    fun snapshotPendingArchiveDeletes(): Map<String, Long> = HashMap(pendingArchiveDeletes)
+
+    private fun markArchiveUploadedLocked(
+        uploadedGeneration: Long,
+        acknowledgedDeletes: Map<String, Long> = emptyMap()
+    ) {
+        lastUploadedArchiveGeneration.updateAndGet { current -> maxOf(current, uploadedGeneration) }
+        for ((id, gen) in acknowledgedDeletes) {
+            pendingArchiveDeletes.remove(id, gen)
+        }
+    }
+
+    fun markArchiveUploaded(uploadedGeneration: Long, acknowledgedDeletes: Map<String, Long> = emptyMap()) {
+        synchronized(stateLock) {
+            markArchiveUploadedLocked(uploadedGeneration, acknowledgedDeletes)
+        }
+    }
+
+    fun markLedgerUploaded(
+        email: String,
+        uploadedGeneration: Long,
+        expectedProfileSessionGeneration: Long
+    ): Boolean {
+        val effectiveEmail = synchronized(stateLock) {
+            if (profileSessionGeneration.get() != expectedProfileSessionGeneration) {
+                return@synchronized null
+            }
+            val resolved = resolveEffectiveEmail(email)
+            if (resolved.isNotBlank() && !matchesActiveProfileLocked(resolved)) {
+                return@synchronized null
+            }
+            markArchiveUploadedLocked(uploadedGeneration)
+            resolved
+        } ?: return false
+
+        if (effectiveEmail.isNotBlank()) {
+            persistLedgerNow(
+                email = effectiveEmail,
+                expectedProfileSessionGeneration = expectedProfileSessionGeneration
+            )
+        }
+        return true
+    }
+
+    private fun snapshotLedgerV3Locked(): HistoryLedgerPayloadV3 {
+        val itemsCopy = HashMap<String, HistoryRecordV3>(v3Items)
+        val cleared = clearedAtMs.get()
+        val maxTs = itemsCopy.values.maxOfOrNull { DesktopHistoryLedgerV3.normalizeEpochMs(it.ts) } ?: 0L
+        return HistoryLedgerPayloadV3(
+            v = DesktopHistoryLedgerV3.SCHEMA_VERSION,
+            schema = DesktopHistoryLedgerV3.SCHEMA_NAME,
+            updatedAt = maxOf(cleared, maxTs),
+            clearedAt = cleared,
+            items = itemsCopy
+        )
+    }
+
+    private fun capturePersistSnapshotLocked(email: String): LedgerPersistSnapshot {
+        return LedgerPersistSnapshot(
+            email = email,
+            deviceId = localDeviceId,
+            dirty = isLedgerDirtyLocked(),
+            ledger = snapshotLedgerV3Locked()
+        )
+    }
+
+    private fun matchesActiveProfileLocked(effectiveEmail: String): Boolean {
+        val activeSanitized = activeProfileSanitized
+        if (activeSanitized.isBlank()) return true
+        val targetSanitized = DesktopProfileManager.sanitizeEmail(effectiveEmail)
+        return targetSanitized.isNotBlank() && targetSanitized == activeSanitized
+    }
+
+    fun snapshotLedgerV3(): HistoryLedgerPayloadV3 = synchronized(stateLock) {
+        snapshotLedgerV3Locked()
+    }
+
+    fun ensureLedgerLoaded(email: String = "") {
+        val effectiveEmail = resolveEffectiveEmail(email)
+        if (effectiveEmail.isBlank()) return
+        val sanitized = DesktopProfileManager.sanitizeEmail(effectiveEmail)
+        synchronized(stateLock) {
+            if (loadedLedgerProfileSanitized == sanitized) return
+            val envelope = DesktopHistoryLedgerDiskStore.load(effectiveEmail)
+            if (envelope != null) {
+                localDeviceId = envelope.deviceId
+                applyLedgerLocked(envelope.ledger, bumpRevision = false)
+                if (envelope.dirty) {
+                    val dirtyGen = archiveGeneration.incrementAndGet()
+                    lastUploadedArchiveGeneration.set(dirtyGen - 1L)
+                } else {
+                    lastUploadedArchiveGeneration.set(archiveGeneration.get())
+                }
+            } else {
+                localDeviceId = DesktopHistoryLedgerV3.generateDeviceId("d")
+            }
+            loadedLedgerProfileSanitized = sanitized
+        }
+        notifyMutation()
+    }
+
+    private fun mirrorRecordToLegacyMapsLocked(id: String, record: HistoryRecordV3) {
+        if (id.isBlank()) return
+        if (record.del) {
+            archivedWatchedIds.remove(id)
+            archivedItems.remove(id)
+            volatileEntries.keys.filter { it.startsWith("${id}_") }.forEach { volatileEntries.remove(it) }
+            return
+        }
+        val ts = DesktopHistoryLedgerV3.normalizeEpochMs(record.ts)
+        val dur = record.d.coerceAtLeast(0L)
+        val pos = record.p.coerceAtLeast(0L)
+        val frac = if (record.w) 1.0f else if (dur > 0L) (pos.toFloat() / dur.toFloat()).coerceIn(0f, 1f) else 0f
+        val isWatched = record.w || frac >= 0.90f
+        val isSeries = record.isSeries
+
+        volatileEntries["${id}_title"] = DesktopTypedEntry("string", record.t)
+        volatileEntries["${id}_pos"] = DesktopTypedEntry("long", pos)
+        volatileEntries["${id}_dur"] = DesktopTypedEntry("long", dur)
+        volatileEntries["${id}_fraction"] = DesktopTypedEntry("float", frac)
+        volatileEntries["${id}_timestamp"] = DesktopTypedEntry("long", ts)
+        volatileEntries["${id}_is_watched"] = DesktopTypedEntry("boolean", isWatched)
+        volatileEntries["${id}_is_series"] = DesktopTypedEntry("boolean", isSeries)
+        if (isSeries) {
+            if (!record.sid.isNullOrBlank()) {
+                volatileEntries["${id}_series_id"] = DesktopTypedEntry("string", record.sid)
+            }
+            if (record.sn > 0) volatileEntries["${id}_season_num"] = DesktopTypedEntry("int", record.sn)
+            if (record.en > 0) volatileEntries["${id}_episode_num"] = DesktopTypedEntry("int", record.en)
+        }
+        if (isWatched) {
+            archivedWatchedIds.add(id)
+        } else {
+            archivedWatchedIds.remove(id)
+        }
+        archivedItems.remove(id)
+    }
+
+    private fun refreshSeriesResumeProjectionLocked(seriesId: String?) {
+        if (seriesId.isNullOrBlank()) return
+        val prefix = "series_resume_${seriesId}_"
+        volatileEntries.keys.filter { it.startsWith(prefix) }.forEach { volatileEntries.remove(it) }
+        val resolved = DesktopHistoryLedgerV3.resolveSeriesResume(v3Items, seriesId) ?: return
+        val (epId, rec) = resolved
+        val frac = if (rec.d > 0L) (rec.p.toFloat() / rec.d.toFloat()).coerceIn(0f, 1f) else 0f
+        volatileEntries["${prefix}episode_id"] = DesktopTypedEntry("string", epId)
+        volatileEntries["${prefix}season_num"] = DesktopTypedEntry("int", rec.sn.coerceAtLeast(1))
+        volatileEntries["${prefix}episode_num"] = DesktopTypedEntry("int", rec.en.coerceAtLeast(1))
+        volatileEntries["${prefix}pos_ms"] = DesktopTypedEntry("long", rec.p)
+        volatileEntries["${prefix}dur_ms"] = DesktopTypedEntry("long", rec.d)
+        volatileEntries["${prefix}fraction"] = DesktopTypedEntry("float", frac)
+        volatileEntries["${prefix}timestamp"] = DesktopTypedEntry("long", DesktopHistoryLedgerV3.normalizeEpochMs(rec.ts))
+        if (rec.t.isNotBlank()) {
+            volatileEntries["${prefix}episode_title"] = DesktopTypedEntry("string", rec.t)
+        }
+    }
+
+    private fun applyLedgerLocked(ledger: HistoryLedgerPayloadV3, bumpRevision: Boolean = true) {
+        clearedAtMs.set(DesktopHistoryLedgerV3.normalizeEpochMs(ledger.clearedAt))
+        v3Items.clear()
+        volatileEntries.clear()
+        archivedWatchedIds.clear()
+        archivedItems.clear()
+
+        val touchedSeriesIds = LinkedHashSet<String>()
+        var maxTs = clearedAtMs.get()
+        for ((id, rec) in ledger.items) {
+            if (id.isBlank()) continue
+            val normTs = DesktopHistoryLedgerV3.normalizeEpochMs(rec.ts)
+            if (clearedAtMs.get() > 0L && normTs <= clearedAtMs.get()) continue
+            val normalized = rec.copy(ts = normTs)
+            v3Items[id] = normalized
+            if (normTs > maxTs) maxTs = normTs
+            mirrorRecordToLegacyMapsLocked(id, normalized)
+            if (!normalized.del && !normalized.sid.isNullOrBlank()) {
+                touchedSeriesIds.add(normalized.sid)
+            }
+        }
+        for (sid in touchedSeriesIds) {
+            refreshSeriesResumeProjectionLocked(sid)
+        }
+        if (maxTs > 0L) {
+            volatileEntries["global_latest_timestamp"] = DesktopTypedEntry("long", maxTs)
+            lastIssuedTsMs.updateAndGet { prev -> maxOf(prev, maxTs) }
+        }
+        if (bumpRevision) {
+            notifyMutation()
+        }
+    }
+
+    fun applyMergedLedgerV3(
+        email: String,
+        ledger: HistoryLedgerPayloadV3,
+        expectedProfileSessionGeneration: Long,
+        markDirty: Boolean = false,
+        persistNow: Boolean = true
+    ): Boolean {
+        if (!persistNow) {
+            return synchronized(stateLock) {
+                if (profileSessionGeneration.get() != expectedProfileSessionGeneration) {
+                    return@synchronized false
+                }
+                val effectiveEmail = resolveEffectiveEmail(email)
+                if (effectiveEmail.isNotBlank() && !matchesActiveProfileLocked(effectiveEmail)) {
+                    return@synchronized false
+                }
+                applyLedgerLocked(ledger, bumpRevision = true)
+                if (markDirty) {
+                    markArchiveDirtyLocked()
+                }
+                if (effectiveEmail.isNotBlank()) {
+                    loadedLedgerProfileSanitized = DesktopProfileManager.sanitizeEmail(effectiveEmail)
+                }
+                true
+            }
+        }
+
+        return synchronized(ledgerPersistLock) {
+            var applied = false
+            val snapshot = synchronized(stateLock) {
+                if (profileSessionGeneration.get() != expectedProfileSessionGeneration) {
+                    return@synchronized null
+                }
+                val effectiveEmail = resolveEffectiveEmail(email)
+                if (effectiveEmail.isNotBlank() && !matchesActiveProfileLocked(effectiveEmail)) {
+                    return@synchronized null
+                }
+                applyLedgerLocked(ledger, bumpRevision = true)
+                if (markDirty) {
+                    markArchiveDirtyLocked()
+                }
+                if (effectiveEmail.isNotBlank()) {
+                    loadedLedgerProfileSanitized = DesktopProfileManager.sanitizeEmail(effectiveEmail)
+                }
+                applied = true
+                if (effectiveEmail.isNotBlank()) {
+                    debouncedLedgerDiskSaveJob?.cancel()
+                    debouncedLedgerDiskSaveJob = null
+                    capturePersistSnapshotLocked(effectiveEmail)
+                } else {
+                    null
+                }
+            }
+            if (snapshot != null) {
+                DesktopHistoryLedgerDiskStore.saveAtomic(
+                    email = snapshot.email,
+                    deviceId = snapshot.deviceId,
+                    dirty = snapshot.dirty,
+                    ledger = snapshot.ledger
+                )
+            }
+            applied
+        }
+    }
+
+    fun mergeAndApplyLedgerV3(
+        email: String,
+        remoteLedger: HistoryLedgerPayloadV3,
+        expectedProfileSessionGeneration: Long,
+        markDirtyIf: (merged: HistoryLedgerPayloadV3, wasDirty: Boolean) -> Boolean = { _, _ -> false },
+        persistIfChanged: Boolean = true,
+        alwaysPersist: Boolean = false
+    ): MergedLedgerApplyResultV3? {
+        return synchronized(ledgerPersistLock) {
+            var result: MergedLedgerApplyResultV3? = null
+            val snapshot = synchronized(stateLock) {
+                if (profileSessionGeneration.get() != expectedProfileSessionGeneration) {
+                    return@synchronized null
+                }
+                val effectiveEmail = resolveEffectiveEmail(email)
+                if (effectiveEmail.isNotBlank() && !matchesActiveProfileLocked(effectiveEmail)) {
+                    return@synchronized null
+                }
+                val localBefore = snapshotLedgerV3Locked()
+                val wasDirty = isLedgerDirtyLocked()
+                val merged = DesktopHistoryLedgerV3.mergeLedgers(localBefore, remoteLedger)
+                val changedLocal = merged.differsFrom(localBefore)
+
+                if (changedLocal) {
+                    applyLedgerLocked(merged, bumpRevision = true)
+                }
+                val markedDirty = markDirtyIf(merged, wasDirty)
+                if (markedDirty) {
+                    markArchiveDirtyLocked()
+                }
+                if (effectiveEmail.isNotBlank()) {
+                    loadedLedgerProfileSanitized = DesktopProfileManager.sanitizeEmail(effectiveEmail)
+                }
+                val genAtMerge = archiveGeneration.get()
+                result = MergedLedgerApplyResultV3(
+                    localBefore = localBefore,
+                    merged = merged,
+                    genAtMerge = genAtMerge,
+                    wasDirty = wasDirty,
+                    changedLocal = changedLocal
+                )
+                val shouldPersist = effectiveEmail.isNotBlank() &&
+                    (alwaysPersist || (persistIfChanged && (changedLocal || markedDirty)))
+                if (shouldPersist) {
+                    debouncedLedgerDiskSaveJob?.cancel()
+                    debouncedLedgerDiskSaveJob = null
+                    capturePersistSnapshotLocked(effectiveEmail)
+                } else {
+                    null
+                }
+            }
+            if (snapshot != null) {
+                DesktopHistoryLedgerDiskStore.saveAtomic(
+                    email = snapshot.email,
+                    deviceId = snapshot.deviceId,
+                    dirty = snapshot.dirty,
+                    ledger = snapshot.ledger
+                )
+            }
+            result
+        }
+    }
+
+    private fun scheduleLedgerDiskSave(
+        email: String,
+        expectedProfileSessionGeneration: Long
+    ) {
+        synchronized(stateLock) {
+            if (profileSessionGeneration.get() != expectedProfileSessionGeneration) return
+            val effectiveEmail = resolveEffectiveEmail(email)
+            if (effectiveEmail.isBlank() || !matchesActiveProfileLocked(effectiveEmail)) return
+            debouncedLedgerDiskSaveJob?.cancel()
+            debouncedLedgerDiskSaveJob = ledgerDiskScope.launch {
+                delay(800L)
+                persistLedgerNow(
+                    email = effectiveEmail,
+                    expectedProfileSessionGeneration = expectedProfileSessionGeneration
+                )
+            }
+        }
+    }
+
+    fun persistLedgerNow(
+        email: String = "",
+        expectedProfileSessionGeneration: Long? = null
+    ): Boolean {
+        return synchronized(ledgerPersistLock) {
+            val snapshot = synchronized(stateLock) {
+                if (expectedProfileSessionGeneration != null &&
+                    profileSessionGeneration.get() != expectedProfileSessionGeneration
+                ) {
+                    return@synchronized null
+                }
+                val effectiveEmail = resolveEffectiveEmail(email)
+                if (effectiveEmail.isBlank() || !matchesActiveProfileLocked(effectiveEmail)) {
+                    return@synchronized null
+                }
+                debouncedLedgerDiskSaveJob?.cancel()
+                debouncedLedgerDiskSaveJob = null
+                capturePersistSnapshotLocked(effectiveEmail)
+            } ?: return@synchronized false
+
+            DesktopHistoryLedgerDiskStore.saveAtomic(
+                email = snapshot.email,
+                deviceId = snapshot.deviceId,
+                dirty = snapshot.dirty,
+                ledger = snapshot.ledger
+            )
+            true
+        }
+    }
+
+    fun flushLocalLedgerBlocking(
+        email: String = "",
+        expectedProfileSessionGeneration: Long? = null
+    ) {
+        persistLedgerNow(
+            email = email,
+            expectedProfileSessionGeneration = expectedProfileSessionGeneration
+        )
+    }
+
+    private fun upsertV3RecordLocked(
+        id: String,
+        record: HistoryRecordV3,
+        previousSeriesId: String? = null
+    ) {
+        if (id.isBlank()) return
+        val normalized = record.copy(ts = DesktopHistoryLedgerV3.normalizeEpochMs(record.ts))
+        v3Items[id] = normalized
+        mirrorRecordToLegacyMapsLocked(id, normalized)
+        if (!previousSeriesId.isNullOrBlank() && previousSeriesId != normalized.sid) {
+            refreshSeriesResumeProjectionLocked(previousSeriesId)
+        }
+        if (!normalized.sid.isNullOrBlank()) {
+            refreshSeriesResumeProjectionLocked(normalized.sid)
+        }
+        val currentGlobal = (volatileEntries["global_latest_timestamp"]?.value as? Number)?.toLong() ?: 0L
+        if (normalized.ts >= currentGlobal) {
+            volatileEntries["global_latest_timestamp"] = DesktopTypedEntry("long", normalized.ts)
+        }
+    }
 
     @Volatile
     private var activeProfileSanitized: String = ""
@@ -86,14 +561,26 @@ object DesktopWatchHistoryManager {
 
     fun bindProfile(email: String) {
         val trimmed = email.trim()
-        if (trimmed.isNotBlank()) {
-            activeProfileRawEmail = trimmed
-        }
         val sanitized = DesktopProfileManager.sanitizeEmail(trimmed)
-        if (sanitized != activeProfileSanitized) {
-            activeProfileSanitized = sanitized
-            clearInMemory(trimmed)
+        var switched = false
+        synchronized(stateLock) {
+            if (trimmed.isNotBlank()) {
+                activeProfileRawEmail = trimmed
+            }
+            if (sanitized != activeProfileSanitized) {
+                activeProfileSanitized = sanitized
+                clearInMemoryLocked()
+                archiveGeneration.set(0L)
+                lastUploadedArchiveGeneration.set(0L)
+                pendingArchiveDeletes.clear()
+                loadedLedgerProfileSanitized = ""
+                switched = true
+            }
         }
+        if (switched && trimmed.isBlank()) {
+            notifyMutation()
+        }
+        ensureLedgerLoaded(trimmed)
     }
 
     private fun resolveEffectiveEmail(email: String = ""): String {
@@ -135,6 +622,8 @@ object DesktopWatchHistoryManager {
                 "${DesktopContinueWatchingSnapshotStore.SHELF_SNAPSHOT_FILE_NAME}.tmp",
                 "local_recent_searches.json",
                 "local_recent_searches.json.tmp",
+                DesktopHistoryLedgerV3.LOCAL_FILE_NAME,
+                "${DesktopHistoryLedgerV3.LOCAL_FILE_NAME}.tmp",
                 "clotube_watchlist.json",
                 "watchlist.json",
                 "auth_state.json",
@@ -173,10 +662,13 @@ object DesktopWatchHistoryManager {
     }
 
     fun getLatestTimestampMs(): Long = synchronized(stateLock) {
-        var latest = 0L
+        var latest = DesktopContinueWatchingSnapshotStore.normalizeEpochMs(clearedAtMs.get())
         val globalTs = (volatileEntries["global_latest_timestamp"]?.value as? Number)?.toLong() ?: 0L
         latest = maxOf(latest, DesktopContinueWatchingSnapshotStore.normalizeEpochMs(globalTs))
 
+        for (rec in v3Items.values) {
+            latest = maxOf(latest, DesktopContinueWatchingSnapshotStore.normalizeEpochMs(rec.ts))
+        }
         for ((k, v) in volatileEntries) {
             if (k.endsWith("_timestamp")) {
                 val ts = (v.value as? Number)?.toLong() ?: 0L
@@ -248,12 +740,27 @@ object DesktopWatchHistoryManager {
                     archivedWatchedIds.remove(arch.id)
                     promotedAny = true
                 }
-                pruneOverflowToVolatileArchive(working)
+                val evictedDuringPromote = pruneOverflowToVolatileArchive(working)
+                if (evictedDuringPromote) markArchiveDirty()
                 volatileEntries.clear()
                 working.forEach { (k, v) ->
                     if (v != null) volatileEntries[k] = v
                 }
             }
+            if (promotedAny) {
+                markArchiveDirty()
+            }
+
+            // Keep V3 ledger synchronized with Drive hydration
+            val converted = DesktopHistoryLedgerV3.fromV2Sources(
+                activeEntries = volatileEntries,
+                archiveIds = archivedWatchedIds,
+                archiveItems = archivedItems,
+                fallbackDeviceId = localDeviceId,
+                clearedAt = clearedAtMs.get()
+            )
+            v3Items.clear()
+            v3Items.putAll(converted.items)
 
             notifyMutation()
             val effectiveEmail = resolveEffectiveEmail()
@@ -279,6 +786,46 @@ object DesktopWatchHistoryManager {
         }
     }
 
+    fun mergeArchiveFromDrive(
+        archiveIds: Set<String>,
+        archiveMetadata: Map<String, DesktopArchivedHistoryEntry>
+    ): Boolean {
+        return synchronized(stateLock) {
+            var changed = false
+            for ((id, remoteItem) in archiveMetadata) {
+                if (pendingArchiveDeletes.containsKey(id)) continue
+                if (volatileEntries.containsKey("${id}_is_watched") || volatileEntries.containsKey("${id}_timestamp")) {
+                    continue
+                }
+                val existing = archivedItems[id]
+                val remoteTs = DesktopContinueWatchingSnapshotStore.normalizeEpochMs(remoteItem.timestamp)
+                val existingTs = DesktopContinueWatchingSnapshotStore.normalizeEpochMs(existing?.timestamp ?: 0L)
+                if (existing == null || remoteTs > existingTs) {
+                    archivedItems[id] = remoteItem
+                    if (remoteItem.isWatched) {
+                        archivedWatchedIds.add(id)
+                    } else {
+                        archivedWatchedIds.remove(id)
+                    }
+                    changed = true
+                }
+            }
+            for (id in archiveIds) {
+                if (pendingArchiveDeletes.containsKey(id)) continue
+                if (volatileEntries.containsKey("${id}_is_watched") || volatileEntries.containsKey("${id}_timestamp")) {
+                    continue
+                }
+                if (archivedWatchedIds.add(id)) {
+                    changed = true
+                }
+            }
+            if (changed) {
+                notifyMutation()
+            }
+            changed
+        }
+    }
+
     /**
      * Cold-boot recovery helper when `cw_hero_snapshot.json` has a newer local timestamp than Drive.
      * Overlays the newer local Continue Watching snapshot onto Drive's historical entries so neither
@@ -287,30 +834,40 @@ object DesktopWatchHistoryManager {
     fun applySnapshotRecovery(
         email: String,
         snapshot: ContinueWatchingDisplayData,
-        persistShelfSnapshot: Boolean = true
-    ) {
-        val effectiveEmail = resolveEffectiveEmail(email)
+        persistShelfSnapshot: Boolean = true,
+        expectedProfileSessionGeneration: Long? = null
+    ): Boolean {
         val nowTs = DesktopContinueWatchingSnapshotStore.normalizeEpochMs(snapshot.updatedAt)
             .takeIf { it > 0L } ?: System.currentTimeMillis()
 
         if (snapshot.confirmedEmpty && snapshot.mediaId.isBlank()) {
-            synchronized(stateLock) {
+            val resolvedEmail = synchronized(stateLock) {
+                if (expectedProfileSessionGeneration != null &&
+                    profileSessionGeneration.get() != expectedProfileSessionGeneration
+                ) {
+                    return@synchronized null
+                }
+                val resolved = resolveEffectiveEmail(email)
+                if (resolved.isNotBlank() && !matchesActiveProfileLocked(resolved)) {
+                    return@synchronized null
+                }
                 volatileEntries.clear()
                 volatileEntries["global_latest_timestamp"] = DesktopTypedEntry("long", nowTs)
                 notifyMutation()
-            }
-            if (persistShelfSnapshot && effectiveEmail.isNotBlank()) {
+                resolved
+            } ?: return false
+            if (persistShelfSnapshot && resolvedEmail.isNotBlank()) {
                 DesktopContinueWatchingSnapshotStore.writeShelfSnapshotAsync(
-                    userEmail = effectiveEmail,
+                    userEmail = resolvedEmail,
                     items = emptyList(),
                     updatedAt = nowTs,
                     confirmedEmpty = true
                 )
             }
-            return
+            return true
         }
 
-        if (snapshot.mediaId.isBlank() || snapshot.confirmedEmpty) return
+        if (snapshot.mediaId.isBlank() || snapshot.confirmedEmpty) return true
 
         val effectiveDur = if (snapshot.durationMs > 0L) snapshot.durationMs else 45L * 60000L
         val effectiveFrac = if (effectiveDur > 0L) {
@@ -319,52 +876,67 @@ object DesktopWatchHistoryManager {
             snapshot.progressFraction.coerceIn(0f, 1f)
         }
 
-        updateEntries {
+        val effectiveTitle = snapshot.episodeTitle?.takeIf { it.isNotBlank() }
+            ?: snapshot.displayTitle.ifBlank { snapshot.seriesTitle.orEmpty() }
+        var effectiveEmail = ""
+        var capturedSessionGen = 0L
+        var mutated = false
+        val accepted = synchronized(stateLock) {
+            if (expectedProfileSessionGeneration != null &&
+                profileSessionGeneration.get() != expectedProfileSessionGeneration
+            ) {
+                return@synchronized false
+            }
+            effectiveEmail = resolveEffectiveEmail(email)
+            if (effectiveEmail.isNotBlank() && !matchesActiveProfileLocked(effectiveEmail)) {
+                return@synchronized false
+            }
+            capturedSessionGen = profileSessionGeneration.get()
+            if (clearedAtMs.get() >= nowTs) {
+                return@synchronized true
+            }
             val id = snapshot.mediaId
-            val activeWatched = this["${id}_is_watched"]?.value as? Boolean
-            val wasAlreadyWatched = when (activeWatched) {
-                true -> true
-                false -> false
-                null -> archivedWatchedIds.contains(id) || (archivedItems[id]?.isWatched == true)
+            val existing = v3Items[id]
+            if (existing != null && DesktopHistoryLedgerV3.normalizeEpochMs(existing.ts) >= nowTs) {
+                return@synchronized true
             }
-            archivedWatchedIds.remove(id)
-            archivedItems.remove(id)
-
-            val effectiveTitle = snapshot.episodeTitle?.takeIf { it.isNotBlank() }
-                ?: snapshot.displayTitle.ifBlank { snapshot.seriesTitle.orEmpty() }
-            this["${id}_title"] = DesktopTypedEntry("string", effectiveTitle)
-            this["${id}_pos"] = DesktopTypedEntry("long", snapshot.currentPositionMs)
-            this["${id}_dur"] = DesktopTypedEntry("long", effectiveDur)
-            this["${id}_fraction"] = DesktopTypedEntry("float", effectiveFrac)
-            this["${id}_timestamp"] = DesktopTypedEntry("long", nowTs)
-            this["${id}_is_watched"] = DesktopTypedEntry("boolean", wasAlreadyWatched)
-            this["${id}_is_series"] = DesktopTypedEntry("boolean", snapshot.isSeries)
-
-            if (snapshot.isSeries && !snapshot.seriesId.isNullOrBlank()) {
-                val sid = snapshot.seriesId
-                val sNum = (snapshot.seasonNumber ?: 1).coerceAtLeast(1)
-                val eNum = (snapshot.episodeNumber ?: 1).coerceAtLeast(1)
-
-                this["${id}_series_id"] = DesktopTypedEntry("string", sid)
-                this["${id}_season_num"] = DesktopTypedEntry("int", sNum)
-                this["${id}_episode_num"] = DesktopTypedEntry("int", eNum)
-
-                this["series_resume_${sid}_episode_id"] = DesktopTypedEntry("string", id)
-                this["series_resume_${sid}_season_num"] = DesktopTypedEntry("int", sNum)
-                this["series_resume_${sid}_episode_num"] = DesktopTypedEntry("int", eNum)
-                this["series_resume_${sid}_pos_ms"] = DesktopTypedEntry("long", snapshot.currentPositionMs)
-                this["series_resume_${sid}_dur_ms"] = DesktopTypedEntry("long", effectiveDur)
-                this["series_resume_${sid}_fraction"] = DesktopTypedEntry("float", effectiveFrac)
-                this["series_resume_${sid}_timestamp"] = DesktopTypedEntry("long", nowTs)
-                if (!snapshot.episodeTitle.isNullOrBlank()) {
-                    this["series_resume_${sid}_episode_title"] = DesktopTypedEntry("string", snapshot.episodeTitle)
-                }
+            val wasAlreadyWatched = when {
+                existing != null && !existing.del -> existing.isWatchedEffective
+                volatileEntries["${id}_is_watched"]?.value is Boolean -> volatileEntries["${id}_is_watched"]?.value as Boolean
+                else -> archivedWatchedIds.contains(id) || (archivedItems[id]?.isWatched == true)
             }
+            val removedId = archivedWatchedIds.remove(id)
+            val removedItem = archivedItems.remove(id) != null
+            if (removedId || removedItem) markArchiveDirtyLocked()
+            clearPendingArchiveDelete(id)
 
-            val existingGlobal = (this["global_latest_timestamp"]?.value as? Number)?.toLong() ?: 0L
-            if (nowTs >= existingGlobal) {
-                this["global_latest_timestamp"] = DesktopTypedEntry("long", nowTs)
-            }
+            val sid = if (snapshot.isSeries) snapshot.seriesId?.takeIf { it.isNotBlank() } else null
+            val sNum = if (snapshot.isSeries) (snapshot.seasonNumber ?: 1).coerceAtLeast(1) else 0
+            val eNum = if (snapshot.isSeries) (snapshot.episodeNumber ?: 1).coerceAtLeast(1) else 0
+            val rec = HistoryRecordV3(
+                p = snapshot.currentPositionMs.coerceAtLeast(0L),
+                d = effectiveDur.coerceAtLeast(0L),
+                w = wasAlreadyWatched,
+                ts = nowTs,
+                del = false,
+                sid = sid ?: existing?.sid,
+                sn = if (sNum > 0) sNum else (existing?.sn ?: 0),
+                en = if (eNum > 0) eNum else (existing?.en ?: 0),
+                t = effectiveTitle.ifBlank { existing?.t.orEmpty() },
+                st = snapshot.seriesTitle?.takeIf { it.isNotBlank() } ?: existing?.st.orEmpty(),
+                thumb = existing?.thumb.orEmpty(),
+                pc = existing?.pc ?: if (wasAlreadyWatched) 1 else 0,
+                dev = localDeviceId
+            )
+            upsertV3RecordLocked(id, rec, previousSeriesId = existing?.sid)
+            markArchiveDirtyLocked()
+            mutated = true
+            notifyMutation()
+            true
+        }
+        if (!accepted) return false
+        if (mutated) {
+            persistLedgerNow(effectiveEmail, expectedProfileSessionGeneration = capturedSessionGen)
         }
 
         if (persistShelfSnapshot && effectiveEmail.isNotBlank()) {
@@ -381,13 +953,16 @@ object DesktopWatchHistoryManager {
                 confirmedEmpty = shelfItems.isEmpty()
             )
         }
+        return true
     }
 
     fun updateEntries(mutations: MutableMap<String, DesktopTypedEntry?>.() -> Unit) {
         synchronized(stateLock) {
             val working = HashMap(volatileEntries)
             working.mutations()
-            pruneOverflowToVolatileArchive(working)
+            if (pruneOverflowToVolatileArchive(working)) {
+                markArchiveDirty()
+            }
             volatileEntries.clear()
             working.forEach { (k, v) ->
                 if (v != null) volatileEntries[k] = v
@@ -396,89 +971,29 @@ object DesktopWatchHistoryManager {
         }
     }
 
-    private fun pruneOverflowToVolatileArchive(working: MutableMap<String, DesktopTypedEntry?>) {
-        val itemIds = working.keys
-            .filter { it.endsWith("_timestamp") && !it.startsWith("series_resume_") && !it.startsWith("global_") }
-            .map { it.removeSuffix("_timestamp") }
-            .distinct()
+    /**
+     * Phase 2 V3: No 50-item active-window eviction. Kept as a no-op returning `false` so
+     * existing callers never lose older episodes out of RAM or disk.
+     */
+    private fun pruneOverflowToVolatileArchive(@Suppress("UNUSED_PARAMETER") working: MutableMap<String, DesktopTypedEntry?>): Boolean {
+        return false
+    }
 
-        if (itemIds.size <= MAX_ACTIVE_WINDOW) return
-
-        data class CandidateMeta(
-            val id: String,
-            val title: String,
-            val pos: Long,
-            val dur: Long,
-            val frac: Float,
-            val ts: Long,
-            val isWatched: Boolean,
-            val isInProgress: Boolean,
-            val seriesId: String?,
-            val sNum: Int,
-            val eNum: Int
-        )
-
-        val candidates = itemIds.map { id ->
-            val title = (working["${id}_title"]?.value as? String).orEmpty()
-            val pos = (working["${id}_pos"]?.value as? Number)?.toLong() ?: 0L
-            val dur = (working["${id}_dur"]?.value as? Number)?.toLong() ?: 0L
-            val frac = (working["${id}_fraction"]?.value as? Number)?.toFloat()
-                ?: if (dur > 0L) (pos.toFloat() / dur.toFloat()).coerceIn(0f, 1f) else 0f
-            val ts = (working["${id}_timestamp"]?.value as? Number)?.toLong() ?: 0L
-            val explicitWatched = working["${id}_is_watched"]?.value as? Boolean
-            val isWatched = explicitWatched ?: (frac >= 0.90f)
-            val isInProgress = !isWatched && pos >= 3000L && frac < 0.90f && (dur <= 0L || pos < dur * 0.90f)
-            val seriesId = (working["${id}_series_id"]?.value as? String)?.ifBlank { null }
-            val sNum = (working["${id}_season_num"]?.value as? Number)?.toInt() ?: 0
-            val eNum = (working["${id}_episode_num"]?.value as? Number)?.toInt() ?: 0
-
-            CandidateMeta(id, title, pos, dur, frac, ts, isWatched, isInProgress, seriesId, sNum, eNum)
-        }
-
-        // 1. Protect active in-progress movies/episodes so marking 50+ episodes watched never evicts resume state
-        val pinnedInProgress = candidates
-            .filter { it.isInProgress }
-            .sortedByDescending { it.ts }
-            .take(MAX_PROTECTED_IN_PROGRESS)
-            .map { it.id }
-            .toSet()
-
-        // 2. Fill remaining active window slots with the most recent entries
-        val remainingSlots = (MAX_ACTIVE_WINDOW - pinnedInProgress.size).coerceAtLeast(0)
-        val recentOther = candidates
-            .filter { it.id !in pinnedInProgress }
-            .sortedByDescending { it.ts }
-            .take(remainingSlots)
-            .map { it.id }
-            .toSet()
-
-        val keepSet = pinnedInProgress + recentOther
-
-        for (meta in candidates) {
-            if (meta.id in keepSet) continue
-            if (meta.isWatched) {
-                archivedWatchedIds.add(meta.id)
-            }
-            archivedItems[meta.id] = DesktopArchivedHistoryEntry(
-                id = meta.id,
-                title = meta.title,
-                positionMs = meta.pos,
-                durationMs = meta.dur,
-                timestamp = meta.ts,
-                isWatched = meta.isWatched,
-                seriesId = meta.seriesId,
-                seasonNumber = meta.sNum,
-                episodeNumber = meta.eNum
-            )
-            working.keys.filter { it.startsWith("${meta.id}_") }.forEach { working.remove(it) }
-        }
+    private fun clearInMemoryLocked() {
+        debouncedLedgerDiskSaveJob?.cancel()
+        debouncedLedgerDiskSaveJob = null
+        profileSessionGeneration.incrementAndGet()
+        v3Items.clear()
+        clearedAtMs.set(0L)
+        volatileEntries.clear()
+        archivedWatchedIds.clear()
+        archivedItems.clear()
+        loadedLedgerProfileSanitized = ""
     }
 
     fun clearInMemory(email: String = "") {
         synchronized(stateLock) {
-            volatileEntries.clear()
-            archivedWatchedIds.clear()
-            archivedItems.clear()
+            clearInMemoryLocked()
             notifyMutation()
         }
     }
@@ -509,66 +1024,56 @@ object DesktopWatchHistoryManager {
             }
         }
 
-        val now = System.currentTimeMillis()
+        val now = nextMutationTimestampMs()
         val effectiveDur = if (durationMs > 0L) durationMs else 45L * 60000L
         val fraction = (positionMs.toFloat() / effectiveDur.toFloat()).coerceIn(0f, 1f)
         val reachedCompletionNow = fraction >= 0.90f
 
         var wasArchived = false
+        val sessionGen: Long
 
-        updateEntries {
-            val activeWatched = this["${fileId}_is_watched"]?.value as? Boolean
-            val wasAlreadyWatched = when (activeWatched) {
-                true -> true
-                false -> false
-                null -> archivedWatchedIds.contains(fileId) || (archivedItems[fileId]?.isWatched == true)
+        synchronized(stateLock) {
+            sessionGen = profileSessionGeneration.get()
+            val existing = v3Items[fileId]
+            val wasAlreadyWatched = when {
+                existing != null && !existing.del -> existing.isWatchedEffective
+                volatileEntries["${fileId}_is_watched"]?.value is Boolean -> volatileEntries["${fileId}_is_watched"]?.value as Boolean
+                else -> archivedWatchedIds.contains(fileId) || (archivedItems[fileId]?.isWatched == true)
             }
             val removedId = archivedWatchedIds.remove(fileId)
             val removedItem = archivedItems.remove(fileId) != null
             wasArchived = removedId || removedItem
             val isWatched = wasAlreadyWatched || reachedCompletionNow
+            clearPendingArchiveDelete(fileId)
+            markArchiveDirtyLocked()
 
-            this["${fileId}_title"] = DesktopTypedEntry("string", title)
-            this["${fileId}_pos"] = DesktopTypedEntry("long", positionMs)
-            this["${fileId}_dur"] = DesktopTypedEntry("long", effectiveDur)
-            this["${fileId}_fraction"] = DesktopTypedEntry("float", fraction)
-            this["${fileId}_timestamp"] = DesktopTypedEntry("long", now)
-            this["${fileId}_is_watched"] = DesktopTypedEntry("boolean", isWatched)
-            this["${fileId}_is_series"] = DesktopTypedEntry("boolean", isSeries)
-            this["global_latest_timestamp"] = DesktopTypedEntry("long", now)
+            val sid = if (isSeries) seriesId.trim().ifBlank { existing?.sid } else existing?.sid
+            val sNum = if (isSeries && !sid.isNullOrBlank()) seasonNumber.coerceAtLeast(1) else (existing?.sn ?: 0)
+            val eNum = if (isSeries && !sid.isNullOrBlank()) episodeNumber.coerceAtLeast(1) else (existing?.en ?: 0)
+            val newPlayCount = (existing?.pc ?: 0) + if (reachedCompletionNow && !wasAlreadyWatched) 1 else 0
+            val rec = HistoryRecordV3(
+                p = positionMs.coerceAtLeast(0L),
+                d = effectiveDur.coerceAtLeast(0L),
+                w = isWatched,
+                ts = now,
+                del = false,
+                sid = if (isSeries) sid else null,
+                sn = if (isSeries) sNum else 0,
+                en = if (isSeries) eNum else 0,
+                t = title.ifBlank { existing?.t.orEmpty() },
+                st = existing?.st.orEmpty(),
+                thumb = existing?.thumb.orEmpty(),
+                pc = newPlayCount,
+                dev = localDeviceId
+            )
+            upsertV3RecordLocked(fileId, rec, previousSeriesId = existing?.sid)
+            notifyMutation()
+        }
 
-            if (isSeries && seriesId.isNotBlank()) {
-                val sNum = seasonNumber.coerceAtLeast(1)
-                val eNum = episodeNumber.coerceAtLeast(1)
-
-                this["${fileId}_series_id"] = DesktopTypedEntry("string", seriesId)
-                this["${fileId}_season_num"] = DesktopTypedEntry("int", sNum)
-                this["${fileId}_episode_num"] = DesktopTypedEntry("int", eNum)
-
-                if (reachedCompletionNow) {
-                    if (this["series_resume_${seriesId}_episode_id"]?.value == fileId) {
-                        removeSeriesResumeKeys(this, seriesId)
-                    }
-                } else if (!wasAlreadyWatched) {
-                    val existingResumeEp = this["series_resume_${seriesId}_episode_id"]?.value as? String
-                    val isMeaningfulProgress = positionMs >= 2000L
-                    val isSameEp = existingResumeEp == fileId
-                    val hasNoExistingPointer = existingResumeEp.isNullOrBlank()
-
-                    if (isMeaningfulProgress || isSameEp || (hasNoExistingPointer && positionMs > 0L) || allowZeroOverwrite) {
-                        this["series_resume_${seriesId}_episode_id"] = DesktopTypedEntry("string", fileId)
-                        this["series_resume_${seriesId}_season_num"] = DesktopTypedEntry("int", sNum)
-                        this["series_resume_${seriesId}_episode_num"] = DesktopTypedEntry("int", eNum)
-                        this["series_resume_${seriesId}_pos_ms"] = DesktopTypedEntry("long", positionMs)
-                        this["series_resume_${seriesId}_dur_ms"] = DesktopTypedEntry("long", effectiveDur)
-                        this["series_resume_${seriesId}_fraction"] = DesktopTypedEntry("float", fraction)
-                        this["series_resume_${seriesId}_timestamp"] = DesktopTypedEntry("long", now)
-                        if (title.isNotBlank()) {
-                            this["series_resume_${seriesId}_episode_title"] = DesktopTypedEntry("string", title)
-                        }
-                    }
-                }
-            }
+        if (reachedCompletionNow) {
+            persistLedgerNow(effectiveEmail, expectedProfileSessionGeneration = sessionGen)
+        } else {
+            scheduleLedgerDiskSave(effectiveEmail, expectedProfileSessionGeneration = sessionGen)
         }
 
         if (reachedCompletionNow && !isSeries && effectiveEmail.isNotBlank() && title.isNotBlank()) {
@@ -593,7 +1098,7 @@ object DesktopWatchHistoryManager {
 
         DesktopWatchHistorySync.pushHistoryAsync(
             force = reachedCompletionNow,
-            updateArchive = wasArchived
+            updateArchive = wasArchived || isArchiveDirty()
         )
     }
 
@@ -669,6 +1174,7 @@ object DesktopWatchHistoryManager {
         val explicit = volatileEntries["${fileId}_is_watched"]?.value as? Boolean
         if (explicit != null) return explicit
         if (archivedWatchedIds.contains(fileId)) return true
+        if (archivedItems[fileId]?.isWatched == true) return true
         val fraction = (volatileEntries["${fileId}_fraction"]?.value as? Number)?.toFloat() ?: 0f
         return fraction >= 0.90f
     }
@@ -677,6 +1183,9 @@ object DesktopWatchHistoryManager {
 
     fun getWatchedEpisodeIds(email: String = ""): Set<String> {
         val watched = HashSet(archivedWatchedIds)
+        for (arch in archivedItems.values) {
+            if (arch.isWatched) watched.add(arch.id)
+        }
         for ((key, entry) in volatileEntries) {
             if (key.endsWith("_is_watched")) {
                 val id = key.removeSuffix("_is_watched")
@@ -731,50 +1240,58 @@ object DesktopWatchHistoryManager {
         episodeNumber: Int = 0
     ) {
         if (fileId.isBlank()) return
-        val now = System.currentTimeMillis()
-        val wasArchived = synchronized(stateLock) {
+        val effectiveEmail = resolveEffectiveEmail()
+        val now = nextMutationTimestampMs()
+        val wasArchived: Boolean
+        val sessionGen: Long
+        synchronized(stateLock) {
+            sessionGen = profileSessionGeneration.get()
+            val existing = v3Items[fileId]
             val removedId = archivedWatchedIds.remove(fileId)
             val removedItem = archivedItems.remove(fileId) != null
-            removedId || removedItem
-        }
-        val effectiveSeriesId = seriesId?.takeIf { it.isNotBlank() }
-            ?: (volatileEntries["${fileId}_series_id"]?.value as? String)?.takeIf { it.isNotBlank() }
+            wasArchived = removedId || removedItem
+            clearPendingArchiveDelete(fileId)
+            markArchiveDirtyLocked()
 
-        updateEntries {
-            this["${fileId}_is_watched"] = DesktopTypedEntry("boolean", isWatched)
-            this["${fileId}_timestamp"] = DesktopTypedEntry("long", now)
-            this["global_latest_timestamp"] = DesktopTypedEntry("long", now)
-            if (title.isNotBlank()) {
-                this["${fileId}_title"] = DesktopTypedEntry("string", title)
-            }
-            if (isWatched) {
-                if (durationMs > 0L) {
-                    this["${fileId}_pos"] = DesktopTypedEntry("long", durationMs)
-                    this["${fileId}_dur"] = DesktopTypedEntry("long", durationMs)
-                }
-                this["${fileId}_fraction"] = DesktopTypedEntry("float", 1.0f)
+            val effectiveSeriesId = seriesId?.takeIf { it.isNotBlank() }
+                ?: existing?.sid
+                ?: (volatileEntries["${fileId}_series_id"]?.value as? String)?.takeIf { it.isNotBlank() }
+            val effectiveDur = if (durationMs > 0L) durationMs else (existing?.d ?: 0L)
+            val effectivePos = if (isWatched) {
+                if (effectiveDur > 0L) effectiveDur else (existing?.p ?: 0L)
             } else {
-                this["${fileId}_pos"] = DesktopTypedEntry("long", 0L)
-                this["${fileId}_fraction"] = DesktopTypedEntry("float", 0.0f)
+                0L
             }
-            if (isSeries && !effectiveSeriesId.isNullOrBlank()) {
-                this["${fileId}_is_series"] = DesktopTypedEntry("boolean", true)
-                this["${fileId}_series_id"] = DesktopTypedEntry("string", effectiveSeriesId)
-                if (seasonNumber > 0) this["${fileId}_season_num"] = DesktopTypedEntry("int", seasonNumber)
-                if (episodeNumber > 0) this["${fileId}_episode_num"] = DesktopTypedEntry("int", episodeNumber)
+            val effectivePlayCount = if (isWatched && (existing == null || !existing.isWatchedEffective)) {
+                (existing?.pc ?: 0) + 1
+            } else {
+                existing?.pc ?: 0
             }
-            if (!effectiveSeriesId.isNullOrBlank() &&
-                this["series_resume_${effectiveSeriesId}_episode_id"]?.value == fileId
-            ) {
-                removeSeriesResumeKeys(this, effectiveSeriesId)
-            }
+            val rec = HistoryRecordV3(
+                p = effectivePos.coerceAtLeast(0L),
+                d = effectiveDur.coerceAtLeast(0L),
+                w = isWatched,
+                ts = now,
+                del = false,
+                sid = if (isSeries || !effectiveSeriesId.isNullOrBlank()) effectiveSeriesId else null,
+                sn = if (seasonNumber > 0) seasonNumber else (existing?.sn ?: 0),
+                en = if (episodeNumber > 0) episodeNumber else (existing?.en ?: 0),
+                t = title.ifBlank { existing?.t.orEmpty() },
+                st = existing?.st.orEmpty(),
+                thumb = existing?.thumb.orEmpty(),
+                pc = effectivePlayCount,
+                dev = localDeviceId
+            )
+            upsertV3RecordLocked(fileId, rec, previousSeriesId = existing?.sid)
+            notifyMutation()
         }
+        persistLedgerNow(effectiveEmail, expectedProfileSessionGeneration = sessionGen)
 
-        syncContinueWatchingSnapshotAndHero(resolveEffectiveEmail(), mutationTs = now)
+        syncContinueWatchingSnapshotAndHero(effectiveEmail, mutationTs = now)
 
         DesktopWatchHistorySync.pushHistoryAsync(
             force = true,
-            updateArchive = wasArchived
+            updateArchive = wasArchived || isArchiveDirty()
         )
     }
 
@@ -786,114 +1303,77 @@ object DesktopWatchHistoryManager {
     ) {
         if (episodes.isEmpty()) return
         val effectiveEmail = resolveEffectiveEmail(email)
-        val now = System.currentTimeMillis()
+        val now = nextMutationTimestampMs()
         var touchedArchive = false
-        val epIdSet = episodes.map { it.id }.toSet()
+        val sessionGen: Long
 
-        updateEntries {
-            this["global_latest_timestamp"] = DesktopTypedEntry("long", now)
+        synchronized(stateLock) {
+            sessionGen = profileSessionGeneration.get()
             for (ep in episodes) {
+                val existing = v3Items[ep.id]
                 if (archivedWatchedIds.remove(ep.id)) touchedArchive = true
                 if (archivedItems.remove(ep.id) != null) touchedArchive = true
+                clearPendingArchiveDelete(ep.id)
+                markArchiveDirtyLocked()
 
-                this["${ep.id}_is_watched"] = DesktopTypedEntry("boolean", isWatched)
-                this["${ep.id}_timestamp"] = DesktopTypedEntry("long", now)
-                if (ep.title.isNotBlank()) {
-                    this["${ep.id}_title"] = DesktopTypedEntry("string", ep.title)
-                }
-                if (isWatched) {
-                    if (ep.durationMs > 0L) {
-                        this["${ep.id}_pos"] = DesktopTypedEntry("long", ep.durationMs)
-                        this["${ep.id}_dur"] = DesktopTypedEntry("long", ep.durationMs)
-                    }
-                    this["${ep.id}_fraction"] = DesktopTypedEntry("float", 1.0f)
+                val effectiveDur = if (ep.durationMs > 0L) ep.durationMs else (existing?.d ?: 0L)
+                val effectivePos = if (isWatched) {
+                    if (effectiveDur > 0L) effectiveDur else (existing?.p ?: 0L)
                 } else {
-                    this["${ep.id}_pos"] = DesktopTypedEntry("long", 0L)
-                    this["${ep.id}_fraction"] = DesktopTypedEntry("float", 0.0f)
+                    0L
                 }
-                if (seriesId.isNotBlank()) {
-                    this["${ep.id}_is_series"] = DesktopTypedEntry("boolean", true)
-                    this["${ep.id}_series_id"] = DesktopTypedEntry("string", seriesId)
-                    if (ep.seasonNumber > 0) this["${ep.id}_season_num"] = DesktopTypedEntry("int", ep.seasonNumber)
-                    if (ep.episodeNumber > 0) this["${ep.id}_episode_num"] = DesktopTypedEntry("int", ep.episodeNumber)
+                val effectivePlayCount = if (isWatched && (existing == null || !existing.isWatchedEffective)) {
+                    (existing?.pc ?: 0) + 1
+                } else {
+                    existing?.pc ?: 0
                 }
+                val rec = HistoryRecordV3(
+                    p = effectivePos.coerceAtLeast(0L),
+                    d = effectiveDur.coerceAtLeast(0L),
+                    w = isWatched,
+                    ts = now,
+                    del = false,
+                    sid = seriesId.ifBlank { existing?.sid },
+                    sn = if (ep.seasonNumber > 0) ep.seasonNumber else (existing?.sn ?: 0),
+                    en = if (ep.episodeNumber > 0) ep.episodeNumber else (existing?.en ?: 0),
+                    t = ep.title.ifBlank { existing?.t.orEmpty() },
+                    st = existing?.st.orEmpty(),
+                    thumb = existing?.thumb.orEmpty(),
+                    pc = effectivePlayCount,
+                    dev = localDeviceId
+                )
+                upsertV3RecordLocked(ep.id, rec, previousSeriesId = existing?.sid)
             }
-            if (seriesId.isNotBlank()) {
-                val resumedEp = this["series_resume_${seriesId}_episode_id"]?.value as? String
-                if (resumedEp != null && resumedEp in epIdSet) {
-                    removeSeriesResumeKeys(this, seriesId)
-                }
-            }
+            notifyMutation()
         }
+        persistLedgerNow(effectiveEmail, expectedProfileSessionGeneration = sessionGen)
 
         syncContinueWatchingSnapshotAndHero(effectiveEmail, mutationTs = now)
 
         DesktopWatchHistorySync.pushHistoryAsync(
             force = true,
-            updateArchive = touchedArchive
+            updateArchive = touchedArchive || isArchiveDirty()
         )
     }
 
     fun getSeriesResumeState(email: String, seriesId: String): SeriesResumeState? {
         if (seriesId.isBlank()) return null
-        var epId = volatileEntries["series_resume_${seriesId}_episode_id"]?.value as? String
-        var pos = (volatileEntries["series_resume_${seriesId}_pos_ms"]?.value as? Number)?.toLong() ?: 0L
-
-        if (epId.isNullOrBlank() || isEpisodeWatched(epId)) {
-            val candidateEps = volatileEntries.keys
-                .filter { it.endsWith("_series_id") && volatileEntries[it]?.value == seriesId }
-                .map { it.removeSuffix("_series_id") }
-
-            var bestEpId: String? = null
-            var bestTs = -1L
-            var bestPos = 0L
-
-            for (cId in candidateEps) {
-                if (isEpisodeWatched(cId)) continue
-                val cPos = (volatileEntries["${cId}_pos"]?.value as? Number)?.toLong() ?: 0L
-                val cTs = (volatileEntries["${cId}_timestamp"]?.value as? Number)?.toLong() ?: 0L
-                if (cPos >= 2000L && cTs > bestTs) {
-                    bestTs = cTs
-                    bestEpId = cId
-                    bestPos = cPos
-                }
-            }
-
-            if (bestEpId != null) {
-                epId = bestEpId
-                pos = bestPos
-                val sNum = (volatileEntries["${bestEpId}_season_num"]?.value as? Number)?.toInt() ?: 1
-                val eNum = (volatileEntries["${bestEpId}_episode_num"]?.value as? Number)?.toInt() ?: 1
-                val dur = (volatileEntries["${bestEpId}_dur"]?.value as? Number)?.toLong() ?: 0L
-
-                updateEntries {
-                    this["series_resume_${seriesId}_episode_id"] = DesktopTypedEntry("string", bestEpId)
-                    this["series_resume_${seriesId}_season_num"] = DesktopTypedEntry("int", sNum)
-                    this["series_resume_${seriesId}_episode_num"] = DesktopTypedEntry("int", eNum)
-                    this["series_resume_${seriesId}_pos_ms"] = DesktopTypedEntry("long", bestPos)
-                    this["series_resume_${seriesId}_dur_ms"] = DesktopTypedEntry("long", dur)
-                    this["series_resume_${seriesId}_timestamp"] = DesktopTypedEntry("long", bestTs)
-                }
-            } else if (!epId.isNullOrBlank() && isEpisodeWatched(epId)) {
-                return null
-            }
+        val v3Resolved = synchronized(stateLock) {
+            DesktopHistoryLedgerV3.resolveSeriesResume(v3Items, seriesId)
         }
-
-        if (epId.isNullOrBlank() || isEpisodeWatched(epId)) return null
-        val sNum = (volatileEntries["series_resume_${seriesId}_season_num"]?.value as? Number)?.toInt() ?: 1
-        val eNum = (volatileEntries["series_resume_${seriesId}_episode_num"]?.value as? Number)?.toInt() ?: 1
-        val dur = (volatileEntries["series_resume_${seriesId}_dur_ms"]?.value as? Number)?.toLong() ?: 0L
-        val ts = (volatileEntries["series_resume_${seriesId}_timestamp"]?.value as? Number)?.toLong() ?: 0L
-
-        return SeriesResumeState(
-            seriesId = seriesId,
-            lastEpisodeId = epId,
-            seasonNumber = sNum,
-            episodeNumber = eNum,
-            positionMs = pos,
-            durationMs = dur,
-            lastWatchedTimestamp = ts
-        )
+        if (v3Resolved != null) {
+            val (epId, rec) = v3Resolved
+            return SeriesResumeState(
+                seriesId = seriesId,
+                lastEpisodeId = epId,
+                seasonNumber = rec.sn.coerceAtLeast(1),
+                episodeNumber = rec.en.coerceAtLeast(1),
+                positionMs = rec.p,
+                durationMs = rec.d.coerceAtLeast(0L),
+                lastWatchedTimestamp = DesktopHistoryLedgerV3.normalizeEpochMs(rec.ts)
+            )
+        }
+        return null
     }
 
     private fun hasHydratedMediaInRam(): Boolean = synchronized(stateLock) {
@@ -1812,16 +2292,29 @@ object DesktopWatchHistoryManager {
     }
 
     fun removeEntriesForMedia(mediaId: String, seriesId: String?): Boolean {
+        val now = nextMutationTimestampMs()
         val removedFromArchive = synchronized(stateLock) {
-            archivedWatchedIds.remove(mediaId) || (archivedItems.remove(mediaId) != null)
-        }
-        updateEntries {
-            val toDelete = keys.filter { key ->
-                key.startsWith("${mediaId}_") ||
-                    (!seriesId.isNullOrBlank() && key.startsWith("series_resume_${seriesId}_"))
-            }
-            toDelete.forEach { remove(it) }
-            this["global_latest_timestamp"] = DesktopTypedEntry("long", System.currentTimeMillis())
+            val existing = v3Items[mediaId]
+            val removedId = archivedWatchedIds.remove(mediaId)
+            val removedItem = archivedItems.remove(mediaId) != null
+            val effectiveSid = seriesId?.takeIf { it.isNotBlank() } ?: existing?.sid
+            upsertV3RecordLocked(
+                mediaId,
+                HistoryRecordV3(
+                    p = 0L,
+                    d = 0L,
+                    w = false,
+                    ts = now,
+                    del = true,
+                    sid = effectiveSid,
+                    dev = localDeviceId
+                ),
+                previousSeriesId = existing?.sid
+            )
+            val gen = markArchiveDirtyLocked()
+            pendingArchiveDeletes[mediaId] = gen
+            notifyMutation()
+            removedId || removedItem
         }
         return removedFromArchive
     }
@@ -1829,46 +2322,71 @@ object DesktopWatchHistoryManager {
     fun removeHistoryItem(email: String, mediaId: String) {
         if (mediaId.isBlank()) return
         val effectiveEmail = resolveEffectiveEmail(email)
-        val seriesId = volatileEntries["${mediaId}_series_id"]?.value as? String
-            ?: archivedItems[mediaId]?.seriesId
+        val (seriesId, sessionGen) = synchronized(stateLock) {
+            val sid = v3Items[mediaId]?.sid
+                ?: volatileEntries["${mediaId}_series_id"]?.value as? String
+                ?: archivedItems[mediaId]?.seriesId
+            sid to profileSessionGeneration.get()
+        }
         val archiveChanged = removeEntriesForMedia(mediaId, seriesId)
-        syncContinueWatchingSnapshotAndHero(effectiveEmail, mutationTs = System.currentTimeMillis())
-        DesktopWatchHistorySync.pushHistoryAsync(force = true, updateArchive = archiveChanged)
+        persistLedgerNow(effectiveEmail, expectedProfileSessionGeneration = sessionGen)
+        syncContinueWatchingSnapshotAndHero(effectiveEmail, mutationTs = nextMutationTimestampMs())
+        DesktopWatchHistorySync.pushHistoryAsync(force = true, updateArchive = archiveChanged || isArchiveDirty())
     }
 
     fun clearMediaWatchedFlag(email: String, mediaId: String) {
         if (mediaId.isBlank()) return
         val effectiveEmail = resolveEffectiveEmail(email)
-        val now = System.currentTimeMillis()
+        val now = nextMutationTimestampMs()
+        val sessionGen: Long
         val archiveChanged = synchronized(stateLock) {
+            sessionGen = profileSessionGeneration.get()
+            val existing = v3Items[mediaId]
             val removedId = archivedWatchedIds.remove(mediaId)
             val removedItem = archivedItems.remove(mediaId) != null
+            val rec = HistoryRecordV3(
+                p = 0L,
+                d = existing?.d ?: 0L,
+                w = false,
+                ts = now,
+                del = false,
+                sid = existing?.sid,
+                sn = existing?.sn ?: 0,
+                en = existing?.en ?: 0,
+                t = existing?.t.orEmpty(),
+                st = existing?.st.orEmpty(),
+                thumb = existing?.thumb.orEmpty(),
+                pc = existing?.pc ?: 0,
+                dev = localDeviceId
+            )
+            upsertV3RecordLocked(mediaId, rec, previousSeriesId = existing?.sid)
+            markArchiveDirtyLocked()
+            notifyMutation()
             removedId || removedItem
         }
-        val seriesId = volatileEntries["${mediaId}_series_id"]?.value as? String
-        updateEntries {
-            this["${mediaId}_is_watched"] = DesktopTypedEntry("boolean", false)
-            this["${mediaId}_fraction"] = DesktopTypedEntry("float", 0.0f)
-            this["${mediaId}_pos"] = DesktopTypedEntry("long", 0L)
-            this["${mediaId}_timestamp"] = DesktopTypedEntry("long", now)
-            this["global_latest_timestamp"] = DesktopTypedEntry("long", now)
-            if (!seriesId.isNullOrBlank() &&
-                this["series_resume_${seriesId}_episode_id"]?.value == mediaId
-            ) {
-                removeSeriesResumeKeys(this, seriesId)
-            }
-        }
+        clearPendingArchiveDelete(mediaId)
+        persistLedgerNow(effectiveEmail, expectedProfileSessionGeneration = sessionGen)
         syncContinueWatchingSnapshotAndHero(effectiveEmail, mutationTs = now)
-        DesktopWatchHistorySync.pushHistoryAsync(force = true, updateArchive = archiveChanged)
+        DesktopWatchHistorySync.pushHistoryAsync(force = true, updateArchive = archiveChanged || isArchiveDirty())
     }
 
     suspend fun clearAllHistory(email: String = "") {
         val effectiveEmail = resolveEffectiveEmail(email)
-        val now = System.currentTimeMillis()
-        clearInMemory(effectiveEmail)
-        updateEntries {
-            this["global_latest_timestamp"] = DesktopTypedEntry("long", now)
+        val now = nextMutationTimestampMs()
+        val sessionGen = synchronized(stateLock) {
+            val gen = profileSessionGeneration.get()
+            v3Items.clear()
+            clearedAtMs.set(now)
+            volatileEntries.clear()
+            archivedWatchedIds.clear()
+            archivedItems.clear()
+            pendingArchiveDeletes.clear()
+            volatileEntries["global_latest_timestamp"] = DesktopTypedEntry("long", now)
+            markArchiveDirtyLocked()
+            notifyMutation()
+            gen
         }
+        persistLedgerNow(effectiveEmail, expectedProfileSessionGeneration = sessionGen)
         if (effectiveEmail.isNotBlank()) {
             DesktopContinueWatchingSnapshotStore.writeSnapshot(
                 effectiveEmail,
@@ -1886,16 +2404,23 @@ object DesktopWatchHistoryManager {
             )
         }
         HeroSlotStateMachine.onContinueWatchingResolved(null, explicitClear = true)
-        DesktopWatchHistorySync.deleteRemoteHistoryFiles()
+        DesktopWatchHistorySync.pushClearedLedgerNow(effectiveEmail)
     }
 
     fun clearLocalHistory(email: String = "") {
         val effectiveEmail = resolveEffectiveEmail(email)
         val now = System.currentTimeMillis()
         clearInMemory(effectiveEmail)
+        if (effectiveEmail.isNotBlank()) {
+            synchronized(ledgerPersistLock) {
+                DesktopHistoryLedgerDiskStore.delete(effectiveEmail)
+            }
+        }
         purgeAllLocalDiskCaches()
-        updateEntries {
-            this["global_latest_timestamp"] = DesktopTypedEntry("long", now)
+        synchronized(stateLock) {
+            volatileEntries["global_latest_timestamp"] = DesktopTypedEntry("long", now)
+            loadedLedgerProfileSanitized = DesktopProfileManager.sanitizeEmail(effectiveEmail)
+            notifyMutation()
         }
         if (effectiveEmail.isNotBlank()) {
             DesktopContinueWatchingSnapshotStore.writeSnapshotAsync(
@@ -1914,6 +2439,6 @@ object DesktopWatchHistoryManager {
             )
         }
         HeroSlotStateMachine.onContinueWatchingResolved(null, explicitClear = true)
-        DesktopWatchHistorySync.pushHistoryAsync(force = true, updateArchive = true)
+        // Intentionally local-only: do NOT push clearLocalHistory to Google Drive.
     }
 }

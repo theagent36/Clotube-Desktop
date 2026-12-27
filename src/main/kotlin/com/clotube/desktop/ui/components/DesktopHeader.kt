@@ -261,8 +261,8 @@ fun DesktopHeader(
                     modifier = Modifier
                         .width(260.dp)
                         .clip(RoundedCornerShape(16.dp))
-                        .background(SurfaceDark)
-                        .border(1.dp, BorderHighlight, RoundedCornerShape(16.dp))
+                        .background(Color(0xF00C1019))
+                        .border(1.dp, Color(0x2BFFFFFF), RoundedCornerShape(16.dp))
                         .padding(12.dp)
                 ) {
                     Column(

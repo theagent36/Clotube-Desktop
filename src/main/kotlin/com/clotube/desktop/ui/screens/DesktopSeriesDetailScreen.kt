@@ -67,6 +67,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.clotube.desktop.ui.components.PacedLoadingSpinner
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.unit.Velocity
 import com.clotube.desktop.data.DesktopAppSettings
@@ -83,7 +84,8 @@ import com.clotube.desktop.data.WatchlistStatus
 import com.clotube.desktop.image.ArtworkProvenance
 import com.clotube.desktop.image.DesktopCanonicalImageCache
 import com.clotube.desktop.image.rememberCanonicalArtwork
-import com.clotube.desktop.media.DirectMemoryVideoPlayer
+import com.clotube.desktop.media.VideoPlayer
+import com.clotube.desktop.media.VideoPlayerFactory
 import com.clotube.desktop.media.LanShareServer
 import com.clotube.desktop.media.LocalStreamServer
 import com.clotube.desktop.media.SharedFanOutBuffer
@@ -112,7 +114,7 @@ import kotlinx.coroutines.yield
 import java.util.concurrent.atomic.AtomicBoolean
 
 private class SeriesReuseRef(
-    var player: DirectMemoryVideoPlayer?,
+    var player: VideoPlayer?,
     var episodeId: String?
 )
 
@@ -129,12 +131,12 @@ fun DesktopSeriesDetailScreen(
     modifier: Modifier = Modifier,
     fromContinueWatching: Boolean = false,
     initialDurationMs: Long = 0L,
-    reusedPlayer: DirectMemoryVideoPlayer? = null,
+    reusedPlayer: VideoPlayer? = null,
     reusedEpisodeId: String? = null,
     reusedSeasonNumber: Int? = null,
-    onEnterPip: ((SeriesPipMetadata, DirectMemoryVideoPlayer) -> Unit)? = null,
-    onActivePlayerChanged: ((SeriesPipMetadata, DirectMemoryVideoPlayer?) -> Unit)? = null,
-    isPlayerOwnedByPip: (DirectMemoryVideoPlayer) -> Boolean = { false },
+    onEnterPip: ((SeriesPipMetadata, VideoPlayer) -> Unit)? = null,
+    onActivePlayerChanged: ((SeriesPipMetadata, VideoPlayer?) -> Unit)? = null,
+    isPlayerOwnedByPip: (VideoPlayer) -> Boolean = { false },
     isGuestWatchParty: Boolean = false,
     guestStreamUrl: String = "",
     guestSyncUrl: String = "",
@@ -237,7 +239,7 @@ fun DesktopSeriesDetailScreen(
         reuseRef.player != null &&
         (reuseRef.player!!.boundMediaId.isEmpty() || reuseRef.player!!.boundMediaId == initialEp.id)
     var player by remember {
-        mutableStateOf<DirectMemoryVideoPlayer?>(if (initialMatchesReuse) reuseRef.player else null)
+        mutableStateOf<VideoPlayer?>(if (initialMatchesReuse) reuseRef.player else null)
     }
 
     // 2. Off-Thread Drive Scanning (skipped completely in Guest Watch Party mode)
@@ -369,10 +371,10 @@ fun DesktopSeriesDetailScreen(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(16.dp)
             ) {
-                CircularProgressIndicator(
+                PacedLoadingSpinner(
                     color = ClotubeStudioTokens.CinemaCobalt,
                     strokeWidth = 3.5.dp,
-                    modifier = Modifier.size(46.dp)
+                    size = 46.dp
                 )
                 Text(
                     text = "Indexing series information from google drive takes time for the first time",
@@ -842,7 +844,7 @@ fun DesktopSeriesDetailScreen(
         }
     }
 
-    var pendingReleasePlayer by remember { mutableStateOf<DirectMemoryVideoPlayer?>(null) }
+    var pendingReleasePlayer by remember { mutableStateOf<VideoPlayer?>(null) }
 
     fun buildSeriesPipMeta(ep: DesktopEpisode): SeriesPipMetadata = SeriesPipMetadata(
         seriesId = series.id,
@@ -917,7 +919,7 @@ fun DesktopSeriesDetailScreen(
         if (!isActive || activeEpisode?.id != targetEp.id) return@LaunchedEffect
         val initialSeekTarget = resolvedInitialSeekMs
         try {
-            player = DirectMemoryVideoPlayer(
+            player = VideoPlayerFactory.create(
                 mediaUrl = activeStreamUrl,
                 initialSeekMs = initialSeekTarget,
                 boundMediaId = targetEp.id
@@ -1195,6 +1197,8 @@ fun DesktopSeriesDetailScreen(
             } else null,
             isPlayerOwnedByPip = { candidate -> handedOffToPip || latestIsPlayerOwnedByPip(candidate) },
             introSkipSeconds = introSkipSeconds,
+            accessToken = if (isGuestMode) "" else accessToken,
+            isGuestWatchParty = isGuestMode,
             modifier = Modifier.fillMaxSize()
         )
         return
@@ -1402,8 +1406,8 @@ fun DesktopSeriesDetailScreen(
                                         expanded = statusDropdownExpanded,
                                         onDismissRequest = { statusDropdownExpanded = false },
                                         modifier = Modifier
-                                            .background(ClotubeStudioTokens.ElevatedSurface)
-                                            .border(1.dp, Color(0x1FFFFFFF), RoundedCornerShape(8.dp))
+                                            .background(Color(0xF00C1019))
+                                            .border(1.dp, Color(0x2BFFFFFF), RoundedCornerShape(12.dp))
                                     ) {
                                         WatchlistStatus.selectableStatuses.forEach { status ->
                                             val isSelected = currentSeriesStatus == status
@@ -1750,8 +1754,8 @@ fun DesktopSeriesDetailScreen(
                                     expanded = introSkipMenuExpanded,
                                     onDismissRequest = { introSkipMenuExpanded = false },
                                     modifier = Modifier
-                                        .background(ClotubeStudioTokens.ElevatedSurface)
-                                        .border(1.dp, Color(0x1FFFFFFF), RoundedCornerShape(10.dp))
+                                        .background(Color(0xF00C1019))
+                                        .border(1.dp, Color(0x2BFFFFFF), RoundedCornerShape(12.dp))
                                 ) {
                                     var customSecondsInput by remember(introSkipSeconds, introSkipMenuExpanded) {
                                         mutableStateOf(introSkipSeconds.toString())
@@ -2160,6 +2164,8 @@ fun DesktopSeriesDetailScreen(
                                 } else null,
                                 isPlayerOwnedByPip = { candidate -> handedOffToPip || latestIsPlayerOwnedByPip(candidate) },
                                 introSkipSeconds = introSkipSeconds,
+                                accessToken = if (isGuestMode) "" else accessToken,
+                                isGuestWatchParty = isGuestMode,
                                 modifier = Modifier.fillMaxSize()
                             )
 
@@ -2314,8 +2320,8 @@ fun DesktopSeriesDetailScreen(
                                     expanded = seasonDropdownExpanded,
                                     onDismissRequest = { seasonDropdownExpanded = false },
                                     modifier = Modifier
-                                        .background(ClotubeStudioTokens.ElevatedSurface)
-                                        .border(1.dp, Color(0x1FFFFFFF), RoundedCornerShape(10.dp))
+                                        .background(Color(0xF00C1019))
+                                        .border(1.dp, Color(0x2BFFFFFF), RoundedCornerShape(12.dp))
                                 ) {
                                     series.seasons.forEach { season ->
                                         val isCurrent = season.seasonNumber == selectedSeasonNumber
@@ -2395,7 +2401,6 @@ fun DesktopSeriesDetailScreen(
                                                 isWatched = markWatched,
                                                 seriesId = series.id
                                             )
-                                            DesktopWatchHistorySync.pushLocalHistory(userEmail, accessToken, force = true)
                                         }
                                     }
                                     .pointerHoverIcon(PointerIcon.Hand)
@@ -2720,7 +2725,6 @@ fun DesktopSeriesDetailScreen(
                                                             title = ep.title,
                                                             durationMs = ep.durationMs
                                                         )
-                                                        DesktopWatchHistorySync.pushLocalHistory(userEmail, accessToken, force = true)
                                                     }
                                                 },
                                                 modifier = Modifier

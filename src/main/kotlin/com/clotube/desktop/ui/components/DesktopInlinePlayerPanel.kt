@@ -396,7 +396,7 @@ fun DesktopInlinePlayerPanel(
 
                     if (isBuffering) {
                         Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                            CircularProgressIndicator(color = Color(0xFF00E5FF), modifier = Modifier.size(42.dp))
+                            PacedLoadingSpinner(color = Color(0xFF00E5FF), size = 42.dp)
                         }
                     }
                 }

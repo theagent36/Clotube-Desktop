@@ -2,13 +2,9 @@ package com.clotube.desktop.media
 
 import com.clotube.desktop.data.DesktopAppSettings
 import com.clotube.desktop.data.DesktopProfileManager
-import uk.co.caprica.vlcj.player.base.MediaPlayer
-import uk.co.caprica.vlcj.player.base.TrackDescription
 import java.io.File
 import java.util.Properties
 import java.util.concurrent.Executors
-
-private fun MediaPlayer.subtitles() = this.subpictures()
 
 object DesktopTrackPreferences {
     private val prefsFile by lazy {
@@ -37,8 +33,8 @@ object DesktopTrackPreferences {
                 prefsFile.inputStream().use { props.load(it) }
 
                 stickyVolume = props.getProperty("volume", "100").toIntOrNull()?.coerceIn(0, 100) ?: 100
-                preferredAudioLanguage = props.getProperty("preferredAudioLanguage")
-                preferredSubtitleLanguage = props.getProperty("preferredSubtitleLanguage")
+                preferredAudioLanguage = props.getProperty("preferredAudioLanguage")?.let { extractLanguageToken(it) }
+                preferredSubtitleLanguage = props.getProperty("preferredSubtitleLanguage")?.let { extractLanguageToken(it) }
                 isSubtitleExplicitlyDisabled = props.getProperty("isSubtitleExplicitlyDisabled", "false").toBoolean()
             }
         } catch (_: Throwable) {}
@@ -78,38 +74,55 @@ object DesktopTrackPreferences {
         }
     }
 
-    private fun extractLanguageToken(raw: String): String {
-        val clean = raw.replace(Regex("[\\[\\]\\(\\)\\-]"), " ")
-        val tokens = clean.split(" ").map { it.trim() }.filter { it.isNotBlank() }
+    fun extractLanguageToken(raw: String): String {
+        val clean = raw.replace(Regex("[\\[\\]\\(\\)\\-_.]"), " ")
+        val tokens = clean.split(Regex("\\s+")).map { it.trim() }.filter { it.isNotBlank() }
 
-        val commonLanguages = listOf(
-            "english", "eng", "hindi", "hin", "japanese", "jpn", "spanish", "spa",
-            "french", "fre", "fra", "german", "ger", "deu", "korean", "kor",
-            "bengali", "ben", "tamil", "tam", "telugu", "tel", "russian", "rus"
+        val isoExactMap = mapOf(
+            "en" to "English", "eng" to "English", "english" to "English",
+            "hi" to "Hindi", "hin" to "Hindi", "hindi" to "Hindi",
+            "ja" to "Japanese", "jp" to "Japanese", "jpn" to "Japanese", "japanese" to "Japanese",
+            "es" to "Spanish", "spa" to "Spanish", "spanish" to "Spanish",
+            "fr" to "French", "fre" to "French", "fra" to "French", "french" to "French",
+            "de" to "German", "ger" to "German", "deu" to "German", "german" to "German",
+            "ko" to "Korean", "kor" to "Korean", "korean" to "Korean",
+            "bn" to "Bengali", "ben" to "Bengali", "bengali" to "Bengali",
+            "ta" to "Tamil", "tam" to "Tamil", "tamil" to "Tamil",
+            "te" to "Telugu", "tel" to "Telugu", "telugu" to "Telugu",
+            "ru" to "Russian", "rus" to "Russian", "russian" to "Russian"
         )
 
         for (token in tokens) {
             val lower = token.lowercase()
-            for (lang in commonLanguages) {
-                if (lower == lang || lower.startsWith(lang)) {
-                    return when (lang) {
-                        "eng", "english" -> "English"
-                        "hin", "hindi" -> "Hindi"
-                        "jpn", "japanese" -> "Japanese"
-                        "spa", "spanish" -> "Spanish"
-                        "fre", "fra", "french" -> "French"
-                        "ger", "deu", "german" -> "German"
-                        "kor", "korean" -> "Korean"
-                        "ben", "bengali" -> "Bengali"
-                        "tam", "tamil" -> "Tamil"
-                        "tel", "telugu" -> "Telugu"
-                        "rus", "russian" -> "Russian"
-                        else -> token
-                    }
-                }
+            isoExactMap[lower]?.let { return it }
+        }
+
+        val prefixes = listOf(
+            "english" to "English", "hindi" to "Hindi", "japanese" to "Japanese",
+            "spanish" to "Spanish", "french" to "French", "german" to "German",
+            "korean" to "Korean", "bengali" to "Bengali", "tamil" to "Tamil",
+            "telugu" to "Telugu", "russian" to "Russian"
+        )
+        for (token in tokens) {
+            val lower = token.lowercase()
+            for ((prefix, canonical) in prefixes) {
+                if (lower.startsWith(prefix)) return canonical
             }
         }
         return tokens.firstOrNull() ?: raw
+    }
+
+    fun matchesLanguage(trackLabel: String, preferred: String): Boolean {
+        if (trackLabel.isBlank() || preferred.isBlank()) return false
+        val canonicalTarget = extractLanguageToken(preferred).lowercase()
+        val canonicalLabel = extractLanguageToken(trackLabel).lowercase()
+        if (canonicalLabel == canonicalTarget) return true
+        val tokens = trackLabel.replace(Regex("[\\[\\]\\(\\)\\-_.]"), " ")
+            .split(Regex("\\s+"))
+            .map { it.trim().lowercase() }
+            .filter { it.isNotBlank() }
+        if (tokens.any { extractLanguageToken(it).lowercase() == canonicalTarget }) return true
+        return canonicalTarget.length >= 4 && trackLabel.lowercase().contains(canonicalTarget)
     }
 
     fun saveAudioTrack(description: String) {
@@ -129,26 +142,30 @@ object DesktopTrackPreferences {
         savePreferencesAsync()
     }
 
-    fun applyStickyPreferences(mediaPlayer: MediaPlayer) {
+    fun applyStickyPreferences(player: VideoPlayer) {
         try {
             // Apply volume
             val settings = DesktopAppSettings.state
             val targetVolume = if (settings.rememberVolume) stickyVolume else 100
-            mediaPlayer.audio().setVolume(targetVolume)
+            player.setVolumeLevel(targetVolume)
 
             // Subtitle state check
             val shouldDisableSubtitles = isSubtitleExplicitlyDisabled || settings.defaultSubtitleState == "Off"
             if (shouldDisableSubtitles) {
-                if (mediaPlayer.subtitles().track() != -1) {
-                    mediaPlayer.subtitles().setTrack(-1)
+                if (player.getActiveSubtitleTrackId() != -1) {
+                    player.setSubtitleTrack(-1, "", isOff = true)
                 }
             } else {
                 val targetSub = preferredSubtitleLanguage ?: if (settings.defaultSubtitleState != "Auto-Detect") settings.defaultSubtitleState else null
                 if (!targetSub.isNullOrBlank()) {
-                    val subTracks: List<TrackDescription> = mediaPlayer.subtitles().trackDescriptions() ?: emptyList()
-                    val matched = subTracks.firstOrNull { it.id() != -1 && it.description().lowercase().contains(targetSub.lowercase()) }
-                    if (matched != null && mediaPlayer.subtitles().track() != matched.id()) {
-                        mediaPlayer.subtitles().setTrack(matched.id())
+                    val subTracks = player.getSubtitleTracks()
+                    val activeSubId = player.getActiveSubtitleTrackId()
+                    val activeSub = subTracks.firstOrNull { it.first == activeSubId && it.first != -1 }
+                    if (activeSub == null || !matchesLanguage(activeSub.second, targetSub)) {
+                        val matched = subTracks.firstOrNull { it.first != -1 && matchesLanguage(it.second, targetSub) }
+                        if (matched != null && activeSubId != matched.first) {
+                            player.setSubtitleTrack(matched.first, matched.second, isOff = false)
+                        }
                     }
                 }
             }
@@ -161,10 +178,14 @@ object DesktopTrackPreferences {
             }
 
             if (!targetAudio.isNullOrBlank() && !targetAudio.equals("Original", ignoreCase = true)) {
-                val audioTracks: List<TrackDescription> = mediaPlayer.audio().trackDescriptions() ?: emptyList()
-                val matched = audioTracks.firstOrNull { it.id() != -1 && it.description().lowercase().contains(targetAudio.lowercase()) }
-                if (matched != null && mediaPlayer.audio().track() != matched.id()) {
-                    mediaPlayer.audio().setTrack(matched.id())
+                val audioTracks = player.getAudioTracks()
+                val activeAudioId = player.getActiveAudioTrackId()
+                val activeAudio = audioTracks.firstOrNull { it.first == activeAudioId && it.first != -1 }
+                if (activeAudio == null || !matchesLanguage(activeAudio.second, targetAudio)) {
+                    val matched = audioTracks.firstOrNull { it.first != -1 && matchesLanguage(it.second, targetAudio) }
+                    if (matched != null && activeAudioId != matched.first) {
+                        player.setAudioTrack(matched.first, matched.second)
+                    }
                 }
             }
         } catch (_: Throwable) {}

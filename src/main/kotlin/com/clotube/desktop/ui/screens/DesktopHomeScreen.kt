@@ -119,7 +119,7 @@ import com.clotube.desktop.data.WatchlistMediaType
 import com.clotube.desktop.data.WatchlistStatus
 import com.clotube.desktop.image.DesktopCanonicalImageCache
 import com.clotube.desktop.image.rememberCanonicalArtwork
-import com.clotube.desktop.media.DirectMemoryVideoPlayer
+import com.clotube.desktop.media.VideoPlayer
 import com.clotube.desktop.media.LanShareServer
 import com.clotube.desktop.media.LocalStreamServer
 import com.clotube.desktop.media.WatchPartyMediaMetadata
@@ -142,9 +142,16 @@ import com.clotube.desktop.ui.components.DesktopMoviePipOverlay
 import com.clotube.desktop.ui.components.MoviePipSession
 import com.clotube.desktop.ui.components.PipResizeCorner
 import com.clotube.desktop.ui.motion.FluidEntranceContainer
+import androidx.compose.ui.input.nestedscroll.nestedScroll
+import com.clotube.desktop.ui.motion.AmbientGlassConfig
 import com.clotube.desktop.ui.motion.FluidMotionKit
+import com.clotube.desktop.ui.motion.LiquidGlassMorphContainer
+import com.clotube.desktop.ui.motion.LocalAmbientGlassConfig
 import com.clotube.desktop.ui.motion.LocalPosterTransitionState
+import com.clotube.desktop.ui.motion.LocalTabBarMinimizeState
 import com.clotube.desktop.ui.motion.PosterTransitionState
+import com.clotube.desktop.ui.motion.rememberTabBarMinimizeState
+import com.clotube.desktop.ui.motion.scrollTransitionItem
 import com.clotube.desktop.ui.theme.ClotubeStudioTokens
 import com.clotube.desktop.ui.theme.TypographicFallbackPoster
 import com.clotube.desktop.lifecycle.AppLifecycleManager
@@ -196,7 +203,7 @@ private data class PipResizeAnchor(
 )
 
 private class ActiveMoviePlayerHolder(var session: MoviePipSession? = null)
-private class PipOwnerPlayerHolder(var player: DirectMemoryVideoPlayer? = null)
+private class PipOwnerPlayerHolder(var player: VideoPlayer? = null)
 
 private const val PIP_ASPECT_RATIO = 16f / 9f
 private val PIP_DEFAULT_WIDTH = 320.dp
@@ -435,8 +442,8 @@ fun DesktopHomeScreen(
             ?: targetExpanded?.watchPartySyncController
         try {
             targetPlayer?.setMuted(true)
-            targetPlayer?.mediaPlayer?.controls()?.pause()
-            targetPlayer?.mediaPlayer?.controls()?.stop()
+            targetPlayer?.pause()
+            targetPlayer?.stop()
         } catch (_: Throwable) {}
         try {
             targetController?.stop(broadcastEnd = false)
@@ -620,9 +627,9 @@ fun DesktopHomeScreen(
                             pipPlayer.seekToTime(posMs)
                         }
                         if (isPlaying && !pipPlayer.isPlaying) {
-                            try { pipPlayer.mediaPlayer.controls().play() } catch (_: Throwable) { pipPlayer.togglePlayPause() }
+                            pipPlayer.play()
                         } else if (!isPlaying && pipPlayer.isPlaying) {
-                            try { pipPlayer.mediaPlayer.controls().pause() } catch (_: Throwable) { pipPlayer.togglePlayPause() }
+                            pipPlayer.pause()
                         }
                     }
                 }
@@ -633,7 +640,7 @@ fun DesktopHomeScreen(
                             pipPlayer.seekToTime(posMs)
                         }
                         if (!pipPlayer.isPlaying) {
-                            try { pipPlayer.mediaPlayer.controls().play() } catch (_: Throwable) { pipPlayer.togglePlayPause() }
+                            pipPlayer.play()
                         }
                     }
                 }
@@ -641,7 +648,7 @@ fun DesktopHomeScreen(
                 override fun onRemotePause(posMs: Long, seq: Long, origin: String) {
                     coroutineScope.launch(Dispatchers.Main) {
                         if (pipPlayer.isPlaying) {
-                            try { pipPlayer.mediaPlayer.controls().pause() } catch (_: Throwable) { pipPlayer.togglePlayPause() }
+                            pipPlayer.pause()
                         }
                         if (posMs > 0L && abs(pipPlayer.currentTimeMs - posMs) > 1500L) {
                             pipPlayer.seekToTime(posMs)
@@ -666,9 +673,9 @@ fun DesktopHomeScreen(
                         pipPlayer.applyTemporarySyncRate(pipPlayer.playbackSpeed)
                         pipPlayer.seekToTime(targetPosMs.coerceAtLeast(0L))
                         if (hostIsPlaying && !pipPlayer.isPlaying) {
-                            try { pipPlayer.mediaPlayer.controls().play() } catch (_: Throwable) { pipPlayer.togglePlayPause() }
+                            pipPlayer.play()
                         } else if (!hostIsPlaying && pipPlayer.isPlaying) {
-                            try { pipPlayer.mediaPlayer.controls().pause() } catch (_: Throwable) { pipPlayer.togglePlayPause() }
+                            pipPlayer.pause()
                         }
                     }
                 }
@@ -689,7 +696,7 @@ fun DesktopHomeScreen(
                             pipPlayer.seekToTime(posMs)
                         }
                         if (!pipPlayer.isPlaying) {
-                            try { pipPlayer.mediaPlayer.controls().play() } catch (_: Throwable) { pipPlayer.togglePlayPause() }
+                            pipPlayer.play()
                         }
                     }
                 }
@@ -697,7 +704,7 @@ fun DesktopHomeScreen(
                 override fun onRemotePause(posMs: Long, seq: Long, origin: String) {
                     coroutineScope.launch(Dispatchers.Main) {
                         if (pipPlayer.isPlaying) {
-                            try { pipPlayer.mediaPlayer.controls().pause() } catch (_: Throwable) { pipPlayer.togglePlayPause() }
+                            pipPlayer.pause()
                         }
                         if (posMs > 0L && abs(pipPlayer.currentTimeMs - posMs) > 1500L) {
                             pipPlayer.seekToTime(posMs)
@@ -1035,8 +1042,36 @@ fun DesktopHomeScreen(
     val isAnyPlayerActive = selectedMovieForPlayer != null || selectedSeriesForDetail != null || activeGuestWatchPartySession != null
     val hideNavigation = effectiveFullscreen
     val isSearchActive = currentSection == DesktopNavSection.DISCOVER || isSearchFieldFocused || searchQuery.isNotBlank()
+    val topBarMinimizeState = rememberTabBarMinimizeState(collapseDistanceDp = 96f)
+    topBarMinimizeState.enabled = !isAnyPlayerActive &&
+        !isSidebarOpen &&
+        !showJoinWatchPartyDialog &&
+        previewExternalResult == null
+    LaunchedEffect(currentSection, isAnyPlayerActive) {
+        topBarMinimizeState.reset()
+    }
 
-    CompositionLocalProvider(LocalPosterTransitionState provides posterTransitionState) {
+    val liveAmbientEnabled = com.clotube.desktop.ui.components.LiveAmbientBackdropState.isEnabled &&
+        com.clotube.desktop.ui.components.LiveAmbientBackdropState.currentBitmap != null
+    val liveAmbientLum = com.clotube.desktop.ui.components.LiveAmbientBackdropState.averageLuminance
+    val liveAmbientColor = com.clotube.desktop.ui.components.LiveAmbientBackdropState.averageColor
+    val ambientGlassConfig = remember(liveAmbientEnabled, liveAmbientLum, liveAmbientColor) {
+        if (liveAmbientEnabled) {
+            AmbientGlassConfig(
+                tintColor = androidx.compose.ui.graphics.lerp(ClotubeStudioTokens.CinemaCobalt, liveAmbientColor, 0.45f),
+                glassAlpha = (0.86f + liveAmbientLum * 0.08f).coerceIn(0.85f, 0.94f),
+                rimIntensity = (0.94f + liveAmbientLum * 0.30f).coerceIn(0.92f, 1.25f)
+            )
+        } else {
+            AmbientGlassConfig()
+        }
+    }
+
+    CompositionLocalProvider(
+        LocalPosterTransitionState provides posterTransitionState,
+        LocalAmbientGlassConfig provides ambientGlassConfig,
+        LocalTabBarMinimizeState provides topBarMinimizeState
+    ) {
     Box(
         modifier = modifier
             .fillMaxSize()
@@ -1127,7 +1162,8 @@ fun DesktopHomeScreen(
                         canGoForward = forwardStack.isNotEmpty(),
                         onNavigateBack = ::navigateBack,
                         onNavigateForward = ::navigateForward,
-                        onJoinWatchParty = { showJoinWatchPartyDialog = true }
+                        onJoinWatchParty = { showJoinWatchPartyDialog = true },
+                        minimizeFraction = topBarMinimizeState.fraction
                     )
                 }
             }
@@ -1136,6 +1172,7 @@ fun DesktopHomeScreen(
                 modifier = Modifier
                     .fillMaxWidth()
                     .weight(1f)
+                    .nestedScroll(topBarMinimizeState.nestedScrollConnection)
             ) {
                 val activeView: DesktopActiveView = when {
                     activeGuestWatchPartySession != null -> DesktopActiveView.GuestWatchParty(activeGuestWatchPartySession!!)
@@ -1157,12 +1194,12 @@ fun DesktopHomeScreen(
                         (scaleIn(
                             initialScale = originScale,
                             transformOrigin = originPivot,
-                            animationSpec = tween(240, easing = FluidMotionKit.CinemaDecel)
+                            animationSpec = FluidMotionKit.Smooth
                         ) + fadeIn(
-                            animationSpec = tween(140, easing = FluidMotionKit.CinemaDecel)
+                            animationSpec = tween(160, easing = FluidMotionKit.CinemaDecel)
                         )).togetherWith(
                             fadeOut(
-                                animationSpec = tween(150)
+                                animationSpec = tween(150, easing = FastOutLinearInEasing)
                             )
                         )
                     } else if (exitingToLibrary) {
@@ -1170,14 +1207,14 @@ fun DesktopHomeScreen(
                             posterTransitionState.activeSpec
                         )
                         fadeIn(
-                            animationSpec = tween(200)
+                            animationSpec = tween(220, easing = FluidMotionKit.CinemaDecel)
                         ).togetherWith(
                             scaleOut(
                                 targetScale = targetZoomScale.coerceAtLeast(0.14f),
                                 transformOrigin = originPivot,
-                                animationSpec = tween(280, easing = FluidMotionKit.CinemaDecel)
+                                animationSpec = FluidMotionKit.Smooth
                             ) + fadeOut(
-                                animationSpec = tween(180)
+                                animationSpec = tween(180, easing = FastOutLinearInEasing)
                             )
                         )
                     } else if (initialState is DesktopActiveView.Library && targetState is DesktopActiveView.Library) {
@@ -2117,7 +2154,7 @@ fun DesktopHomeScreen(
                 enter = fadeIn(animationSpec = tween(durationMillis = 220)) +
                     scaleIn(
                         initialScale = 0.88f,
-                        animationSpec = spring(dampingRatio = 0.72f, stiffness = 420f)
+                        animationSpec = FluidMotionKit.Bouncy
                     ),
                 exit = fadeOut(animationSpec = tween(durationMillis = 160)) +
                     scaleOut(
@@ -3108,7 +3145,8 @@ private fun DesktopFigmaTopBar(
     canGoForward: Boolean = false,
     onNavigateBack: () -> Unit = {},
     onNavigateForward: () -> Unit = {},
-    onJoinWatchParty: () -> Unit = {}
+    onJoinWatchParty: () -> Unit = {},
+    minimizeFraction: Float = 0f
 ) {
     var showAccountMenu by remember { mutableStateOf(false) }
     var searchPillWidthPx by remember { mutableIntStateOf(0) }
@@ -3143,6 +3181,23 @@ private fun DesktopFigmaTopBar(
         label = "TopBarSearchBorderAlpha"
     )
 
+    val safeMinimize = minimizeFraction.coerceIn(0f, 1f)
+    // Never scale or translate the top bar so popup lists and scrolling never resize it;
+    // fade in a subtle frosted glass backdrop and bottom hairline divider instead.
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(ClotubeStudioTokens.VoidCanvas.copy(alpha = 0.78f * safeMinimize))
+    ) {
+        if (safeMinimize > 0.02f) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .fillMaxWidth()
+                    .height(1.dp)
+                    .background(Color.White.copy(alpha = 0.10f * safeMinimize))
+            )
+        }
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -3303,11 +3358,13 @@ private fun DesktopFigmaTopBar(
                         onDismissRequest = { onSearchFocusChanged(false) },
                         properties = PopupProperties(focusable = false)
                     ) {
-                        Surface(
-                            shape = RoundedCornerShape(10.dp),
-                            color = ClotubeStudioTokens.ElevatedSurface,
-                            border = BorderStroke(1.dp, ClotubeStudioTokens.HairlineDivider),
-                            shadowElevation = 16.dp,
+                        LiquidGlassMorphContainer(
+                            visible = showRecentDropdown,
+                            seedSize = 28.dp,
+                            targetCornerRadius = 12.dp,
+                            transformOrigin = TransformOrigin(0.15f, 0.0f),
+                            animateOnMount = true,
+                            consumeClicksWhenVisible = false,
                             modifier = Modifier.width(dropdownWidthDp)
                         ) {
                             Column(modifier = Modifier.fillMaxWidth()) {
@@ -3520,10 +3577,13 @@ private fun DesktopFigmaTopBar(
                         onDismissRequest = { showAccountMenu = false },
                         properties = PopupProperties(focusable = true)
                     ) {
-                        Surface(
-                            shape = RoundedCornerShape(12.dp),
-                            color = ClotubeStudioTokens.ElevatedSurface,
-                            shadowElevation = 16.dp,
+                        LiquidGlassMorphContainer(
+                            visible = showAccountMenu,
+                            seedSize = 28.dp,
+                            targetCornerRadius = 14.dp,
+                            transformOrigin = TransformOrigin(0.88f, 0.0f),
+                            animateOnMount = true,
+                            consumeClicksWhenVisible = false,
                             modifier = Modifier.widthIn(min = 240.dp, max = 300.dp)
                         ) {
                             Column(modifier = Modifier.fillMaxWidth()) {
@@ -3692,6 +3752,7 @@ private fun DesktopFigmaTopBar(
                 }
             }
         }
+    }
     }
 }
 
@@ -4761,7 +4822,12 @@ private fun FigmaMoviesContent(
                     accessToken = accessToken,
                     onMovieClick = onMovieClick,
                     isScrollInProgress = listState.isScrollInProgress,
-                    modifier = Modifier.padding(top = 24.dp)
+                    modifier = Modifier
+                        .padding(top = 24.dp)
+                        .scrollTransitionItem(
+                            listState = listState,
+                            itemKey = "movies_row_${columns}_${rowItems.joinToString(",") { it.id }}"
+                        )
                 )
             }
         }
@@ -5218,8 +5284,11 @@ private fun FigmaSeriesContent(
 
         // Responsive Auto-Fit Series Grid (Borderless 2:3 Posters)
         itemsIndexed(seriesRows, key = { rowIndex, row -> "${columns}_${rowIndex}_${row.joinToString(",") { it.id }}" }) { rowIndex, rowItems ->
+            val rowKey = "${columns}_${rowIndex}_${rowItems.joinToString(",") { it.id }}"
             Row(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .scrollTransitionItem(listState = listState, itemKey = rowKey),
                 horizontalArrangement = Arrangement.spacedBy(spacing)
             ) {
                 for (i in 0 until columns) {
@@ -5550,18 +5619,12 @@ fun MediaCardContextMenuBox(
                         launch {
                             offsetYAnim.animateTo(
                                 targetValue = 0f,
-                                animationSpec = spring(
-                                    dampingRatio = 0.78f,
-                                    stiffness = 460f
-                                )
+                                animationSpec = FluidMotionKit.LiquidHeightSpring
                             )
                         }
                         scaleAnim.animateTo(
                             targetValue = 1f,
-                            animationSpec = spring(
-                                dampingRatio = 0.76f,
-                                stiffness = 480f
-                            )
+                            animationSpec = FluidMotionKit.LiquidWidthSpring
                         )
                     } else {
                         launch {
@@ -5585,9 +5648,9 @@ fun MediaCardContextMenuBox(
                 }
 
                 Surface(
-                    shape = RoundedCornerShape(10.dp),
-                    color = Color(0xFF0F141F),
-                    border = BorderStroke(1.dp, Color(0xFF263248)),
+                    shape = RoundedCornerShape(12.dp),
+                    color = Color(0xEC0C1019),
+                    border = BorderStroke(1.dp, Color(0x2BFFFFFF)),
                     shadowElevation = 18.dp,
                     modifier = Modifier
                         .width(208.dp)
@@ -6219,7 +6282,6 @@ private fun FigmaRecentsContent(
                             isClearing = true
                             coroutineScope.launch {
                                 DesktopWatchHistoryManager.clearAllHistory(userEmail)
-                                DesktopWatchHistorySync.pushLocalHistory(userEmail, accessToken, force = true)
                                 onHistoryChanged()
                                 isClearing = false
                             }

@@ -40,12 +40,18 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.clotube.desktop.data.DesktopAppSettings
 import com.clotube.desktop.data.DesktopContinueWatchingSnapshotStore
 import com.clotube.desktop.data.DesktopProfileManager
 import com.clotube.desktop.image.ArtworkProvenance
 import com.clotube.desktop.image.DesktopCanonicalImageCache
+import com.clotube.desktop.media.LibMpvLoader
+import com.clotube.desktop.media.MpvWarmupManager
+import com.clotube.desktop.media.VideoEngineType
 import com.clotube.desktop.media.VlcWarmupManager
 import com.clotube.desktop.ui.components.ClotubeGlyphIcon
+import com.clotube.desktop.ui.components.PacedLoadingSpinner
+import com.clotube.desktop.ui.motion.FluidMotionKit
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -168,7 +174,7 @@ fun DesktopBootScreen(
         }
         iconScale.animateTo(
             targetValue = 1.0f,
-            animationSpec = tween(550, easing = CubicBezierEasing(0.16f, 1f, 0.3f, 1f))
+            animationSpec = FluidMotionKit.SilkSpring
         )
 
         // Phase 3: Anamorphic Light Streak & Cinematic Typography Tracking
@@ -184,15 +190,25 @@ fun DesktopBootScreen(
         // Phase 4: Hold cinema lockup
         delay(550L)
 
-        // Phase 5: Keep spinner visible until every VLC plugin, DLL, and engine check is verified
-        if (VlcWarmupManager.needsFirstBootSetup()) {
+        // Phase 5: Keep spinner visible until active engine binaries and checks are verified
+        val useMpvWarmup = DesktopAppSettings.state.videoEngine == VideoEngineType.LIBMPV && LibMpvLoader.isAvailable()
+        val needsSetup = if (useMpvWarmup) {
+            MpvWarmupManager.needsFirstBootSetup()
+        } else {
+            VlcWarmupManager.needsFirstBootSetup()
+        }
+        if (needsSetup) {
             showFirstBootSetup = true
             val shownAt = System.currentTimeMillis()
 
             // Yield so the spinner renders on screen before starting the warm-up & engine probe
             delay(150L)
 
-            VlcWarmupManager.ensureWarmedUpAndVerified()
+            if (useMpvWarmup) {
+                MpvWarmupManager.ensureWarmedUpAndVerified()
+            } else {
+                VlcWarmupManager.ensureWarmedUpAndVerified()
+            }
 
             // Hold slightly after verification finishes so the transition feels smooth and complete
             val elapsed = System.currentTimeMillis() - shownAt
@@ -261,7 +277,8 @@ fun DesktopBootScreen(
 
             Box(
                 modifier = Modifier
-                    .size(width = (240 * streakWidth.value).dp, height = 1.5.dp)
+                    .size(width = 240.dp, height = 1.5.dp)
+                    .graphicsLayer { scaleX = streakWidth.value.coerceIn(0f, 1f) }
                     .background(
                         Brush.horizontalGradient(
                             colors = listOf(
@@ -312,11 +329,10 @@ fun DesktopBootScreen(
                     horizontalAlignment = Alignment.CenterHorizontally,
                     modifier = Modifier.padding(top = 32.dp)
                 ) {
-                    CircularProgressIndicator(
+                    PacedLoadingSpinner(
                         color = Color(0xFF00E5FF),
-                        trackColor = Color(0xFF00E5FF).copy(alpha = 0.16f),
                         strokeWidth = 3.dp,
-                        modifier = Modifier.size(30.dp)
+                        size = 30.dp
                     )
 
                     Spacer(modifier = Modifier.height(14.dp))

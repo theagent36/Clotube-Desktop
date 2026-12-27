@@ -57,9 +57,13 @@ import androidx.compose.ui.input.pointer.PointerIcon
 import androidx.compose.ui.input.pointer.pointerHoverIcon
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.clotube.desktop.ui.components.PacedLoadingSpinner
+import com.clotube.desktop.ui.motion.FluidMotionKit
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
 import com.clotube.desktop.data.DesktopAppSettings
+import com.clotube.desktop.data.DesktopWatchHistorySync
+import com.clotube.desktop.media.VideoEngineType
 import com.clotube.desktop.ui.theme.ClotubeStudioTokens
 import com.clotube.desktop.update.DesktopUpdateManager
 import kotlinx.coroutines.Job
@@ -389,6 +393,7 @@ fun DesktopSettingsScreen(
                                 checked = settings.autoSyncHistory,
                                 onCheckedChange = {
                                     DesktopAppSettings.update { copy(autoSyncHistory = it) }
+                                    DesktopWatchHistorySync.onAutoSyncToggled(it)
                                     showToast(if (it) "Cloud history sync enabled" else "Cloud history sync paused")
                                 }
                             )
@@ -496,6 +501,33 @@ fun DesktopSettingsScreen(
                                             5000 -> "5.0s (Smooth)"
                                             else -> "${ms}ms"
                                         }
+                                    }
+                                )
+                            }
+                            HorizontalDivider(color = ClotubeStudioTokens.HairlineDivider, modifier = Modifier.padding(vertical = 12.dp))
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f).padding(end = 16.dp)) {
+                                    Text("Video Engine", color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                                    Text(
+                                        "Takes effect on next playback. libmpv uses GPU HDR10 tone-mapping (OpenGL) with automatic software fallback; falls back to LibVLC if libmpv-2.dll is absent.",
+                                        color = Color(0xFF94A3B8),
+                                        fontSize = 11.sp
+                                    )
+                                }
+                                StudioSegmentedControl(
+                                    items = listOf(VideoEngineType.LIBVLC, VideoEngineType.LIBMPV),
+                                    selectedItem = settings.videoEngine,
+                                    onItemSelected = { engine ->
+                                        DesktopAppSettings.update { copy(videoEngine = engine) }
+                                        val label = if (engine == VideoEngineType.LIBMPV) "libmpv (Preview)" else "LibVLC"
+                                        showToast("Video engine set to $label")
+                                    },
+                                    labelProvider = { engine ->
+                                        if (engine == VideoEngineType.LIBMPV) "libmpv (Preview)" else "LibVLC"
                                     }
                                 )
                             }
@@ -837,10 +869,10 @@ fun DesktopSettingsScreen(
             visible = toastMessage != null,
             enter = slideInVertically(
                 initialOffsetY = { it + 24 },
-                animationSpec = spring(dampingRatio = 0.78f, stiffness = 400f)
-            ) + fadeIn(animationSpec = tween(200)) + scaleIn(
+                animationSpec = tween(durationMillis = 280, easing = FluidMotionKit.CinemaDecel)
+            ) + fadeIn(animationSpec = tween(200, easing = FluidMotionKit.CinemaDecel)) + scaleIn(
                 initialScale = 0.92f,
-                animationSpec = spring(dampingRatio = 0.78f, stiffness = 400f)
+                animationSpec = FluidMotionKit.SilkSpring
             ),
             exit = slideOutVertically(
                 targetOffsetY = { it + 24 },
@@ -1211,10 +1243,10 @@ fun SoftwareUpdateSettingsCard() {
                     modifier = Modifier.pointerHoverIcon(if (!isChecking) PointerIcon.Hand else PointerIcon.Default)
                 ) {
                     if (isChecking) {
-                        CircularProgressIndicator(
+                        PacedLoadingSpinner(
                             color = Color(0xFF60A5FA),
                             strokeWidth = 2.dp,
-                            modifier = Modifier.size(14.dp)
+                            size = 14.dp
                         )
                         Spacer(
                             modifier = Modifier.width(8.dp)

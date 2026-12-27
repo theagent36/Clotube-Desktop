@@ -33,6 +33,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.clotube.desktop.ui.components.ClotubeGlyphIcon
+import com.clotube.desktop.ui.motion.FluidMotionKit
 import com.clotube.desktop.ui.theme.*
 
 enum class NavDestination(val label: String, val icon: ImageVector, val activeIcon: ImageVector) {
@@ -52,7 +53,7 @@ fun Sidebar(
     var isCollapsed by remember { mutableStateOf(false) }
     val sidebarWidth by animateDpAsState(
         targetValue = if (isCollapsed) 76.dp else 224.dp,
-        animationSpec = tween(durationMillis = 220),
+        animationSpec = FluidMotionKit.SmoothDp,
         label = "SidebarWidth"
     )
 

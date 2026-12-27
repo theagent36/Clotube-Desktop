@@ -35,6 +35,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.clotube.desktop.data.PauseScreenMetadata
 import com.clotube.desktop.ui.motion.FluidMotionKit
+import com.clotube.desktop.ui.motion.PhasedRevealRow
 import java.util.Locale
 
 @Composable
@@ -90,37 +91,41 @@ fun DesktopPauseOverlay(
                     fallbackUrl = metadata.fallbackLogoUrl,
                     accessToken = accessToken
                 )
-                if (logoBitmap != null) {
-                    Image(
-                        bitmap = logoBitmap,
-                        contentDescription = metadata.title,
-                        contentScale = ContentScale.Fit,
-                        alignment = Alignment.CenterStart,
-                        modifier = Modifier
-                            .widthIn(max = if (isCompact) 300.dp else 500.dp)
-                            .heightIn(max = if (isCompact) 74.dp else 130.dp)
-                    )
-                } else {
-                    Text(
-                        text = metadata.title.uppercase(Locale.US),
-                        color = Color.White,
-                        fontSize = if (isCompact) 30.sp else 54.sp,
-                        fontWeight = FontWeight.Black,
-                        letterSpacing = 2.sp,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis
-                    )
+                PhasedRevealRow(visible = visible, phaseIndex = 0) {
+                    if (logoBitmap != null) {
+                        Image(
+                            bitmap = logoBitmap,
+                            contentDescription = metadata.title,
+                            contentScale = ContentScale.Fit,
+                            alignment = Alignment.CenterStart,
+                            modifier = Modifier
+                                .widthIn(max = if (isCompact) 300.dp else 500.dp)
+                                .heightIn(max = if (isCompact) 74.dp else 130.dp)
+                        )
+                    } else {
+                        Text(
+                            text = metadata.title.uppercase(Locale.US),
+                            color = Color.White,
+                            fontSize = if (isCompact) 30.sp else 54.sp,
+                            fontWeight = FontWeight.Black,
+                            letterSpacing = 2.sp,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
                 }
 
                 if (metadata.isSeries && metadata.episodeTitle.isNotBlank()) {
-                    Text(
-                        text = metadata.episodeTitle,
-                        color = Color.White,
-                        fontSize = if (isCompact) 19.sp else 28.sp,
-                        fontWeight = FontWeight.Bold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
+                    PhasedRevealRow(visible = visible, phaseIndex = 1) {
+                        Text(
+                            text = metadata.episodeTitle,
+                            color = Color.White,
+                            fontSize = if (isCompact) 19.sp else 28.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
                 }
 
                 val metaFontSize = if (isCompact) 13.sp else 16.sp
@@ -189,32 +194,36 @@ fun DesktopPauseOverlay(
                 }
 
                 if (metadataSegments.isNotEmpty()) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(if (isCompact) 8.dp else 10.dp)
-                    ) {
-                        metadataSegments.forEachIndexed { index, renderSegment ->
-                            if (index > 0) {
-                                Text(
-                                    text = "•",
-                                    color = Color(0xFF64748B),
-                                    fontSize = metaFontSize
-                                )
+                    PhasedRevealRow(visible = visible, phaseIndex = 2) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(if (isCompact) 8.dp else 10.dp)
+                        ) {
+                            metadataSegments.forEachIndexed { index, renderSegment ->
+                                if (index > 0) {
+                                    Text(
+                                        text = "•",
+                                        color = Color(0xFF64748B),
+                                        fontSize = metaFontSize
+                                    )
+                                }
+                                renderSegment()
                             }
-                            renderSegment()
                         }
                     }
                 }
 
                 if (metadata.synopsis.isNotBlank()) {
-                    Text(
-                        text = metadata.synopsis,
-                        color = Color(0xFFCBD5E1),
-                        fontSize = if (isCompact) 13.5.sp else 17.sp,
-                        lineHeight = if (isCompact) 19.sp else 25.sp,
-                        maxLines = if (isCompact) 3 else 4,
-                        overflow = TextOverflow.Ellipsis
-                    )
+                    PhasedRevealRow(visible = visible, phaseIndex = 3) {
+                        Text(
+                            text = metadata.synopsis,
+                            color = Color(0xFFCBD5E1),
+                            fontSize = if (isCompact) 13.5.sp else 17.sp,
+                            lineHeight = if (isCompact) 19.sp else 25.sp,
+                            maxLines = if (isCompact) 3 else 4,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
                 }
             }
         }
