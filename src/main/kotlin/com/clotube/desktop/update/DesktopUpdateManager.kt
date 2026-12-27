@@ -25,7 +25,7 @@ object DesktopUpdateManager {
         "https://api.github.com/repos/theagent36/Clotube-Desktop/releases/latest"
 
     // Fallback version used only when running via `.\gradlew.bat run` (where jpackage.app-version is null)
-    private const val DEV_FALLBACK_VERSION = "2.3.1"
+    private const val DEV_FALLBACK_VERSION = "2.4.0"
 
     private const val MAX_DOWNLOAD_ATTEMPTS = 5
     private const val CONNECT_TIMEOUT_SEC = 30L
@@ -72,22 +72,24 @@ object DesktopUpdateManager {
     }
 
     private fun getEmbeddedLatestRelease(version: String): CachedReleaseNoteEntry {
-        val targetVersion = if (version.isBlank() || version in listOf("2.0.9", "2.1.1", "2.1.2", "2.1.3", "2.1.4", "2.1.5", "2.1.6", "2.1.7", "2.1.8", "2.2.0", "2.2.1", "2.2.2", "2.2.3", "2.3.0", "2.3.1")) "2.3.1" else version
-        val title = if (targetVersion == "2.3.1") {
-            "Minor Bug Fixes & UI Improvements"
+        val targetVersion = if (version.isBlank() || version in listOf("2.0.9", "2.1.1", "2.1.2", "2.1.3", "2.1.4", "2.1.5", "2.1.6", "2.1.7", "2.1.8", "2.2.0", "2.2.1", "2.2.2", "2.2.3", "2.3.0", "2.3.1", "2.4.0")) "2.4.0" else version
+        val title = if (targetVersion == "2.4.0") {
+            "libmpv Preview, GPU HDR10, Liquid Glass & Watch History V3"
         } else {
             "What's New in Clotube v$targetVersion"
         }
 
         val body = """
-### Bug Fixes & UI Improvements
-- **Minor Bug Fixes:** General stability and reliability improvements across playback, syncing, and in-app workflows.
-- **UI Improvements:** Visual refinements, cleaner layout alignment, and smoother popup and dialog styling.
+### Highlights
+- **New `libmpv` Playback Engine (Preview):** Selectable Video Engine toggle under **Settings → Playback Engine** with GPU HDR10 tone-mapping (`bt.2390`), fast in-RAM rewinds, and automatic fallback to LibVLC.
+- **Unified Player Menu & Playback Stats:** Consolidated player gear menu, hover-reveal volume control, and frosted live playback stats panel.
+- **Liquid Glass Motion System:** App-wide smooth droplet morph transitions, spring animations, and ambient glass styling.
+- **Watch History V3 (`lww_v3`):** Single gzipped conflict-free cloud ledger with automatic lossless migration from V2.
         """.trimIndent()
 
         return CachedReleaseNoteEntry(
             version = targetVersion,
-            tagName = if (targetVersion == "2.3.1") "v2.3.1" else "v$targetVersion",
+            tagName = if (targetVersion == "2.4.0") "v2.4.0" else "v$targetVersion",
             title = title,
             body = body
         )
