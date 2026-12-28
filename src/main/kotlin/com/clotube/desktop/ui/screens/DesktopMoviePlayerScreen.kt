@@ -3,6 +3,7 @@ package com.clotube.desktop.ui.screens
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.Crossfade
 import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.CubicBezierEasing
@@ -62,8 +63,10 @@ import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
 import com.clotube.desktop.ui.motion.FluidMotionKit
 import com.clotube.desktop.ui.motion.LiquidGlassPill
+import com.clotube.desktop.ui.motion.LocalAmbientGlassConfig
 import com.clotube.desktop.ui.motion.NumericRollingText
 import com.clotube.desktop.ui.motion.rememberKeyframeBadgeState
+import com.clotube.desktop.ui.motion.scrollTransitionItem
 import com.clotube.desktop.ui.motion.symbolBounce
 import androidx.compose.ui.input.key.*
 import androidx.compose.ui.input.pointer.PointerEventType
@@ -88,7 +91,9 @@ import com.clotube.desktop.ui.components.SubtitleScaleOsdBadge
 import com.clotube.desktop.ui.components.VideoPlaybackStatsContent
 import com.clotube.desktop.ui.components.WatchPartyCallbackBridge
 import com.clotube.desktop.ui.components.WatchPartyPipSnapshot
+import com.clotube.desktop.ui.components.WatchPartyViewerNotificationOverlay
 import com.clotube.desktop.ui.components.onCtrlScrollSubtitleScale
+import com.clotube.desktop.ui.components.rememberWatchPartyViewerNotificationState
 import com.clotube.desktop.ui.theme.ClotubeStudioTokens
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontFamily
@@ -99,6 +104,8 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.zIndex
+import com.clotube.desktop.auth.DesktopAuthManager
 import com.clotube.desktop.data.DesktopAppSettings
 import com.clotube.desktop.data.DesktopOnlineMetadataResolver
 import com.clotube.desktop.data.DesktopSequenceManager
@@ -155,6 +162,8 @@ import kotlin.math.abs
 import kotlin.math.min
 import kotlin.math.roundToInt
 
+private class MovieReuseRef(var player: VideoPlayer? = null)
+
 private val SharedInvisibleCursor: Cursor by lazy {
     val transparentImg = BufferedImage(1, 1, BufferedImage.TYPE_INT_ARGB)
     Toolkit.getDefaultToolkit().createCustomCursor(transparentImg, Point(0, 0), "invisibleCursor")
@@ -205,6 +214,7 @@ fun DesktopMoviePlayerScreen(
     initialMovie: DesktopMovieItem,
     allMovies: List<DesktopMovieItem> = emptyList(),
     userEmail: String = "",
+    viewerName: String = "",
     accessToken: String = "",
     initialSeekMs: Long = 0L,
     isFullscreen: Boolean = false,
@@ -238,6 +248,16 @@ fun DesktopMoviePlayerScreen(
     val latestOnWatchPartyEndedByHost by rememberUpdatedState(onWatchPartyEndedByHost)
     var currentPlayingMovie by remember(initialMovie.id) { mutableStateOf(initialMovie) }
     val isGuestMode = isGuestWatchParty && guestStreamUrl.isNotBlank()
+    val localViewerName = remember(viewerName, userEmail) {
+        val savedAuth = if (viewerName.isBlank()) DesktopAuthManager.getSavedAuthState() else null
+        WatchPartySyncController.sanitizeViewerName(
+            viewerName
+                .ifBlank { savedAuth?.userName.orEmpty() }
+                .ifBlank { userEmail.substringBefore('@') }
+                .ifBlank { savedAuth?.userEmail?.substringBefore('@').orEmpty() }
+        )
+    }
+    val viewerNotificationState = rememberWatchPartyViewerNotificationState(currentPlayingMovie.id)
     var guestMeta by remember(guestStreamUrl) {
         mutableStateOf(reusedWatchPartyMeta ?: WatchPartyMediaMetadata())
     }
@@ -379,8 +399,14 @@ fun DesktopMoviePlayerScreen(
             DesktopWatchHistoryManager.hasSavedWatchProgress(userEmail, movieId)
     }
 
-    val isReusingValidPlayer = reusedPlayer != null &&
-        (reusedPlayer.boundMediaId.isEmpty() || reusedPlayer.boundMediaId == currentPlayingMovie.id)
+    val isScreenExiting = remember { AtomicBoolean(false) }
+    val movieReuseRef = remember(currentPlayingMovie.id) {
+        val candidate = reusedPlayer?.takeIf {
+            it.boundMediaId.isEmpty() || it.boundMediaId == currentPlayingMovie.id
+        }
+        MovieReuseRef(candidate)
+    }
+    val isReusingValidPlayer = movieReuseRef.player != null
     val needsDriveHistorySync = !isGuestMode && !isReusingValidPlayer && movieRequiresDriveSync(currentPlayingMovie.id)
     var isDriveTimestampLoaded by remember(currentPlayingMovie.id) {
         mutableStateOf(isGuestMode || isReusingValidPlayer || !needsDriveHistorySync)
@@ -398,7 +424,10 @@ fun DesktopMoviePlayerScreen(
         )
     }
 
-    LaunchedEffect(currentPlayingMovie.id, userEmail, reusedPlayer, isGuestMode) {
+    var handedOffToPip by remember(currentPlayingMovie.id) { mutableStateOf(false) }
+
+    LaunchedEffect(currentPlayingMovie.id, userEmail, isGuestMode) {
+        if (isScreenExiting.get() || handedOffToPip) return@LaunchedEffect
         val targetMovieId = currentPlayingMovie.id
         if (isGuestMode) {
             resolvedInitialSeekMs = initialSeekMs.coerceAtLeast(0L)
@@ -410,7 +439,7 @@ fun DesktopMoviePlayerScreen(
             isDriveTimestampLoaded = true
             return@LaunchedEffect
         }
-        if (reusedPlayer != null && (reusedPlayer.boundMediaId.isEmpty() || reusedPlayer.boundMediaId == targetMovieId)) {
+        if (movieReuseRef.player != null) {
             isDriveTimestampLoaded = true
             return@LaunchedEffect
         }
@@ -463,7 +492,7 @@ fun DesktopMoviePlayerScreen(
             finalPos to finalDur
         }
 
-        if (currentPlayingMovie.id == targetMovieId) {
+        if (!isScreenExiting.get() && !handedOffToPip && currentPlayingMovie.id == targetMovieId) {
             resolvedInitialSeekMs = targetSeek
             resolvedInitialDurationMs = targetDur
             isDriveTimestampLoaded = true
@@ -479,9 +508,8 @@ fun DesktopMoviePlayerScreen(
 
     var hasCompletedEntryTransition by remember { mutableStateOf(false) }
     var player by remember(currentPlayingMovie.id, activeStreamUrl, cinemaColor) {
-        mutableStateOf<VideoPlayer?>(if (isReusingValidPlayer) reusedPlayer else null)
+        mutableStateOf<VideoPlayer?>(movieReuseRef.player)
     }
-    var handedOffToPip by remember(currentPlayingMovie.id) { mutableStateOf(false) }
 
     // Watch Together session state (preserved cleanly across fullscreen toggles).
     val uiScope = rememberCoroutineScope()
@@ -583,6 +611,7 @@ fun DesktopMoviePlayerScreen(
             watchPartyGuestCount = 0
             watchPartyStatusText = ""
             watchPartyErrorText = ""
+            viewerNotificationState.clear()
             latestOnWatchPartyStateForPip?.invoke(WatchPartyPipSnapshot())
             // Always restore user's normal playback speed on Watch Party stop/teardown.
             try { p?.applyTemporarySyncRate(p.playbackSpeed) } catch (_: Throwable) {}
@@ -698,6 +727,18 @@ fun DesktopMoviePlayerScreen(
                 }
             }
 
+            override fun onViewerJoined(viewerName: String, peerId: String) {
+                uiScope.launch(Dispatchers.Main) {
+                    viewerNotificationState.enqueue(viewerName = viewerName, isJoin = true)
+                }
+            }
+
+            override fun onViewerLeft(viewerName: String, peerId: String) {
+                uiScope.launch(Dispatchers.Main) {
+                    viewerNotificationState.enqueue(viewerName = viewerName, isJoin = false)
+                }
+            }
+
             override fun onDisconnected(reason: String) {
                 uiScope.launch(Dispatchers.Main) {
                     if (isGuestMode) {
@@ -787,7 +828,8 @@ fun DesktopMoviePlayerScreen(
                             bindAddress = session.bindAddress,
                             sessionToken = session.sessionToken,
                             port = 0,
-                            initialMetadata = buildHostSharedMetadata()
+                            initialMetadata = buildHostSharedMetadata(),
+                            hostViewerName = localViewerName
                         )
                         if (endpoint == null) {
                             controller.stop()
@@ -923,7 +965,8 @@ fun DesktopMoviePlayerScreen(
                 hostAddress = parsed.first,
                 port = parsed.second,
                 sessionToken = guestSessionToken,
-                syncPath = parsed.third
+                syncPath = parsed.third,
+                viewerName = localViewerName
             )
         }
         if (isActive) {
@@ -934,9 +977,12 @@ fun DesktopMoviePlayerScreen(
         }
     }
 
-    LaunchedEffect(currentPlayingMovie.id, activeStreamUrl, isDriveTimestampLoaded, cinemaColor, reusedPlayer, isGuestMode) {
-        if (reusedPlayer != null && (reusedPlayer.boundMediaId.isEmpty() || reusedPlayer.boundMediaId == currentPlayingMovie.id)) {
-            player = reusedPlayer
+    LaunchedEffect(currentPlayingMovie.id, activeStreamUrl, isDriveTimestampLoaded, cinemaColor, isGuestMode) {
+        if (isScreenExiting.get() || handedOffToPip) return@LaunchedEffect
+        val reuseCandidate = movieReuseRef.player
+        if (reuseCandidate != null && (reuseCandidate.boundMediaId.isEmpty() || reuseCandidate.boundMediaId == currentPlayingMovie.id)) {
+            player = reuseCandidate
+            movieReuseRef.player = null
             isDriveTimestampLoaded = true
             hasCompletedEntryTransition = true
             return@LaunchedEffect
@@ -945,23 +991,29 @@ fun DesktopMoviePlayerScreen(
         if (!isGuestMode && activeStreamUrl.isBlank() && accessToken.isBlank()) return@LaunchedEffect
         if (player != null) return@LaunchedEffect
         delay(if (!hasCompletedEntryTransition) 280L else 50L)
-        if (!isActive) return@LaunchedEffect
+        if (!isActive || isScreenExiting.get() || handedOffToPip || player != null) return@LaunchedEffect
         hasCompletedEntryTransition = true
         val resolvedStreamUrl = when {
             isGuestMode -> guestStreamUrl
             activeStreamUrl.isNotBlank() -> activeStreamUrl
             else -> {
                 val p = withContext(Dispatchers.IO) { LocalStreamServer.start() }
-                if (!isActive) return@LaunchedEffect
+                if (!isActive || isScreenExiting.get() || handedOffToPip) return@LaunchedEffect
                 if (p > 0) "http://127.0.0.1:$p/stream?id=${currentPlayingMovie.id}&token=$accessToken" else ""
             }
         }
         if (resolvedStreamUrl.isBlank()) return@LaunchedEffect
-        player = VideoPlayerFactory.create(
+        val created = VideoPlayerFactory.create(
             mediaUrl = resolvedStreamUrl,
             initialSeekMs = resolvedInitialSeekMs,
             boundMediaId = currentPlayingMovie.id
         )
+        // Guard against exit/PiP occurring while blocking native player initialization was in flight.
+        if (!isActive || isScreenExiting.get() || handedOffToPip || player != null) {
+            created.release()
+            return@LaunchedEffect
+        }
+        player = created
     }
 
     val activePlayer = player
@@ -1229,13 +1281,16 @@ fun DesktopMoviePlayerScreen(
         }
     }
 
-    // Ensure Guest sync controller or Host session stops on true screen exit (unless handed off to PiP).
-    DisposableEffect(currentPlayingMovie.id) {
+    // Ensure Guest sync controller or Host session stops and no player survives true screen exit (unless handed off to PiP).
+    val latestHandedOffToPip by rememberUpdatedState(handedOffToPip)
+    DisposableEffect(Unit) {
         onDispose {
+            isScreenExiting.set(true)
             val activeP = latestPlayerForSync
             val ownedByPip = activeP != null && latestIsPlayerOwnedByPip(activeP)
-            if (!handedOffToPip && !ownedByPip) {
+            if (!latestHandedOffToPip && !ownedByPip) {
                 latestStopMovieWatchParty(false)
+                activeP?.release()
             }
         }
     }
@@ -1457,10 +1512,12 @@ fun DesktopMoviePlayerScreen(
                                 onToggleFullscreen()
                                 true
                             } else {
+                                isScreenExiting.set(true)
                                 saveMovieProgress()
                                 stopMovieWatchParty(false)
                                 latestOnActivePlayerChanged?.invoke(currentMediaItem, null)
                                 p.release()
+                                player = null
                                 onBack()
                                 true
                             }
@@ -1473,6 +1530,7 @@ fun DesktopMoviePlayerScreen(
                             onToggleFullscreen()
                             true
                         } else {
+                            isScreenExiting.set(true)
                             stopMovieWatchParty(false)
                             latestOnActivePlayerChanged?.invoke(currentMediaItem, null)
                             onBack()
@@ -1911,6 +1969,26 @@ fun DesktopMoviePlayerScreen(
                         )
                     }
                 }
+
+                if (!isMovieInitialOverlayActive) {
+                    val fullscreenTopRightDarkScrim = when {
+                        showPauseOverlay -> 0.53f
+                        controlsVisible || isScrubbing || showSettingsMenu -> 0.62f
+                        else -> 0f
+                    }
+                    WatchPartyViewerNotificationOverlay(
+                        state = viewerNotificationState,
+                        player = activePlayer,
+                        viewportSize = videoViewportSize,
+                        darkScrimAlpha = fullscreenTopRightDarkScrim,
+                        topPadding = 29.dp,
+                        endPadding = 24.dp,
+                        fontSize = 15.sp,
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .zIndex(12f)
+                    )
+                }
             }
         } else {
             // ========================================================
@@ -1940,6 +2018,7 @@ fun DesktopMoviePlayerScreen(
                                 interactionSource = backInteraction,
                                 indication = null,
                                 onClick = {
+                                    isScreenExiting.set(true)
                                     saveMovieProgress()
                                     stopMovieWatchParty(false)
                                     latestOnActivePlayerChanged?.invoke(currentMediaItem, null)
@@ -2417,6 +2496,22 @@ fun DesktopMoviePlayerScreen(
                                         }
                                     }
                                 }
+
+                                if (!isMovieInitialOverlayActive) {
+                                    val windowedTopRightDarkScrim = if (showPauseOverlay) 0.53f else 0f
+                                    WatchPartyViewerNotificationOverlay(
+                                        state = viewerNotificationState,
+                                        player = activePlayer,
+                                        viewportSize = videoViewportSize,
+                                        darkScrimAlpha = windowedTopRightDarkScrim,
+                                        topPadding = 14.dp,
+                                        endPadding = 16.dp,
+                                        fontSize = 13.sp,
+                                        modifier = Modifier
+                                            .align(Alignment.TopEnd)
+                                            .zIndex(12f)
+                                    )
+                                }
                             }
                             }
                         }
@@ -2633,238 +2728,329 @@ fun DesktopMoviePlayerScreen(
                         }
                     }
 
-                    // RIGHT COLUMN: "Movies in the Drive" Playlist (Host/solo) or reserved empty chat slot (Guest)
+                    // RIGHT COLUMN: "Movies in the Drive" Liquid Glass Rail (Host/solo) or reserved empty chat slot (Guest)
                     if (isGuestMode) {
                         Box(
                             modifier = Modifier
                                 .weight(0.32f)
                                 .fillMaxHeight()
                         )
-                    } else Column(
-                        modifier = Modifier
-                            .weight(0.32f)
-                            .fillMaxHeight()
-                    ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(
-                                text = "Movies in the Drive",
-                                color = Color.White,
-                                fontSize = 16.sp,
-                                fontWeight = FontWeight.Bold
-                            )
-                            Text(
-                                text = "${allMovies.size} titles",
-                                color = ClotubeStudioTokens.TextMuted,
-                                fontSize = 12.sp,
-                                style = ClotubeStudioTokens.TabularNumericStyle
+                    } else {
+                        val railDividerBrush = remember {
+                            Brush.horizontalGradient(
+                                colors = listOf(Color.Transparent, Color(0x28FFFFFF), Color.Transparent)
                             )
                         }
 
-                        Spacer(modifier = Modifier.height(14.dp))
-
-                        // Scrollable Movie List
-                        val playlistListState = rememberLazyListState()
-                        LazyColumn(
-                            state = playlistListState,
-                            verticalArrangement = Arrangement.spacedBy(10.dp),
-                            modifier = Modifier.fillMaxSize()
+                        Box(
+                            modifier = Modifier
+                                .weight(0.32f)
+                                .fillMaxHeight()
                         ) {
-                            items(
-                                items = allMovies,
-                                key = { it.id },
-                                contentType = { "playlist_movie_row" }
-                            ) { movie ->
-                                val isSelected = movie.id == currentPlayingMovie.id
-                                val interactionSource = remember { MutableInteractionSource() }
-                                val isHovered by interactionSource.collectIsHoveredAsState()
-
-                                val watchlistStatus = if (isGuestMode) null else remember(movie.id, movie.title, userEmail, watchlistRevision) {
-                                    DesktopWatchlistManager.getStatusForMedia(userEmail, movie.title, movie.id)
-                                }
-                                val isHistoryWatched = if (isGuestMode) false else remember(movie.id, userEmail, historyRevision) {
-                                    DesktopWatchHistoryManager.isEpisodeWatched(userEmail, movie.id)
-                                }
-                                val isExplicitlyRemoved = if (isGuestMode) true else remember(movie.id, movie.title, userEmail, watchlistRevision) {
-                                    DesktopWatchlistManager.isExplicitlyRemovedFromWatchlist(userEmail, movie.title, movie.id)
-                                }
-                                val isMovieWatched = watchlistStatus == WatchlistStatus.WATCHED ||
-                                    (watchlistStatus == null && !isExplicitlyRemoved && isHistoryWatched)
-
-                                val mediaItem = remember(movie.id, movie.title, movie.thumbnailUrl) {
-                                    DesktopMediaItem(
-                                        id = movie.id,
-                                        title = movie.title,
-                                        thumbnailUrl = movie.thumbnailUrl,
-                                        isSeries = false
-                                    )
-                                }
-
-                                MediaCardContextMenuBox(
-                                    item = mediaItem,
-                                    userEmail = userEmail,
-                                    accessToken = accessToken
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .padding(horizontal = 14.dp, vertical = 16.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 4.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
                                 ) {
-                                    Surface(
-                                        shape = RoundedCornerShape(10.dp),
-                                        color = when {
-                                            isSelected -> Color(0xFF131C2E)
-                                            isHovered -> ClotubeStudioTokens.ElevatedHover
-                                            else -> ClotubeStudioTokens.ElevatedSurface
-                                        },
+                                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                        Text(
+                                            text = "UP NEXT",
+                                            color = ClotubeStudioTokens.SoftIce,
+                                            fontSize = 10.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            letterSpacing = 1.4.sp
+                                        )
+                                        Text(
+                                            text = "Movies in the Drive",
+                                            color = Color.White,
+                                            fontSize = 16.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            letterSpacing = (-0.2).sp
+                                        )
+                                    }
+                                    Box(
                                         modifier = Modifier
-                                            .fillMaxWidth()
-                                            .clickable(
-                                                interactionSource = interactionSource,
-                                                indication = null
-                                            ) {
-                                                if (movie.id != currentPlayingMovie.id) {
-                                                    saveMovieProgress()
-                                                    activePlayer?.release()
-                                                    player = null
-                                                    currentPlayingMovie = movie
-                                                }
-                                            }
-                                            .pointerHoverIcon(PointerIcon.Hand)
+                                            .clip(RoundedCornerShape(999.dp))
+                                            .background(Color(0x17FFFFFF))
+                                            .border(1.dp, Color(0x24FFFFFF), RoundedCornerShape(999.dp))
+                                            .padding(horizontal = 10.dp, vertical = 4.dp)
                                     ) {
-                                        Row(
-                                            modifier = Modifier.padding(
-                                                start = if (isSelected) 4.dp else 10.dp,
-                                                end = 10.dp,
-                                                top = 10.dp,
-                                                bottom = 10.dp
-                                            ),
-                                            verticalAlignment = Alignment.CenterVertically
+                                        Text(
+                                            text = "${allMovies.size} titles",
+                                            color = ClotubeStudioTokens.TextSecondary,
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            style = ClotubeStudioTokens.TabularNumericStyle
+                                        )
+                                    }
+                                }
+
+                                Spacer(modifier = Modifier.height(12.dp))
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(1.dp)
+                                        .background(railDividerBrush)
+                                )
+                                Spacer(modifier = Modifier.height(10.dp))
+
+                                // Scrollable Liquid Glass Movie List
+                                val playlistListState = rememberLazyListState()
+                                LazyColumn(
+                                    state = playlistListState,
+                                    contentPadding = PaddingValues(vertical = 2.dp),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                                    modifier = Modifier.fillMaxSize()
+                                ) {
+                                    items(
+                                        items = allMovies,
+                                        key = { it.id },
+                                        contentType = { "playlist_movie_row" }
+                                    ) { movie ->
+                                        val isSelected = movie.id == currentPlayingMovie.id
+                                        val interactionSource = remember { MutableInteractionSource() }
+                                        val isHovered by interactionSource.collectIsHoveredAsState()
+                                        val isPressed by interactionSource.collectIsPressedAsState()
+
+                                        val rowScale by animateFloatAsState(
+                                            targetValue = when {
+                                                isPressed -> 0.982f
+                                                isHovered -> 1.012f
+                                                else -> 1.0f
+                                            },
+                                            animationSpec = if (isPressed) FluidMotionKit.TactilePress else FluidMotionKit.SilkSpring,
+                                            label = "movie_rail_row_scale"
+                                        )
+                                        val rowBorderColor by animateColorAsState(
+                                            targetValue = when {
+                                                isSelected -> Color(0x6693C5FD)
+                                                isHovered -> Color(0x2BFFFFFF)
+                                                else -> Color(0x10FFFFFF)
+                                            },
+                                            animationSpec = tween(durationMillis = 180, easing = FluidMotionKit.CinemaDecel),
+                                            label = "movie_rail_row_border"
+                                        )
+                                        val activeIndicatorAlpha by animateFloatAsState(
+                                            targetValue = if (isSelected) 1f else 0f,
+                                            animationSpec = tween(durationMillis = 200, easing = FluidMotionKit.CinemaDecel),
+                                            label = "movie_rail_active_bar"
+                                        )
+
+                                        val watchlistStatus = if (isGuestMode) null else remember(movie.id, movie.title, userEmail, watchlistRevision) {
+                                            DesktopWatchlistManager.getStatusForMedia(userEmail, movie.title, movie.id)
+                                        }
+                                        val isHistoryWatched = if (isGuestMode) false else remember(movie.id, userEmail, historyRevision) {
+                                            DesktopWatchHistoryManager.isEpisodeWatched(userEmail, movie.id)
+                                        }
+                                        val isExplicitlyRemoved = if (isGuestMode) true else remember(movie.id, movie.title, userEmail, watchlistRevision) {
+                                            DesktopWatchlistManager.isExplicitlyRemovedFromWatchlist(userEmail, movie.title, movie.id)
+                                        }
+                                        val isMovieWatched = watchlistStatus == WatchlistStatus.WATCHED ||
+                                            (watchlistStatus == null && !isExplicitlyRemoved && isHistoryWatched)
+
+                                        val mediaItem = remember(movie.id, movie.title, movie.thumbnailUrl) {
+                                            DesktopMediaItem(
+                                                id = movie.id,
+                                                title = movie.title,
+                                                thumbnailUrl = movie.thumbnailUrl,
+                                                isSeries = false
+                                            )
+                                        }
+
+                                        val rowShape = remember { RoundedCornerShape(12.dp) }
+                                        val selectedBrush = remember {
+                                            Brush.linearGradient(
+                                                colors = listOf(Color(0x335B9BF8), Color(0x1493C5FD))
+                                            )
+                                        }
+
+                                        MediaCardContextMenuBox(
+                                            item = mediaItem,
+                                            userEmail = userEmail,
+                                            accessToken = accessToken
                                         ) {
-                                            if (isSelected) {
-                                                Box(
-                                                    modifier = Modifier
-                                                        .width(3.dp)
-                                                        .height(24.dp)
-                                                        .clip(RoundedCornerShape(2.dp))
-                                                        .background(ClotubeStudioTokens.CinemaCobalt)
-                                                )
-                                                Spacer(modifier = Modifier.width(8.dp))
-                                            }
-                                            // Movie Thumbnail Box
                                             Box(
                                                 modifier = Modifier
-                                                    .width(76.dp)
-                                                    .height(48.dp)
-                                                    .clip(RoundedCornerShape(6.dp))
-                                                    .background(ClotubeStudioTokens.RecessedChrome)
-                                            ) {
-                                                val railThumbBitmap = rememberCanonicalArtwork(
-                                                    canonicalKey = DesktopCanonicalImageCache.moviePosterKey(movie.id),
-                                                    candidateUrl = movie.thumbnailUrl.orEmpty(),
-                                                    accessToken = accessToken,
-                                                    deferLoad = playlistListState.isScrollInProgress,
-                                                    allowSyncDiskRead = false
-                                                )
-                                                if (railThumbBitmap != null) {
-                                                    Image(
-                                                        bitmap = railThumbBitmap,
-                                                        contentDescription = movie.title,
-                                                        contentScale = ContentScale.Crop,
-                                                        modifier = Modifier.fillMaxSize()
+                                                    .fillMaxWidth()
+                                                    .scrollTransitionItem(
+                                                        listState = playlistListState,
+                                                        itemKey = movie.id,
+                                                        minScale = 0.97f,
+                                                        minAlpha = 0.65f,
+                                                        maxParallaxDp = 4f
                                                     )
-                                                } else {
-                                                    val monogram = remember(movie.title) {
-                                                        movie.title.trim().take(2).uppercase().ifBlank { "MV" }
+                                                    .graphicsLayer {
+                                                        scaleX = rowScale
+                                                        scaleY = rowScale
                                                     }
+                                                    .clip(rowShape)
+                                                    .then(
+                                                        if (isSelected) {
+                                                            Modifier.background(selectedBrush)
+                                                        } else {
+                                                            Modifier.background(
+                                                                if (isHovered) Color(0x1AFFFFFF) else Color(0x0BFFFFFF)
+                                                            )
+                                                        }
+                                                    )
+                                                    .border(1.dp, rowBorderColor, rowShape)
+                                                    .clickable(
+                                                        interactionSource = interactionSource,
+                                                        indication = null
+                                                    ) {
+                                                        if (movie.id != currentPlayingMovie.id) {
+                                                            saveMovieProgress()
+                                                            activePlayer?.release()
+                                                            player = null
+                                                            currentPlayingMovie = movie
+                                                        }
+                                                    }
+                                                    .pointerHoverIcon(PointerIcon.Hand)
+                                            ) {
+                                                // Fixed-position active indicator pill (zero horizontal layout shift)
+                                                Box(
+                                                    modifier = Modifier
+                                                        .align(Alignment.CenterStart)
+                                                        .padding(start = 3.dp)
+                                                        .width(3.dp)
+                                                        .height(24.dp)
+                                                        .graphicsLayer { alpha = activeIndicatorAlpha }
+                                                        .clip(RoundedCornerShape(999.dp))
+                                                        .background(ClotubeStudioTokens.CinemaCobalt)
+                                                )
+
+                                                Row(
+                                                    modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .padding(start = 10.dp, end = 10.dp, top = 8.dp, bottom = 8.dp),
+                                                    verticalAlignment = Alignment.CenterVertically
+                                                ) {
+                                                    // Movie Thumbnail Box
                                                     Box(
                                                         modifier = Modifier
-                                                            .fillMaxSize()
-                                                            .background(
-                                                                Brush.verticalGradient(
-                                                                    listOf(Color(0xFF192234), Color(0xFF0C1018))
+                                                            .width(78.dp)
+                                                            .height(48.dp)
+                                                            .clip(RoundedCornerShape(9.dp))
+                                                            .background(ClotubeStudioTokens.RecessedChrome)
+                                                            .border(1.dp, Color(0x21FFFFFF), RoundedCornerShape(9.dp))
+                                                    ) {
+                                                        val railThumbBitmap = rememberCanonicalArtwork(
+                                                            canonicalKey = DesktopCanonicalImageCache.moviePosterKey(movie.id),
+                                                            candidateUrl = movie.thumbnailUrl.orEmpty(),
+                                                            accessToken = accessToken,
+                                                            deferLoad = playlistListState.isScrollInProgress,
+                                                            allowSyncDiskRead = false
+                                                        )
+                                                        if (railThumbBitmap != null) {
+                                                            Image(
+                                                                bitmap = railThumbBitmap,
+                                                                contentDescription = movie.title,
+                                                                contentScale = ContentScale.Crop,
+                                                                modifier = Modifier.fillMaxSize()
+                                                            )
+                                                        } else {
+                                                            val monogram = remember(movie.title) {
+                                                                movie.title.trim().take(2).uppercase().ifBlank { "MV" }
+                                                            }
+                                                            Box(
+                                                                modifier = Modifier
+                                                                    .fillMaxSize()
+                                                                    .background(
+                                                                        Brush.verticalGradient(
+                                                                            listOf(Color(0xFF192234), Color(0xFF0C1018))
+                                                                        )
+                                                                    ),
+                                                                contentAlignment = Alignment.Center
+                                                            ) {
+                                                                Text(
+                                                                    text = monogram,
+                                                                    color = ClotubeStudioTokens.TextSecondary,
+                                                                    fontSize = 13.sp,
+                                                                    fontWeight = FontWeight.Bold,
+                                                                    letterSpacing = 0.8.sp
                                                                 )
-                                                            ),
+                                                            }
+                                                        }
+                                                    }
+
+                                                    Spacer(modifier = Modifier.width(12.dp))
+
+                                                    // Title & Info
+                                                    Column(modifier = Modifier.weight(1f)) {
+                                                        Text(
+                                                            text = movie.title,
+                                                            color = if (isSelected || isHovered) Color.White else Color(0xFFE2E8F0),
+                                                            fontSize = 13.sp,
+                                                            fontWeight = if (isSelected) FontWeight.Bold else FontWeight.SemiBold,
+                                                            maxLines = 1,
+                                                            overflow = TextOverflow.Ellipsis
+                                                        )
+                                                        Spacer(modifier = Modifier.height(2.dp))
+                                                        Text(
+                                                            text = "${movie.genres}  • ${movie.durationFormatted}",
+                                                            color = if (isSelected) ClotubeStudioTokens.SoftIce.copy(alpha = 0.85f) else ClotubeStudioTokens.TextSecondary,
+                                                            fontSize = 11.sp,
+                                                            maxLines = 1,
+                                                            overflow = TextOverflow.Ellipsis,
+                                                            style = ClotubeStudioTokens.TabularNumericStyle
+                                                        )
+                                                    }
+
+                                                    Spacer(modifier = Modifier.width(10.dp))
+
+                                                    Box(
+                                                        modifier = Modifier.size(22.dp),
                                                         contentAlignment = Alignment.Center
                                                     ) {
-                                                        Text(
-                                                            text = monogram,
-                                                            color = ClotubeStudioTokens.TextSecondary,
-                                                            fontSize = 13.sp,
-                                                            fontWeight = FontWeight.Bold,
-                                                            letterSpacing = 0.8.sp
-                                                        )
-                                                    }
-                                                }
-                                            }
-
-                                            Spacer(modifier = Modifier.width(12.dp))
-
-                                            // Title & Info
-                                            Column(modifier = Modifier.weight(1f)) {
-                                                Text(
-                                                    text = movie.title,
-                                                    color = Color.White,
-                                                    fontSize = 13.sp,
-                                                    fontWeight = if (isSelected) FontWeight.Bold else FontWeight.SemiBold,
-                                                    maxLines = 1,
-                                                    overflow = TextOverflow.Ellipsis
-                                                )
-                                                Spacer(modifier = Modifier.height(2.dp))
-                                                Text(
-                                                    text = "${movie.genres}  • ${movie.durationFormatted}",
-                                                    color = ClotubeStudioTokens.TextSecondary,
-                                                    fontSize = 11.sp,
-                                                    maxLines = 1,
-                                                    overflow = TextOverflow.Ellipsis,
-                                                    style = ClotubeStudioTokens.TabularNumericStyle
-                                                )
-                                            }
-
-                                            Spacer(modifier = Modifier.width(10.dp))
-
-                                            Box(
-                                                modifier = Modifier.size(22.dp),
-                                                contentAlignment = Alignment.Center
-                                            ) {
-                                                when {
-                                                    isSelected -> {
-                                                        Icon(
-                                                            imageVector = Icons.Rounded.GraphicEq,
-                                                            contentDescription = "Now Playing",
-                                                            tint = ClotubeStudioTokens.CinemaCobalt,
-                                                            modifier = Modifier.size(18.dp)
-                                                        )
-                                                    }
-                                                    isMovieWatched -> {
-                                                        Icon(
-                                                            imageVector = Icons.Rounded.CheckCircle,
-                                                            contentDescription = "Watched",
-                                                            tint = Color(0xFF10B981),
-                                                            modifier = Modifier.size(19.dp)
-                                                        )
-                                                    }
-                                                    watchlistStatus == WatchlistStatus.WATCH_LATER -> {
-                                                        Icon(
-                                                            imageVector = Icons.Rounded.Bookmark,
-                                                            contentDescription = "Watch Later",
-                                                            tint = ClotubeStudioTokens.CinemaCobalt,
-                                                            modifier = Modifier.size(19.dp)
-                                                        )
-                                                    }
-                                                    watchlistStatus == WatchlistStatus.REWATCH -> {
-                                                        Icon(
-                                                            imageVector = Icons.Rounded.Replay,
-                                                            contentDescription = "Rewatch",
-                                                            tint = ClotubeStudioTokens.SoftIce,
-                                                            modifier = Modifier.size(19.dp)
-                                                        )
-                                                    }
-                                                    else -> {
-                                                        Box(
-                                                            modifier = Modifier
-                                                                .size(17.dp)
-                                                                .clip(CircleShape)
-                                                                .border(1.5.dp, Color(0xFF222B3D), CircleShape)
-                                                        )
+                                                        when {
+                                                            isSelected -> {
+                                                                Icon(
+                                                                    imageVector = Icons.Rounded.GraphicEq,
+                                                                    contentDescription = "Now Playing",
+                                                                    tint = ClotubeStudioTokens.SoftIce,
+                                                                    modifier = Modifier.size(18.dp)
+                                                                )
+                                                            }
+                                                            isMovieWatched -> {
+                                                                Icon(
+                                                                    imageVector = Icons.Rounded.CheckCircle,
+                                                                    contentDescription = "Watched",
+                                                                    tint = Color(0xFF10B981),
+                                                                    modifier = Modifier.size(19.dp)
+                                                                )
+                                                            }
+                                                            watchlistStatus == WatchlistStatus.WATCH_LATER -> {
+                                                                Icon(
+                                                                    imageVector = Icons.Rounded.Bookmark,
+                                                                    contentDescription = "Watch Later",
+                                                                    tint = ClotubeStudioTokens.CinemaCobalt,
+                                                                    modifier = Modifier.size(19.dp)
+                                                                )
+                                                            }
+                                                            watchlistStatus == WatchlistStatus.REWATCH -> {
+                                                                Icon(
+                                                                    imageVector = Icons.Rounded.Replay,
+                                                                    contentDescription = "Rewatch",
+                                                                    tint = ClotubeStudioTokens.SoftIce,
+                                                                    modifier = Modifier.size(19.dp)
+                                                                )
+                                                            }
+                                                            else -> {
+                                                                Box(
+                                                                    modifier = Modifier
+                                                                        .size(17.dp)
+                                                                        .clip(CircleShape)
+                                                                        .border(1.5.dp, Color(0x33FFFFFF), CircleShape)
+                                                                )
+                                                            }
+                                                        }
                                                     }
                                                 }
                                             }
@@ -4043,6 +4229,7 @@ fun DesktopMoviePlayerScreen(
     allMovies: List<DesktopMediaItem> = emptyList(),
     accessToken: String,
     userEmail: String = "",
+    viewerName: String = "",
     initialSeekMs: Long = 0L,
     onBack: () -> Unit,
     isFullscreen: Boolean = false,
@@ -4106,6 +4293,7 @@ fun DesktopMoviePlayerScreen(
         initialMovie = convertedInitial,
         allMovies = convertedAll,
         userEmail = userEmail,
+        viewerName = viewerName,
         accessToken = accessToken,
         initialSeekMs = initialSeekMs,
         initialDurationMs = initialDurationMs,

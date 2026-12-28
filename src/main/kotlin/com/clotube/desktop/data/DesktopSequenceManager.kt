@@ -75,7 +75,6 @@ data class SequenceProgressSummary(
 )
 
 object DesktopSequenceManager {
-    private const val TMDB_API_KEY = "84148a68b492c79f33269f8323e0702e"
     private const val TMDB_TIMEOUT_MS = 4000
     private const val TMDB_FAST_TIMEOUT_MS = 2500
     private const val FALLBACK_TIMEOUT_MS = 4000
@@ -194,6 +193,20 @@ object DesktopSequenceManager {
     private val memoryCache = ConcurrentHashMap<String, MutableList<WatchSequence>>()
     private val profileLocks = ConcurrentHashMap<String, Any>()
     private val attemptedSequencePosterKeys = ConcurrentHashMap.newKeySet<String>()
+
+    init {
+        DesktopTmdbKeyManager.registerCacheInvalidator {
+            invalidateTmdbBackedCaches()
+        }
+    }
+
+    /**
+     * Clears TMDB-derived negative/attempt tracking caches so sequence posters
+     * and franchise lookups retry immediately after a TMDB credential change.
+     */
+    fun invalidateTmdbBackedCaches() {
+        attemptedSequencePosterKeys.clear()
+    }
 
     val sequenceRevision = mutableIntStateOf(0)
 
@@ -607,9 +620,9 @@ object DesktopSequenceManager {
         if (tmdbMovieId <= 0 && (collectionId == null || collectionId <= 0)) return@withContext null
 
         val resolvedCollectionId = collectionId?.takeIf { it > 0 } ?: run {
-            val movieJson = fetchHttpJson(
-                "https://api.themoviedb.org/3/movie/$tmdbMovieId?api_key=$TMDB_API_KEY",
-                timeoutMs = timeoutMs
+            val movieJson = DesktopTmdbKeyManager.executeTmdbGet(
+                "/3/movie/$tmdbMovieId",
+                readTimeoutMs = timeoutMs.toLong()
             ) ?: return@withContext null
             val movieObj = runCatching { JsonParser.parseString(movieJson).asJsonObject }.getOrNull()
                 ?: return@withContext null
@@ -620,9 +633,9 @@ object DesktopSequenceManager {
             optInt(collectionElem.asJsonObject, "id", 0).takeIf { it > 0 } ?: return@withContext null
         }
 
-        val collectionJson = fetchHttpJson(
-            "https://api.themoviedb.org/3/collection/$resolvedCollectionId?api_key=$TMDB_API_KEY",
-            timeoutMs = timeoutMs
+        val collectionJson = DesktopTmdbKeyManager.executeTmdbGet(
+            "/3/collection/$resolvedCollectionId",
+            readTimeoutMs = timeoutMs.toLong()
         ) ?: return@withContext null
         val collectionObj = runCatching { JsonParser.parseString(collectionJson).asJsonObject }.getOrNull()
             ?: return@withContext null
@@ -823,9 +836,9 @@ object DesktopSequenceManager {
     }
 
     private fun resolveTmdbMovieIdByImdbId(imdbId: String, timeoutMs: Int): Int? {
-        val json = fetchHttpJson(
-            "https://api.themoviedb.org/3/find/$imdbId?api_key=$TMDB_API_KEY&external_source=imdb_id",
-            timeoutMs = timeoutMs
+        val json = DesktopTmdbKeyManager.executeTmdbGet(
+            "/3/find/$imdbId?external_source=imdb_id",
+            readTimeoutMs = timeoutMs.toLong()
         ) ?: return null
         val root = runCatching { JsonParser.parseString(json).asJsonObject }.getOrNull() ?: return null
         val movieResults = root.getAsJsonArray("movie_results") ?: return null
@@ -838,9 +851,9 @@ object DesktopSequenceManager {
         if (cleanTitle.isBlank()) return null
         val encoded = URLEncoder.encode(cleanTitle, "UTF-8")
         val yearParam = if (year != null && year in 1800..2199) "&year=$year" else ""
-        val json = fetchHttpJson(
-            "https://api.themoviedb.org/3/search/movie?api_key=$TMDB_API_KEY&query=$encoded$yearParam",
-            timeoutMs = timeoutMs
+        val json = DesktopTmdbKeyManager.executeTmdbGet(
+            "/3/search/movie?query=$encoded$yearParam",
+            readTimeoutMs = timeoutMs.toLong()
         ) ?: return null
         val root = runCatching { JsonParser.parseString(json).asJsonObject }.getOrNull() ?: return null
         val results = root.getAsJsonArray("results") ?: return null

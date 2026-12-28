@@ -96,6 +96,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Popup
 import androidx.compose.ui.window.PopupProperties
 import com.clotube.desktop.data.DesktopDriveCatalogMatcher
+import com.clotube.desktop.data.DesktopTmdbKeyManager
 import com.clotube.desktop.ui.screens.WatchlistScrollTarget
 import com.clotube.desktop.data.DesktopGlobalSearchEngine
 import com.clotube.desktop.data.DesktopLibraryCache
@@ -239,6 +240,7 @@ fun DesktopGlobalSearchOverlay(
     onOpenDetail: ((GlobalSearchResult) -> Unit)? = null,
     onCloseDetail: (() -> Unit)? = null,
     onNavigateToWatchlist: (WatchlistScrollTarget) -> Unit = {},
+    onOpenTmdbSettings: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val cleanQuery = searchQuery.trim()
@@ -327,6 +329,7 @@ fun DesktopGlobalSearchOverlay(
                     onOpenDriveSeries = onOpenDriveSeries,
                     onSelectResultForDetail = { item -> openDetail(item) },
                     onDismiss = onDismiss,
+                    onOpenTmdbSettings = onOpenTmdbSettings,
                     modifier = Modifier.fillMaxSize()
                 )
             }
@@ -369,7 +372,8 @@ fun DesktopGlobalSearchOverlay(
                     )
                 },
                 onTrailerFullscreenChanged = { isTrailerFullscreen = it },
-                onNavigateToWatchlist = onNavigateToWatchlist
+                onNavigateToWatchlist = onNavigateToWatchlist,
+                onOpenTmdbSettings = onOpenTmdbSettings
             )
         }
     }
@@ -431,6 +435,7 @@ fun DesktopHybridSearchResultsPane(
     onOpenDriveSeries: (DesktopMediaItem, String?) -> Unit,
     onSelectResultForDetail: (GlobalSearchResult) -> Unit,
     onDismiss: () -> Unit,
+    onOpenTmdbSettings: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val cleanQuery = searchQuery.trim()
@@ -438,6 +443,11 @@ fun DesktopHybridSearchResultsPane(
 
     val watchlistRevision = DesktopWatchlistManager.watchlistRevision.intValue
     val historyRevision = DesktopWatchHistoryManager.historyRevision.intValue
+    val savedTmdbCred by DesktopTmdbKeyManager.credentialState.collectAsState()
+    val tmdbAuthError by DesktopTmdbKeyManager.authErrorState.collectAsState()
+    val tmdbCredentialRevision by DesktopTmdbKeyManager.credentialRevision.collectAsState()
+    val needsTmdbKey = savedTmdbCred.isBlank() || tmdbAuthError != null
+    var searchBannerDismissed by remember(tmdbAuthError) { mutableStateOf(false) }
 
     // 1. Filter & Sort State
     var availabilityFilter by remember { mutableStateOf(SearchAvailabilityFilter.ALL) }
@@ -460,21 +470,31 @@ fun DesktopHybridSearchResultsPane(
         }
     }
 
-    // 3. Concurrent Debounced (250 ms) External Catalog Search
+    // 3. Concurrent Debounced (250 ms) External Catalog Search (immediate on credentialRevision change)
     var onlineResults by remember { mutableStateOf<List<GlobalSearchResult>>(emptyList()) }
     var isFetchingOnline by remember { mutableStateOf(false) }
+    var lastSearchQuery by remember { mutableStateOf(cleanQuery) }
+    var lastSearchRevision by remember { mutableIntStateOf(tmdbCredentialRevision) }
 
-    LaunchedEffect(cleanQuery) {
+    LaunchedEffect(cleanQuery, tmdbCredentialRevision) {
+        val revisionOnlyChange = (cleanQuery == lastSearchQuery) && (tmdbCredentialRevision != lastSearchRevision)
+        lastSearchQuery = cleanQuery
+        lastSearchRevision = tmdbCredentialRevision
+
         if (cleanQuery.length < 2) {
             onlineResults = emptyList()
             isFetchingOnline = false
             return@LaunchedEffect
         }
 
-        onlineResults = emptyList()
+        if (!revisionOnlyChange) {
+            onlineResults = emptyList()
+        }
         isFetchingOnline = true
         try {
-            delay(250L)
+            if (!revisionOnlyChange) {
+                delay(250L)
+            }
             val fetched = DesktopGlobalSearchEngine.searchOnlineCatalog(
                 query = cleanQuery,
                 debounceMs = 0L
@@ -615,6 +635,16 @@ fun DesktopHybridSearchResultsPane(
         ratingFilter != SearchRatingFilter.ANY
 
     Column(modifier = modifier.background(ObsidianCanvas)) {
+        // Inline TMDB Key Hint Banner above filters & search results
+        DesktopTmdbKeyHintBanner(
+            visible = needsTmdbKey && !searchBannerDismissed,
+            message = tmdbAuthError ?: "Add a free TMDB key for full global search, ratings & cast",
+            isAuthError = tmdbAuthError != null,
+            onActionClick = onOpenTmdbSettings,
+            onDismiss = { searchBannerDismissed = true },
+            modifier = Modifier.padding(horizontal = 28.dp, vertical = 10.dp)
+        )
+
         // Full-width Filter & Sort Chip Strips
         SearchFilterAndSortHeader(
             availabilityFilter = availabilityFilter,
@@ -1677,60 +1707,93 @@ private fun WatchlistCardDropdownButton(
 ) {
     val triggerInteraction = remember { MutableInteractionSource() }
     val triggerHovered by triggerInteraction.collectIsHoveredAsState()
+    val triggerPressed by triggerInteraction.collectIsPressedAsState()
 
     val isUnset = currentStatus == null || currentStatus == WatchlistStatus.UNWATCHED
-    val (bgColor, iconColor, textColor, leadingIcon, labelText) = when (currentStatus) {
+    val (baseBg, baseBorder, iconColor, textColor, leadingIcon, labelText) = when (currentStatus) {
         WatchlistStatus.WATCHED -> WatchlistButtonStyle(
-            bg = EmeraldIcon.copy(alpha = 0.14f),
+            bg = if (triggerHovered || isDropdownExpanded) Color(0x2B10B981) else Color(0x1F10B981),
+            border = if (triggerHovered || isDropdownExpanded) Color(0x6634D399) else Color(0x4510B981),
             iconTint = EmeraldIcon,
             textTint = EmeraldText,
             icon = Icons.Rounded.CheckCircle,
             label = "Watched"
         )
         WatchlistStatus.WATCH_LATER -> WatchlistButtonStyle(
-            bg = IceBlueIcon.copy(alpha = 0.14f),
+            bg = if (triggerHovered || isDropdownExpanded) Color(0x305B9BF8) else Color(0x205B9BF8),
+            border = if (triggerHovered || isDropdownExpanded) Color(0x7093C5FD) else Color(0x475B9BF8),
             iconTint = IceBlueIcon,
             textTint = IceBlueText,
             icon = Icons.Rounded.Bookmark,
             label = "Watch Later"
         )
         WatchlistStatus.REWATCH -> WatchlistButtonStyle(
-            bg = SlateSecondary.copy(alpha = 0.14f),
+            bg = if (triggerHovered || isDropdownExpanded) Color(0x29FFFFFF) else Color(0x16FFFFFF),
+            border = if (triggerHovered || isDropdownExpanded) Color(0x52FFFFFF) else Color(0x2CFFFFFF),
             iconTint = SilverIcon,
             textTint = SilverText,
             icon = Icons.Rounded.Replay,
             label = "Rewatch"
         )
         WatchlistStatus.UNWATCHED, null -> WatchlistButtonStyle(
-            bg = if (triggerHovered || isDropdownExpanded) ClotubeStudioTokens.ElevatedHover else ClotubeStudioTokens.ElevatedSurface,
-            iconTint = ClotubeStudioTokens.TextSecondary,
-            textTint = Color(0xFFCBD5E1),
+            bg = when {
+                isDropdownExpanded -> Color(0x2B5B9BF8)
+                triggerHovered -> Color(0x20FFFFFF)
+                else -> Color(0x12FFFFFF)
+            },
+            border = when {
+                isDropdownExpanded -> Color(0x6B93C5FD)
+                triggerHovered -> Color(0x38FFFFFF)
+                else -> Color(0x20FFFFFF)
+            },
+            iconTint = if (isDropdownExpanded) ClotubeStudioTokens.SoftIce else ClotubeStudioTokens.TextSecondary,
+            textTint = if (isDropdownExpanded || triggerHovered) Color.White else Color(0xFFE2E8F0),
             icon = Icons.Rounded.Add,
             label = "Add to Watchlist"
         )
     }
+
+    val animatedBg by animateColorAsState(
+        targetValue = baseBg,
+        animationSpec = tween(durationMillis = 160, easing = FluidMotionKit.CinemaDecel),
+        label = "watchlistTriggerBg"
+    )
+    val animatedBorder by animateColorAsState(
+        targetValue = baseBorder,
+        animationSpec = tween(durationMillis = 160, easing = FluidMotionKit.CinemaDecel),
+        label = "watchlistTriggerBorder"
+    )
+    val triggerScale by animateFloatAsState(
+        targetValue = if (triggerPressed) 0.955f else 1f,
+        animationSpec = FluidMotionKit.TactilePress,
+        label = "watchlistTriggerScale"
+    )
 
     var triggerWidthPx by remember { mutableIntStateOf(0) }
     var triggerHeightPx by remember { mutableIntStateOf(0) }
 
     val chevronRotation by animateFloatAsState(
         targetValue = if (isDropdownExpanded) 180f else 0f,
-        animationSpec = tween(durationMillis = 180, easing = FastOutSlowInEasing),
+        animationSpec = FluidMotionKit.SilkSpring,
         label = "watchlistChevronRotation"
     )
 
     Box(modifier = Modifier.fillMaxWidth()) {
-        Surface(
-            shape = RoundedCornerShape(7.dp),
-            color = bgColor,
+        Box(
             modifier = Modifier
                 .fillMaxWidth()
                 .onSizeChanged {
                     triggerWidthPx = it.width
                     triggerHeightPx = it.height
                 }
-                .height(30.dp)
-                .clip(RoundedCornerShape(7.dp))
+                .height(31.dp)
+                .graphicsLayer {
+                    scaleX = triggerScale
+                    scaleY = triggerScale
+                }
+                .clip(RoundedCornerShape(10.dp))
+                .background(animatedBg)
+                .border(1.dp, animatedBorder, RoundedCornerShape(10.dp))
                 .clickable(
                     interactionSource = triggerInteraction,
                     indication = null,
@@ -1741,7 +1804,7 @@ private fun WatchlistCardDropdownButton(
             Row(
                 modifier = Modifier
                     .fillMaxSize()
-                    .padding(horizontal = 9.dp),
+                    .padding(horizontal = 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
@@ -1754,7 +1817,7 @@ private fun WatchlistCardDropdownButton(
                         imageVector = leadingIcon,
                         contentDescription = null,
                         tint = iconColor,
-                        modifier = Modifier.size(13.dp)
+                        modifier = Modifier.size(13.5.dp)
                     )
                     Text(
                         text = labelText,
@@ -1769,10 +1832,17 @@ private fun WatchlistCardDropdownButton(
                 Icon(
                     imageVector = Icons.Rounded.KeyboardArrowDown,
                     contentDescription = "Watchlist options",
-                    tint = if (isUnset) Color(0xFF64748B) else textColor.copy(alpha = 0.8f),
+                    tint = when {
+                        isDropdownExpanded && isUnset -> ClotubeStudioTokens.SoftIce
+                        isUnset -> ClotubeStudioTokens.TextSecondary
+                        else -> textColor.copy(alpha = 0.85f)
+                    },
                     modifier = Modifier
-                        .size(14.dp)
-                        .graphicsLayer { rotationZ = chevronRotation }
+                        .size(15.dp)
+                        .graphicsLayer {
+                            transformOrigin = TransformOrigin.Center
+                            rotationZ = chevronRotation
+                        }
                 )
             }
         }
@@ -1783,7 +1853,7 @@ private fun WatchlistCardDropdownButton(
             canRemove = canRemove,
             triggerWidthPx = triggerWidthPx,
             triggerHeightPx = triggerHeightPx,
-            fallbackHeightDp = 30.dp,
+            fallbackHeightDp = 31.dp,
             onDismissRequest = onDismissRequest,
             onSelectStatus = onSelectStatus,
             onRemoveFromWatchlist = onRemoveFromWatchlist
@@ -1804,116 +1874,113 @@ private fun WatchlistAnimatedPopupMenu(
     onRemoveFromWatchlist: () -> Unit
 ) {
     var isMenuMounted by remember { mutableStateOf(false) }
-    val scaleYAnim = remember { Animatable(0.84f) }
-    val offsetYAnim = remember { Animatable(-8f) }
-    val alphaAnim = remember { Animatable(0f) }
 
     LaunchedEffect(isDropdownExpanded) {
         if (isDropdownExpanded) {
             isMenuMounted = true
-            scaleYAnim.snapTo(0.84f)
-            offsetYAnim.snapTo(-8f)
-            alphaAnim.snapTo(0f)
-            coroutineScope {
-                launch { alphaAnim.animateTo(1f, tween(150, easing = FastOutSlowInEasing)) }
-                launch { offsetYAnim.animateTo(0f, spring(dampingRatio = 0.82f, stiffness = 520f)) }
-                launch { scaleYAnim.animateTo(1f, spring(dampingRatio = 0.82f, stiffness = 520f)) }
-            }
         } else if (isMenuMounted) {
-            coroutineScope {
-                launch { alphaAnim.animateTo(0f, tween(115, easing = FastOutLinearInEasing)) }
-                launch { offsetYAnim.animateTo(-6f, tween(115, easing = FastOutLinearInEasing)) }
-                launch { scaleYAnim.animateTo(0.88f, tween(115, easing = FastOutLinearInEasing)) }
-            }
+            delay(240L)
             isMenuMounted = false
         }
     }
 
     if (isDropdownExpanded || isMenuMounted) {
         val density = LocalDensity.current
+        val haloPadding = 8.dp
+        val haloPaddingPx = with(density) { haloPadding.roundToPx() }
         val menuWidth = with(density) { triggerWidthPx.toDp() }
-        val gapPx = with(density) { 4.dp.roundToPx() }
+        val gapPx = with(density) { 6.dp.roundToPx() }
         val fallbackHeightPx = with(density) { fallbackHeightDp.roundToPx() }
-        val popupOffsetY = (if (triggerHeightPx > 0) triggerHeightPx else fallbackHeightPx) + gapPx
+        val popupOffsetY = (if (triggerHeightPx > 0) triggerHeightPx else fallbackHeightPx) + gapPx - haloPaddingPx
         val isAddedToWatchlist = canRemove
+        val glassDividerBrush = remember {
+            Brush.horizontalGradient(
+                colors = listOf(Color.Transparent, Color(0x28FFFFFF), Color.Transparent)
+            )
+        }
 
         Popup(
             alignment = Alignment.TopStart,
-            offset = IntOffset(0, popupOffsetY),
+            offset = IntOffset(-haloPaddingPx, popupOffsetY),
             onDismissRequest = onDismissRequest,
             properties = PopupProperties(focusable = true)
         ) {
-            Surface(
-                shape = RoundedCornerShape(12.dp),
-                color = Color(0xEC0C1019),
-                border = BorderStroke(1.dp, Color(0x28FFFFFF)),
-                shadowElevation = 18.dp,
-                modifier = Modifier
-                    .width(if (triggerWidthPx > 0) menuWidth else 200.dp)
-                    .graphicsLayer {
-                        transformOrigin = TransformOrigin(0.5f, 0f)
-                        scaleY = scaleYAnim.value
-                        translationY = offsetYAnim.value
-                        alpha = alphaAnim.value
-                    }
-            ) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(vertical = 5.dp)
+            Box(modifier = Modifier.padding(haloPadding)) {
+                LiquidGlassMorphContainer(
+                    visible = isDropdownExpanded,
+                    seedSize = 26.dp,
+                    targetCornerRadius = 15.dp,
+                    transformOrigin = TransformOrigin(0.5f, 0f),
+                    liftOffsetDp = 6f,
+                    animateOnMount = true,
+                    consumeClicksWhenVisible = true,
+                    modifier = Modifier.width(if (triggerWidthPx > 0) menuWidth else 206.dp)
                 ) {
-                    WatchlistDropdownMenuItem(
-                        label = "Watched",
-                        icon = Icons.Rounded.CheckCircle,
-                        iconColor = EmeraldIcon,
-                        textColor = TextPrimary,
-                        hoverBg = EmeraldFill,
-                        isActive = currentStatus == WatchlistStatus.WATCHED,
-                        isMenuExpanded = isDropdownExpanded,
-                        itemIndex = 0,
-                        onClick = { onSelectStatus(WatchlistStatus.WATCHED) }
-                    )
-                    WatchlistDropdownMenuItem(
-                        label = "Watch Later",
-                        icon = Icons.Rounded.Bookmark,
-                        iconColor = IceBlueIcon,
-                        textColor = TextPrimary,
-                        hoverBg = IceBlueFill,
-                        isActive = currentStatus == WatchlistStatus.WATCH_LATER,
-                        isMenuExpanded = isDropdownExpanded,
-                        itemIndex = 1,
-                        onClick = { onSelectStatus(WatchlistStatus.WATCH_LATER) }
-                    )
-                    WatchlistDropdownMenuItem(
-                        label = "Rewatch",
-                        icon = Icons.Rounded.Replay,
-                        iconColor = SilverIcon,
-                        textColor = TextPrimary,
-                        hoverBg = SilverFill,
-                        isActive = currentStatus == WatchlistStatus.REWATCH,
-                        isMenuExpanded = isDropdownExpanded,
-                        itemIndex = 2,
-                        onClick = { onSelectStatus(WatchlistStatus.REWATCH) }
-                    )
-
-                    if (isAddedToWatchlist) {
-                        HorizontalDivider(
-                            color = Color(0xFF1E2638),
-                            thickness = 1.dp,
-                            modifier = Modifier.padding(vertical = 4.dp)
-                        )
-
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 6.dp)
+                    ) {
                         WatchlistDropdownMenuItem(
-                            label = "Remove from Watchlist",
-                            icon = Icons.Rounded.DeleteOutline,
-                            iconColor = RoseText,
-                            textColor = RoseText,
-                            hoverBg = RoseHoverFill,
-                            isActive = false,
+                            label = "Watched",
+                            icon = Icons.Rounded.CheckCircle,
+                            iconColor = EmeraldIcon,
+                            activeTextColor = EmeraldText,
+                            activeBorderColor = EmeraldBorder,
+                            hoverBg = EmeraldFill,
+                            isActive = currentStatus == WatchlistStatus.WATCHED,
                             isMenuExpanded = isDropdownExpanded,
-                            itemIndex = 3,
-                            onClick = onRemoveFromWatchlist
+                            itemIndex = 0,
+                            onClick = { onSelectStatus(WatchlistStatus.WATCHED) }
                         )
+                        WatchlistDropdownMenuItem(
+                            label = "Watch Later",
+                            icon = Icons.Rounded.Bookmark,
+                            iconColor = IceBlueIcon,
+                            activeTextColor = IceBlueText,
+                            activeBorderColor = IceBlueBorder,
+                            hoverBg = IceBlueFill,
+                            isActive = currentStatus == WatchlistStatus.WATCH_LATER,
+                            isMenuExpanded = isDropdownExpanded,
+                            itemIndex = 1,
+                            onClick = { onSelectStatus(WatchlistStatus.WATCH_LATER) }
+                        )
+                        WatchlistDropdownMenuItem(
+                            label = "Rewatch",
+                            icon = Icons.Rounded.Replay,
+                            iconColor = SilverIcon,
+                            activeTextColor = SilverText,
+                            activeBorderColor = SilverBorder,
+                            hoverBg = Color(0x1CFFFFFF),
+                            isActive = currentStatus == WatchlistStatus.REWATCH,
+                            isMenuExpanded = isDropdownExpanded,
+                            itemIndex = 2,
+                            onClick = { onSelectStatus(WatchlistStatus.REWATCH) }
+                        )
+
+                        if (isAddedToWatchlist) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = 5.dp, horizontal = 10.dp)
+                                    .height(1.dp)
+                                    .background(glassDividerBrush)
+                            )
+
+                            WatchlistDropdownMenuItem(
+                                label = "Remove from Watchlist",
+                                icon = Icons.Rounded.DeleteOutline,
+                                iconColor = RoseText,
+                                activeTextColor = RoseText,
+                                activeBorderColor = Color(0x4DFB7185),
+                                hoverBg = Color(0x24E11D48),
+                                isActive = false,
+                                isDestructive = true,
+                                isMenuExpanded = isDropdownExpanded,
+                                itemIndex = 3,
+                                onClick = onRemoveFromWatchlist
+                            )
+                        }
                     }
                 }
             }
@@ -1923,6 +1990,7 @@ private fun WatchlistAnimatedPopupMenu(
 
 private data class WatchlistButtonStyle(
     val bg: Color,
+    val border: Color,
     val iconTint: Color,
     val textTint: Color,
     val icon: ImageVector,
@@ -1934,79 +2002,141 @@ private fun WatchlistDropdownMenuItem(
     label: String,
     icon: ImageVector,
     iconColor: Color,
-    textColor: Color,
+    activeTextColor: Color,
+    activeBorderColor: Color,
     hoverBg: Color,
     isActive: Boolean,
+    isDestructive: Boolean = false,
     isMenuExpanded: Boolean,
     itemIndex: Int,
     onClick: () -> Unit
 ) {
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
+    val pressed by interaction.collectIsPressedAsState()
 
     val itemAlpha = remember { Animatable(0f) }
-    val itemOffsetY = remember { Animatable(-4f) }
+    val itemOffsetY = remember { Animatable(-5f) }
 
     LaunchedEffect(isMenuExpanded) {
         if (isMenuExpanded) {
             itemAlpha.snapTo(0f)
-            itemOffsetY.snapTo(-4f)
-            delay(16L * itemIndex)
+            itemOffsetY.snapTo(-5f)
+            delay(18L * itemIndex)
             coroutineScope {
-                launch { itemAlpha.animateTo(1f, tween(durationMillis = 120, easing = FastOutSlowInEasing)) }
-                launch { itemOffsetY.animateTo(0f, tween(durationMillis = 120, easing = FastOutSlowInEasing)) }
+                launch {
+                    itemAlpha.animateTo(
+                        1f,
+                        tween(durationMillis = 150, easing = FluidMotionKit.CinemaDecel)
+                    )
+                }
+                launch {
+                    itemOffsetY.animateTo(0f, FluidMotionKit.SilkSpring)
+                }
             }
         }
     }
 
-    Row(
+    val rowScale by animateFloatAsState(
+        targetValue = if (pressed) 0.96f else 1f,
+        animationSpec = FluidMotionKit.TactilePress,
+        label = "watchlistRowScale"
+    )
+    val rowBg by animateColorAsState(
+        targetValue = when {
+            isActive && hovered -> hoverBg.copy(alpha = (hoverBg.alpha + 0.08f).coerceAtMost(0.32f))
+            isActive -> hoverBg
+            hovered -> if (isDestructive) hoverBg else Color(0x16FFFFFF)
+            else -> Color.Transparent
+        },
+        animationSpec = tween(durationMillis = 140, easing = FluidMotionKit.CinemaDecel),
+        label = "watchlistRowBg"
+    )
+    val rowBorder by animateColorAsState(
+        targetValue = when {
+            isActive -> activeBorderColor
+            hovered -> if (isDestructive) activeBorderColor else Color(0x28FFFFFF)
+            else -> Color.Transparent
+        },
+        animationSpec = tween(durationMillis = 140, easing = FluidMotionKit.CinemaDecel),
+        label = "watchlistRowBorder"
+    )
+
+    Box(
         modifier = Modifier
             .fillMaxWidth()
             .graphicsLayer {
                 alpha = itemAlpha.value
                 translationY = itemOffsetY.value
+                scaleX = rowScale
+                scaleY = rowScale
             }
-            .padding(horizontal = 5.dp)
-            .clip(RoundedCornerShape(7.dp))
-            .background(if (hovered) hoverBg else Color.Transparent)
+            .padding(horizontal = 6.dp, vertical = 1.5.dp)
+            .clip(RoundedCornerShape(9.dp))
+            .background(rowBg)
+            .border(1.dp, rowBorder, RoundedCornerShape(9.dp))
             .clickable(
                 interactionSource = interaction,
                 indication = null,
                 onClick = onClick
             )
             .pointerHoverIcon(PointerIcon.Hand)
-            .padding(horizontal = 9.dp, vertical = 7.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.SpaceBetween
+            .padding(horizontal = 8.dp, vertical = 6.5.dp)
     ) {
         Row(
-            modifier = Modifier.weight(1f),
+            modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
+            horizontalArrangement = Arrangement.SpaceBetween
         ) {
-            Icon(
-                imageVector = icon,
-                contentDescription = null,
-                tint = iconColor,
-                modifier = Modifier.size(15.dp)
-            )
-            Text(
-                text = label,
-                color = textColor,
-                fontSize = 11.5.sp,
-                fontWeight = if (isActive) FontWeight.Bold else FontWeight.Medium,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
-        }
+            Row(
+                modifier = Modifier.weight(1f),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(22.dp)
+                        .clip(CircleShape)
+                        .background(
+                            if (isDestructive) Color(0x1CE11D48) else iconColor.copy(alpha = if (isActive) 0.22f else 0.12f)
+                        )
+                        .border(
+                            0.75.dp,
+                            if (isDestructive) Color(0x38FB7185) else iconColor.copy(alpha = if (isActive) 0.44f else 0.20f),
+                            CircleShape
+                        ),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = icon,
+                        contentDescription = null,
+                        tint = if (isActive) activeTextColor else iconColor,
+                        modifier = Modifier.size(13.dp)
+                    )
+                }
+                Text(
+                    text = label,
+                    color = when {
+                        isActive -> activeTextColor
+                        isDestructive && hovered -> Color(0xFFFECDD3)
+                        isDestructive -> RoseText
+                        else -> TextPrimary
+                    },
+                    fontSize = 11.5.sp,
+                    fontWeight = if (isActive) FontWeight.SemiBold else FontWeight.Medium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
 
-        if (isActive) {
-            Icon(
-                imageVector = Icons.Rounded.Check,
-                contentDescription = "Active",
-                tint = iconColor,
-                modifier = Modifier.size(14.dp)
-            )
+            if (isActive) {
+                Icon(
+                    imageVector = Icons.Rounded.Check,
+                    contentDescription = "Active",
+                    tint = activeTextColor,
+                    modifier = Modifier.size(14.dp)
+                )
+            }
         }
     }
 }
@@ -2084,6 +2214,7 @@ fun ImdbStyleTitleDetailScreen(
     onSelectRelatedTitle: (ImdbRelatedTitle) -> Unit = {},
     onTrailerFullscreenChanged: (Boolean) -> Unit = {},
     onNavigateToWatchlist: (WatchlistScrollTarget) -> Unit = {},
+    onOpenTmdbSettings: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val scrollState = rememberScrollState()
@@ -2134,8 +2265,13 @@ fun ImdbStyleTitleDetailScreen(
         )
     }
     var isLoadingDetail by remember(result.id) { mutableStateOf(true) }
+    val savedTmdbCred by DesktopTmdbKeyManager.credentialState.collectAsState()
+    val tmdbAuthError by DesktopTmdbKeyManager.authErrorState.collectAsState()
+    val tmdbCredentialRevision by DesktopTmdbKeyManager.credentialRevision.collectAsState()
+    val needsTmdbKey = savedTmdbCred.isBlank() || tmdbAuthError != null
+    var detailBannerDismissed by remember(result.id, tmdbAuthError) { mutableStateOf(false) }
 
-    LaunchedEffect(result.id) {
+    LaunchedEffect(result.id, tmdbCredentialRevision) {
         isLoadingDetail = true
         try {
             detail = DesktopOnlineMetadataResolver.resolveImdbPageDetail(
@@ -2874,6 +3010,19 @@ fun ImdbStyleTitleDetailScreen(
                         }
                     }
                 }
+
+                // Inline TMDB Key Hint Banner directly below Title & Ratings strip
+                DesktopTmdbKeyHintBanner(
+                    visible = needsTmdbKey && !detailBannerDismissed,
+                    message = tmdbAuthError ?: "Add a free TMDB key for TMDB score, full cast & similar titles",
+                    isAuthError = tmdbAuthError != null,
+                    onActionClick = {
+                        closeTrailer()
+                        onOpenTmdbSettings()
+                    },
+                    onDismiss = { detailBannerDismissed = true },
+                    modifier = Modifier.padding(top = 12.dp)
+                )
 
                 Spacer(modifier = Modifier.height(18.dp))
 
@@ -5192,6 +5341,7 @@ fun ExternalTitlePreviewModal(
     accessToken: String,
     onDismiss: () -> Unit,
     onNavigateToWatchlist: (WatchlistScrollTarget) -> Unit = {},
+    onOpenTmdbSettings: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val watchlistRevision = DesktopWatchlistManager.watchlistRevision.intValue

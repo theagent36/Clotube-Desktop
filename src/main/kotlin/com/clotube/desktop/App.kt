@@ -14,6 +14,7 @@ import com.clotube.desktop.data.DesktopLibraryCache
 import com.clotube.desktop.data.DesktopOnlineMetadataResolver
 import com.clotube.desktop.data.DesktopSequenceSync
 import com.clotube.desktop.data.DesktopThumbnailPrefetcher
+import com.clotube.desktop.data.DesktopTmdbKeyManager
 import com.clotube.desktop.data.DesktopWatchHistoryManager
 import com.clotube.desktop.data.DesktopWatchHistorySync
 import com.clotube.desktop.data.DesktopWatchlistSync
@@ -42,6 +43,12 @@ fun App(
     onToggleFullscreen: () -> Unit = {},
     onFullscreenToggle: (Boolean) -> Unit = { onToggleFullscreen() }
 ) {
+    LaunchedEffect(Unit) {
+        withContext(Dispatchers.IO) {
+            DesktopTmdbKeyManager.init()
+        }
+    }
+
     var hasSecrets by remember { mutableStateOf(DesktopAuthManager.hasClientSecrets()) }
     var authState by remember { mutableStateOf(DesktopAuthManager.getSavedAuthState()) }
     var isAuthenticating by remember { mutableStateOf(false) }

@@ -2,6 +2,7 @@ package com.clotube.desktop.ui.screens
 
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.EnterExitState
 import androidx.compose.animation.ExperimentalAnimationApi
 import androidx.compose.animation.core.Animatable
@@ -10,6 +11,7 @@ import androidx.compose.animation.core.FastOutLinearInEasing
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.spring
@@ -32,6 +34,7 @@ import androidx.compose.foundation.focusable
 import androidx.compose.foundation.hoverable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsHoveredAsState
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
@@ -82,7 +85,9 @@ import com.clotube.desktop.model.SearchMediaType
 import com.clotube.desktop.network.DesktopNetworkMonitor
 import com.clotube.desktop.ui.motion.DetentSheetContainer
 import com.clotube.desktop.ui.motion.FluidMotionKit
+import com.clotube.desktop.ui.motion.LocalAmbientGlassConfig
 import com.clotube.desktop.ui.motion.rememberFocusGatedRotation
+import com.clotube.desktop.ui.motion.symbolBounce
 import com.clotube.desktop.ui.theme.ClotubeStudioTokens
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -1330,8 +1335,49 @@ private fun WatchlistRowCard(
     isScrolling: Boolean = false,
     isHighlighted: Boolean = false
 ) {
-    var isHovered by remember { mutableStateOf(false) }
+    val rowInteraction = remember { MutableInteractionSource() }
+    val isHovered by rowInteraction.collectIsHoveredAsState()
+    val isPressed by rowInteraction.collectIsPressedAsState()
+    val glassConfig = LocalAmbientGlassConfig.current
     val isAvailableInDrive = matchedMedia != null
+
+    val rowScale by animateFloatAsState(
+        targetValue = if (isPressed) 0.992f else 1f,
+        animationSpec = FluidMotionKit.TactilePress,
+        label = "watchlist_row_scale"
+    )
+    val rowFill by animateColorAsState(
+        targetValue = when {
+            isHighlighted -> Color(0x285B9BF8)
+            isHovered -> Color(0x16FFFFFF)
+            else -> Color(0x0BFFFFFF)
+        },
+        animationSpec = tween(durationMillis = 160, easing = FluidMotionKit.CinemaDecel),
+        label = "watchlist_row_fill"
+    )
+    val rowTopRim by animateColorAsState(
+        targetValue = when {
+            isHighlighted -> ClotubeStudioTokens.SoftIce.copy(alpha = 0.72f)
+            isHovered -> Color.White.copy(alpha = 0.30f * glassConfig.rimIntensity)
+            else -> Color.White.copy(alpha = 0.16f * glassConfig.rimIntensity)
+        },
+        animationSpec = tween(durationMillis = 160, easing = FluidMotionKit.CinemaDecel),
+        label = "watchlist_row_top_rim"
+    )
+    val rowBottomRim by animateColorAsState(
+        targetValue = when {
+            isHighlighted -> ClotubeStudioTokens.CinemaCobalt.copy(alpha = 0.85f)
+            isHovered -> glassConfig.tintColor.copy(alpha = 0.28f * glassConfig.rimIntensity)
+            else -> ClotubeStudioTokens.SoftIce.copy(alpha = 0.08f * glassConfig.rimIntensity)
+        },
+        animationSpec = tween(durationMillis = 160, easing = FluidMotionKit.CinemaDecel),
+        label = "watchlist_row_bottom_rim"
+    )
+    val rowBorderBrush = remember(rowTopRim, rowBottomRim) {
+        Brush.linearGradient(
+            colors = listOf(rowTopRim, Color(0x0AFFFFFF), rowBottomRim)
+        )
+    }
 
     val primaryPosterUrl = remember(matchedMedia?.thumbnailUrl, entry.posterUrl) {
         matchedMedia?.thumbnailUrl?.takeIf { it.isNotBlank() }
@@ -1362,35 +1408,37 @@ private fun WatchlistRowCard(
         deferLoad = isScrolling
     )
 
-    Surface(
+    val rowShape = RoundedCornerShape(14.dp)
+    Box(
         modifier = Modifier
             .fillMaxWidth()
-            .height(76.dp)
-            .clip(RoundedCornerShape(10.dp))
-            .clickable { onOpenMedia() }
+            .height(78.dp)
+            .graphicsLayer {
+                scaleX = rowScale
+                scaleY = rowScale
+            }
+            .clip(rowShape)
+            .background(rowFill)
+            .background(
+                Brush.linearGradient(
+                    colors = listOf(
+                        Color.White.copy(alpha = if (isHovered || isHighlighted) 0.06f else 0.03f),
+                        Color.Transparent,
+                        glassConfig.tintColor.copy(alpha = if (isHighlighted) 0.12f else 0.035f)
+                    )
+                )
+            )
+            .border(
+                width = if (isHighlighted) 1.5.dp else 1.dp,
+                brush = rowBorderBrush,
+                shape = rowShape
+            )
+            .hoverable(rowInteraction)
+            .clickable(
+                interactionSource = rowInteraction,
+                indication = null
+            ) { onOpenMedia() }
             .pointerHoverIcon(PointerIcon.Hand)
-            .pointerInput(Unit) {
-                awaitPointerEventScope {
-                    while (true) {
-                        val event = awaitPointerEvent()
-                        when (event.type) {
-                            PointerEventType.Enter -> isHovered = true
-                            PointerEventType.Exit -> isHovered = false
-                        }
-                    }
-                }
-            },
-        shape = RoundedCornerShape(10.dp),
-        color = when {
-            isHighlighted -> Color(0xFF162238)
-            isHovered -> ClotubeStudioTokens.ElevatedHover
-            else -> ClotubeStudioTokens.ElevatedSurface
-        },
-        border = if (isHighlighted) {
-            BorderStroke(1.5.dp, ClotubeStudioTokens.CinemaCobalt)
-        } else {
-            null
-        }
     ) {
         Row(
             modifier = Modifier
@@ -1402,8 +1450,13 @@ private fun WatchlistRowCard(
                 modifier = Modifier
                     .width(42.dp)
                     .height(56.dp)
-                    .clip(RoundedCornerShape(7.dp))
-                    .background(ClotubeStudioTokens.RecessedChrome),
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(Color(0x5506090F))
+                    .border(
+                        1.dp,
+                        Brush.linearGradient(listOf(Color(0x36FFFFFF), Color(0x0EFFFFFF))),
+                        RoundedCornerShape(8.dp)
+                    ),
                 contentAlignment = Alignment.Center
             ) {
                 if (thumbBitmap != null) {
@@ -1461,50 +1514,80 @@ private fun WatchlistRowCard(
 
             Row(
                 modifier = Modifier
-                    .clip(RoundedCornerShape(8.dp))
-                    .background(ClotubeStudioTokens.RecessedChrome)
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(Color(0x5206090F))
+                    .border(1.dp, Color(0x1EFFFFFF), RoundedCornerShape(999.dp))
                     .padding(3.dp),
                 horizontalArrangement = Arrangement.spacedBy(3.dp)
             ) {
                 WatchlistStatus.selectableStatuses.forEach { statusOption ->
                     val active = entry.status == statusOption
+                    val segInteraction = remember { MutableInteractionSource() }
+                    val segHovered by segInteraction.collectIsHoveredAsState()
+                    val segPressed by segInteraction.collectIsPressedAsState()
+                    val segScale by animateFloatAsState(
+                        targetValue = if (segPressed) 0.93f else 1f,
+                        animationSpec = FluidMotionKit.TactilePress,
+                        label = "watchlist_seg_scale"
+                    )
                     val segmentLabel = if (statusOption == WatchlistStatus.REWATCH) "Re-watch" else statusOption.label
-                    val segmentFill = when {
-                        !active -> Color.Transparent
-                        statusOption == WatchlistStatus.WATCHED -> Color(0x1F10B981)
-                        statusOption == WatchlistStatus.WATCH_LATER -> Color(0x2460A5FA)
-                        statusOption == WatchlistStatus.REWATCH -> Color(0x2B3877EE)
-                        else -> Color.Transparent
-                    }
-                    val segmentBorder = when {
-                        !active -> Color.Transparent
-                        statusOption == WatchlistStatus.WATCHED -> Color(0x4010B981)
-                        statusOption == WatchlistStatus.WATCH_LATER -> Color(0x4760A5FA)
-                        statusOption == WatchlistStatus.REWATCH -> Color(0x7360A5FA)
-                        else -> Color.Transparent
-                    }
-                    val textColor = when {
-                        !active -> Color(0xFF64748B)
-                        statusOption == WatchlistStatus.WATCHED -> Color(0xFF6EE7B7)
-                        statusOption == WatchlistStatus.WATCH_LATER -> Color(0xFF93C5FD)
-                        statusOption == WatchlistStatus.REWATCH -> Color(0xFF60A5FA)
-                        else -> Color(0xFFCBD5E1)
-                    }
+                    val segmentFill by animateColorAsState(
+                        targetValue = when {
+                            active && statusOption == WatchlistStatus.WATCHED -> Color(0x2B10B981)
+                            active && statusOption == WatchlistStatus.WATCH_LATER -> Color(0x305B9BF8)
+                            active && statusOption == WatchlistStatus.REWATCH -> Color(0x363B82F6)
+                            segHovered -> Color(0x14FFFFFF)
+                            else -> Color.Transparent
+                        },
+                        animationSpec = tween(durationMillis = 150, easing = FluidMotionKit.CinemaDecel),
+                        label = "watchlist_seg_fill"
+                    )
+                    val segmentBorder by animateColorAsState(
+                        targetValue = when {
+                            active && statusOption == WatchlistStatus.WATCHED -> Color(0x6110B981)
+                            active && statusOption == WatchlistStatus.WATCH_LATER -> Color(0x6B93C5FD)
+                            active && statusOption == WatchlistStatus.REWATCH -> Color(0x7A60A5FA)
+                            segHovered -> Color(0x22FFFFFF)
+                            else -> Color.Transparent
+                        },
+                        animationSpec = tween(durationMillis = 150, easing = FluidMotionKit.CinemaDecel),
+                        label = "watchlist_seg_border"
+                    )
+                    val textColor by animateColorAsState(
+                        targetValue = when {
+                            !active && segHovered -> Color(0xFFE2E8F0)
+                            !active -> ClotubeStudioTokens.TextMuted
+                            statusOption == WatchlistStatus.WATCHED -> Color(0xFF6EE7B7)
+                            statusOption == WatchlistStatus.WATCH_LATER -> ClotubeStudioTokens.SoftIce
+                            statusOption == WatchlistStatus.REWATCH -> Color(0xFF93C5FD)
+                            else -> Color(0xFFCBD5E1)
+                        },
+                        animationSpec = tween(durationMillis = 150, easing = FluidMotionKit.CinemaDecel),
+                        label = "watchlist_seg_text"
+                    )
 
                     Box(
                         modifier = Modifier
-                            .clip(RoundedCornerShape(6.dp))
+                            .graphicsLayer {
+                                scaleX = segScale
+                                scaleY = segScale
+                            }
+                            .clip(RoundedCornerShape(999.dp))
                             .background(segmentFill)
-                            .border(1.dp, segmentBorder, RoundedCornerShape(6.dp))
-                            .clickable { onStatusChange(statusOption) }
+                            .border(1.dp, segmentBorder, RoundedCornerShape(999.dp))
+                            .hoverable(segInteraction)
+                            .clickable(
+                                interactionSource = segInteraction,
+                                indication = null
+                            ) { onStatusChange(statusOption) }
                             .pointerHoverIcon(PointerIcon.Hand)
-                            .padding(horizontal = 11.dp, vertical = 5.dp)
+                            .padding(horizontal = 12.dp, vertical = 5.dp)
                     ) {
                         Text(
                             text = segmentLabel,
                             color = textColor,
                             fontSize = 11.sp,
-                            fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal
+                            fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium
                         )
                     }
                 }
@@ -1514,11 +1597,32 @@ private fun WatchlistRowCard(
 
             val editInteraction = remember { MutableInteractionSource() }
             val isEditHovered by editInteraction.collectIsHoveredAsState()
+            val isEditPressed by editInteraction.collectIsPressedAsState()
+            val editScale by animateFloatAsState(
+                targetValue = if (isEditPressed) 0.90f else 1f,
+                animationSpec = FluidMotionKit.TactilePress,
+                label = "watchlist_edit_scale"
+            )
+            val editBg by animateColorAsState(
+                targetValue = if (isEditHovered) Color(0x20FFFFFF) else Color(0x0AFFFFFF),
+                animationSpec = tween(durationMillis = 140, easing = FluidMotionKit.CinemaDecel),
+                label = "watchlist_edit_bg"
+            )
+            val editBorder by animateColorAsState(
+                targetValue = if (isEditHovered) Color(0x36FFFFFF) else Color(0x16FFFFFF),
+                animationSpec = tween(durationMillis = 140, easing = FluidMotionKit.CinemaDecel),
+                label = "watchlist_edit_border"
+            )
             Box(
                 modifier = Modifier
-                    .size(30.dp)
+                    .size(32.dp)
+                    .graphicsLayer {
+                        scaleX = editScale
+                        scaleY = editScale
+                    }
                     .clip(CircleShape)
-                    .background(if (isEditHovered) Color(0xFF1A2230) else Color.Transparent)
+                    .background(editBg)
+                    .border(1.dp, editBorder, CircleShape)
                     .clickable(interactionSource = editInteraction, indication = null, onClick = onEdit)
                     .pointerHoverIcon(PointerIcon.Hand),
                 contentAlignment = Alignment.Center
@@ -1526,20 +1630,41 @@ private fun WatchlistRowCard(
                 Icon(
                     imageVector = Icons.Rounded.Edit,
                     contentDescription = "Edit item",
-                    tint = if (isEditHovered) Color.White else Color(0xFF64748B),
-                    modifier = Modifier.size(15.dp)
+                    tint = if (isEditHovered) Color.White else ClotubeStudioTokens.TextSecondary,
+                    modifier = Modifier.size(14.5.dp)
                 )
             }
 
-            Spacer(modifier = Modifier.width(4.dp))
+            Spacer(modifier = Modifier.width(6.dp))
 
             val removeInteraction = remember { MutableInteractionSource() }
             val isRemoveHovered by removeInteraction.collectIsHoveredAsState()
+            val isRemovePressed by removeInteraction.collectIsPressedAsState()
+            val removeScale by animateFloatAsState(
+                targetValue = if (isRemovePressed) 0.90f else 1f,
+                animationSpec = FluidMotionKit.TactilePress,
+                label = "watchlist_remove_scale"
+            )
+            val removeBg by animateColorAsState(
+                targetValue = if (isRemoveHovered) Color(0x24E11D48) else Color(0x0AFFFFFF),
+                animationSpec = tween(durationMillis = 140, easing = FluidMotionKit.CinemaDecel),
+                label = "watchlist_remove_bg"
+            )
+            val removeBorder by animateColorAsState(
+                targetValue = if (isRemoveHovered) Color(0x4DFB7185) else Color(0x16FFFFFF),
+                animationSpec = tween(durationMillis = 140, easing = FluidMotionKit.CinemaDecel),
+                label = "watchlist_remove_border"
+            )
             Box(
                 modifier = Modifier
-                    .size(30.dp)
+                    .size(32.dp)
+                    .graphicsLayer {
+                        scaleX = removeScale
+                        scaleY = removeScale
+                    }
                     .clip(CircleShape)
-                    .background(if (isRemoveHovered) Color(0x1AE11D48) else Color.Transparent)
+                    .background(removeBg)
+                    .border(1.dp, removeBorder, CircleShape)
                     .clickable(interactionSource = removeInteraction, indication = null, onClick = onDelete)
                     .pointerHoverIcon(PointerIcon.Hand),
                 contentAlignment = Alignment.Center
@@ -1547,8 +1672,8 @@ private fun WatchlistRowCard(
                 Icon(
                     imageVector = Icons.Rounded.DeleteOutline,
                     contentDescription = "Delete from watchlist",
-                    tint = if (isRemoveHovered) Color(0xFFFB7185) else Color(0xFF64748B),
-                    modifier = Modifier.size(16.dp)
+                    tint = if (isRemoveHovered) Color(0xFFFB7185) else ClotubeStudioTokens.TextSecondary,
+                    modifier = Modifier.size(15.5.dp)
                 )
             }
         }
@@ -2139,6 +2264,41 @@ private fun SequencesViewContent(
                 } else 0f
                 val cardInteraction = remember { MutableInteractionSource() }
                 val isCardHovered by cardInteraction.collectIsHoveredAsState()
+                val isCardPressed by cardInteraction.collectIsPressedAsState()
+                val glassConfig = LocalAmbientGlassConfig.current
+                val cardScale by animateFloatAsState(
+                    targetValue = if (isCardPressed) 0.982f else 1f,
+                    animationSpec = FluidMotionKit.TactilePress,
+                    label = "seq_card_scale"
+                )
+                val cardBg by animateColorAsState(
+                    targetValue = when {
+                        isSelected -> Color(0x225B9BF8)
+                        isCardHovered -> Color(0x18FFFFFF)
+                        else -> Color(0x0DFFFFFF)
+                    },
+                    animationSpec = tween(durationMillis = 170, easing = FluidMotionKit.CinemaDecel),
+                    label = "seq_card_bg"
+                )
+                val cardRimTop by animateColorAsState(
+                    targetValue = when {
+                        isSelected -> ClotubeStudioTokens.SoftIce.copy(alpha = 0.78f)
+                        isCardHovered -> Color.White.copy(alpha = 0.34f * glassConfig.rimIntensity)
+                        else -> Color.White.copy(alpha = 0.20f * glassConfig.rimIntensity)
+                    },
+                    animationSpec = tween(durationMillis = 170, easing = FluidMotionKit.CinemaDecel),
+                    label = "seq_card_rim_top"
+                )
+                val cardRimBottom by animateColorAsState(
+                    targetValue = when {
+                        isSelected -> ClotubeStudioTokens.CinemaCobalt.copy(alpha = 0.85f)
+                        isCardHovered -> glassConfig.tintColor.copy(alpha = 0.30f * glassConfig.rimIntensity)
+                        else -> ClotubeStudioTokens.SoftIce.copy(alpha = 0.12f * glassConfig.rimIntensity)
+                    },
+                    animationSpec = tween(durationMillis = 170, easing = FluidMotionKit.CinemaDecel),
+                    label = "seq_card_rim_bottom"
+                )
+                val cardShape = RoundedCornerShape(16.dp)
 
                 LinkedSequenceRowSlideIn(
                     itemKey = "card_${summary.sequence.id}",
@@ -2152,34 +2312,39 @@ private fun SequencesViewContent(
                         placementSpec = spring(dampingRatio = 0.85f, stiffness = 360f)
                     )
                 ) {
-                Surface(
+                Box(
                     modifier = Modifier
                         .width(292.dp)
-                        .clip(RoundedCornerShape(12.dp))
+                        .graphicsLayer {
+                            scaleX = cardScale
+                            scaleY = cardScale
+                        }
+                        .clip(cardShape)
+                        .background(cardBg)
+                        .background(
+                            Brush.linearGradient(
+                                colors = listOf(
+                                    Color.White.copy(alpha = if (isSelected) 0.09f else if (isCardHovered) 0.07f else 0.04f),
+                                    Color.Transparent,
+                                    glassConfig.tintColor.copy(alpha = if (isSelected) 0.12f else 0.04f)
+                                )
+                            )
+                        )
+                        .border(
+                            width = if (isSelected) 1.5.dp else 1.dp,
+                            brush = Brush.linearGradient(listOf(cardRimTop, Color(0x0DFFFFFF), cardRimBottom)),
+                            shape = cardShape
+                        )
                         .hoverable(cardInteraction)
                         .clickable(
                             interactionSource = cardInteraction,
                             indication = null
                         ) { onSelectSequence(summary.sequence.id) }
-                        .pointerHoverIcon(PointerIcon.Hand),
-                    shape = RoundedCornerShape(12.dp),
-                    color = when {
-                        isSelected -> Color(0xFF131A29)
-                        isCardHovered -> ClotubeStudioTokens.ElevatedHover
-                        else -> ClotubeStudioTokens.ElevatedSurface
-                    },
-                    border = if (isSelected) {
-                        BorderStroke(1.5.dp, ClotubeStudioTokens.CinemaCobalt)
-                    } else {
-                        BorderStroke(
-                            1.dp,
-                            Brush.verticalGradient(listOf(Color(0xFF222B3D), Color(0xFF131824)))
-                        )
-                    }
+                        .pointerHoverIcon(PointerIcon.Hand)
                 ) {
                     Column(
                         modifier = Modifier.padding(14.dp),
-                        verticalArrangement = Arrangement.spacedBy(9.dp)
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -2236,20 +2401,20 @@ private fun SequencesViewContent(
                                 Box(
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .height(3.dp)
-                                        .clip(RoundedCornerShape(2.dp))
-                                        .background(Color(0x331E2838))
+                                        .height(4.dp)
+                                        .clip(RoundedCornerShape(999.dp))
+                                        .background(Color(0x20FFFFFF))
                                 ) {
                                     Box(
                                         modifier = Modifier
                                             .fillMaxHeight()
                                             .fillMaxWidth(progressFraction.coerceIn(0f, 1f))
-                                            .clip(RoundedCornerShape(2.dp))
+                                            .clip(RoundedCornerShape(999.dp))
                                             .background(
                                                 if (summary.watchedCount == summary.totalCount && summary.totalCount > 0) {
-                                                    Brush.horizontalGradient(listOf(Color(0xFF10B981), Color(0xFF34D399)))
+                                                    Brush.horizontalGradient(listOf(Color(0xFF10B981), Color(0xFF6EE7B7)))
                                                 } else {
-                                                    Brush.horizontalGradient(listOf(Color(0xFF1D4ED8), ClotubeStudioTokens.CinemaCobalt))
+                                                    Brush.horizontalGradient(listOf(Color(0xFF3B82F6), ClotubeStudioTokens.SoftIce))
                                                 }
                                             )
                                     )
@@ -2268,19 +2433,35 @@ private fun SequencesViewContent(
                         }
                         val ctaInteraction = remember { MutableInteractionSource() }
                         val isCtaHovered by ctaInteraction.collectIsHoveredAsState()
+                        val isCtaPressed by ctaInteraction.collectIsPressedAsState()
+                        val ctaScale by animateFloatAsState(
+                            targetValue = if (canPlayUpNext && isCtaPressed) 0.96f else 1f,
+                            animationSpec = FluidMotionKit.TactilePress,
+                            label = "seq_card_cta_scale"
+                        )
+                        val ctaBg = when {
+                            canPlayUpNext && isCtaHovered -> Color(0xFFE2E8F0)
+                            canPlayUpNext -> ClotubeStudioTokens.StudioWhite
+                            isCompleted -> Color(0x2410B981)
+                            else -> Color(0x10FFFFFF)
+                        }
+                        val ctaBorder = when {
+                            canPlayUpNext -> Color.White.copy(alpha = 0.6f)
+                            isCompleted -> Color(0x5210B981)
+                            else -> Color(0x1AFFFFFF)
+                        }
 
-                        Surface(
-                            shape = RoundedCornerShape(8.dp),
-                            color = when {
-                                canPlayUpNext && isCtaHovered -> Color(0xFFE2E8F0)
-                                canPlayUpNext -> ClotubeStudioTokens.StudioWhite
-                                isCompleted -> Color(0x1F10B981)
-                                else -> ClotubeStudioTokens.RecessedChrome
-                            },
+                        Box(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .height(32.dp)
-                                .clip(RoundedCornerShape(8.dp))
+                                .graphicsLayer {
+                                    scaleX = ctaScale
+                                    scaleY = ctaScale
+                                }
+                                .clip(RoundedCornerShape(999.dp))
+                                .background(ctaBg)
+                                .border(1.dp, ctaBorder, RoundedCornerShape(999.dp))
                                 .hoverable(ctaInteraction)
                                 .then(
                                     if (canPlayUpNext) {
@@ -2294,28 +2475,23 @@ private fun SequencesViewContent(
                                     } else {
                                         Modifier
                                     }
-                                )
+                                ),
+                            contentAlignment = Alignment.Center
                         ) {
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxSize()
-                                    .padding(horizontal = 10.dp),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Text(
-                                    text = ctaText,
-                                    color = when {
-                                        canPlayUpNext -> ClotubeStudioTokens.StudioWhiteInk
-                                        isCompleted -> Color(0xFF6EE7B7)
-                                        else -> ClotubeStudioTokens.TextMuted
-                                    },
-                                    fontSize = 11.sp,
-                                    fontWeight = if (canPlayUpNext) FontWeight.Bold else FontWeight.SemiBold,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                    style = ClotubeStudioTokens.TabularNumericStyle
-                                )
-                            }
+                            Text(
+                                text = ctaText,
+                                color = when {
+                                    canPlayUpNext -> ClotubeStudioTokens.StudioWhiteInk
+                                    isCompleted -> Color(0xFF6EE7B7)
+                                    else -> ClotubeStudioTokens.TextMuted
+                                },
+                                fontSize = 11.sp,
+                                fontWeight = if (canPlayUpNext) FontWeight.Bold else FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                style = ClotubeStudioTokens.TabularNumericStyle,
+                                modifier = Modifier.padding(horizontal = 12.dp)
+                            )
                         }
                     }
                 }
@@ -2330,6 +2506,7 @@ private fun SequencesViewContent(
             val upNext = activeSummary.upNextStep
             val canPlayActiveUpNext = upNext?.matchedDriveMedia != null
             val isActiveCompleted = upNext == null && activeSummary.totalCount > 0
+            var arrangeBounceTrigger by remember { mutableIntStateOf(0) }
 
             Row(
                 modifier = Modifier
@@ -2377,17 +2554,37 @@ private fun SequencesViewContent(
                 ) {
                     val activeCtaInteraction = remember { MutableInteractionSource() }
                     val isActiveCtaHovered by activeCtaInteraction.collectIsHoveredAsState()
-                    Surface(
-                        shape = RoundedCornerShape(8.dp),
-                        color = when {
-                            canPlayActiveUpNext && isActiveCtaHovered -> Color(0xFFE2E8F0)
-                            canPlayActiveUpNext -> ClotubeStudioTokens.StudioWhite
-                            isActiveCompleted -> Color(0x1F10B981)
-                            else -> ClotubeStudioTokens.RecessedChrome
-                        },
+                    val isActiveCtaPressed by activeCtaInteraction.collectIsPressedAsState()
+                    val activeCtaScale by animateFloatAsState(
+                        targetValue = if (canPlayActiveUpNext && isActiveCtaPressed) 0.95f else 1f,
+                        animationSpec = FluidMotionKit.TactilePress,
+                        label = "active_seq_cta_scale"
+                    )
+                    Box(
                         modifier = Modifier
                             .height(34.dp)
-                            .clip(RoundedCornerShape(8.dp))
+                            .graphicsLayer {
+                                scaleX = activeCtaScale
+                                scaleY = activeCtaScale
+                            }
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(
+                                when {
+                                    canPlayActiveUpNext && isActiveCtaHovered -> Color(0xFFE2E8F0)
+                                    canPlayActiveUpNext -> ClotubeStudioTokens.StudioWhite
+                                    isActiveCompleted -> Color(0x2410B981)
+                                    else -> Color(0x10FFFFFF)
+                                }
+                            )
+                            .border(
+                                1.dp,
+                                when {
+                                    canPlayActiveUpNext -> Color.White.copy(alpha = 0.6f)
+                                    isActiveCompleted -> Color(0x5210B981)
+                                    else -> Color(0x1CFFFFFF)
+                                },
+                                RoundedCornerShape(999.dp)
+                            )
                             .hoverable(activeCtaInteraction)
                             .then(
                                 if (canPlayActiveUpNext) {
@@ -2402,47 +2599,63 @@ private fun SequencesViewContent(
                                     Modifier
                                 }
                             )
+                            .padding(horizontal = 15.dp),
+                        contentAlignment = Alignment.Center
                     ) {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxHeight()
-                                .padding(horizontal = 14.dp),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Text(
-                                text = when {
-                                    activeSummary.totalCount == 0 -> "Empty"
-                                    isActiveCompleted -> "Completed"
-                                    canPlayActiveUpNext -> "▶ Up Next: #${upNext?.item?.orderIndex} ${upNext?.item?.title}"
-                                    else -> "Not in Drive"
-                                },
-                                color = when {
-                                    canPlayActiveUpNext -> ClotubeStudioTokens.StudioWhiteInk
-                                    isActiveCompleted -> Color(0xFF6EE7B7)
-                                    else -> ClotubeStudioTokens.TextMuted
-                                },
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.Bold,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                style = ClotubeStudioTokens.TabularNumericStyle
-                            )
-                        }
+                        Text(
+                            text = when {
+                                activeSummary.totalCount == 0 -> "Empty"
+                                isActiveCompleted -> "Completed"
+                                canPlayActiveUpNext -> "▶ Up Next: #${upNext?.item?.orderIndex} ${upNext?.item?.title}"
+                                else -> "Not in Drive"
+                            },
+                            color = when {
+                                canPlayActiveUpNext -> ClotubeStudioTokens.StudioWhiteInk
+                                isActiveCompleted -> Color(0xFF6EE7B7)
+                                else -> ClotubeStudioTokens.TextMuted
+                            },
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            style = ClotubeStudioTokens.TabularNumericStyle
+                        )
                     }
 
                     val arrangeInteraction = remember { MutableInteractionSource() }
                     val isArrangeHovered by arrangeInteraction.collectIsHoveredAsState()
-                    Surface(
-                        shape = RoundedCornerShape(8.dp),
-                        color = if (isArrangeHovered) ClotubeStudioTokens.ElevatedHover else ClotubeStudioTokens.ElevatedSurface,
+                    val isArrangePressed by arrangeInteraction.collectIsPressedAsState()
+                    val arrangeScale by animateFloatAsState(
+                        targetValue = if (isArrangePressed) 0.95f else 1f,
+                        animationSpec = FluidMotionKit.TactilePress,
+                        label = "arrange_btn_scale"
+                    )
+                    val arrangeBg by animateColorAsState(
+                        targetValue = if (isArrangeHovered) Color(0x21FFFFFF) else Color(0x12FFFFFF),
+                        animationSpec = tween(durationMillis = 150, easing = FluidMotionKit.CinemaDecel),
+                        label = "arrange_btn_bg"
+                    )
+                    val arrangeBorder by animateColorAsState(
+                        targetValue = if (isArrangeHovered) Color(0x3AFFFFFF) else Color(0x22FFFFFF),
+                        animationSpec = tween(durationMillis = 150, easing = FluidMotionKit.CinemaDecel),
+                        label = "arrange_btn_border"
+                    )
+                    Box(
                         modifier = Modifier
                             .height(34.dp)
-                            .clip(RoundedCornerShape(8.dp))
+                            .graphicsLayer {
+                                scaleX = arrangeScale
+                                scaleY = arrangeScale
+                            }
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(arrangeBg)
+                            .border(1.dp, arrangeBorder, RoundedCornerShape(999.dp))
                             .hoverable(arrangeInteraction)
                             .clickable(
                                 interactionSource = arrangeInteraction,
                                 indication = null
                             ) {
+                                arrangeBounceTrigger++
                                 coroutineScope.launch {
                                     withContext(Dispatchers.IO) {
                                         DesktopSequenceManager.autoArrangeSequence(userEmail, sequence.id)
@@ -2451,11 +2664,10 @@ private fun SequencesViewContent(
                                 }
                             }
                             .pointerHoverIcon(PointerIcon.Hand)
+                            .padding(horizontal = 13.dp),
+                        contentAlignment = Alignment.Center
                     ) {
                         Row(
-                            modifier = Modifier
-                                .fillMaxHeight()
-                                .padding(horizontal = 12.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
@@ -2463,7 +2675,9 @@ private fun SequencesViewContent(
                                 imageVector = Icons.Rounded.AutoAwesome,
                                 contentDescription = "Auto-Arrange in Release Order",
                                 tint = ClotubeStudioTokens.SoftIce,
-                                modifier = Modifier.size(14.dp)
+                                modifier = Modifier
+                                    .size(14.dp)
+                                    .symbolBounce(arrangeBounceTrigger, peakScale = 1.25f, durationMs = 300)
                             )
                             Text(
                                 text = "Auto-Arrange in Release Order",
@@ -2476,12 +2690,32 @@ private fun SequencesViewContent(
 
                     val deleteInteraction = remember { MutableInteractionSource() }
                     val isDeleteHovered by deleteInteraction.collectIsHoveredAsState()
-                    Surface(
-                        shape = RoundedCornerShape(8.dp),
-                        color = if (isDeleteHovered) Color(0x1AE11D48) else ClotubeStudioTokens.ElevatedSurface,
+                    val isDeletePressed by deleteInteraction.collectIsPressedAsState()
+                    val deleteScale by animateFloatAsState(
+                        targetValue = if (isDeletePressed) 0.90f else 1f,
+                        animationSpec = FluidMotionKit.TactilePress,
+                        label = "seq_delete_scale"
+                    )
+                    val deleteBg by animateColorAsState(
+                        targetValue = if (isDeleteHovered) Color(0x26E11D48) else Color(0x12FFFFFF),
+                        animationSpec = tween(durationMillis = 150, easing = FluidMotionKit.CinemaDecel),
+                        label = "seq_delete_bg"
+                    )
+                    val deleteBorder by animateColorAsState(
+                        targetValue = if (isDeleteHovered) Color(0x52FB7185) else Color(0x22FFFFFF),
+                        animationSpec = tween(durationMillis = 150, easing = FluidMotionKit.CinemaDecel),
+                        label = "seq_delete_border"
+                    )
+                    Box(
                         modifier = Modifier
                             .size(34.dp)
-                            .clip(RoundedCornerShape(8.dp))
+                            .graphicsLayer {
+                                scaleX = deleteScale
+                                scaleY = deleteScale
+                            }
+                            .clip(CircleShape)
+                            .background(deleteBg)
+                            .border(1.dp, deleteBorder, CircleShape)
                             .hoverable(deleteInteraction)
                             .clickable(
                                 interactionSource = deleteInteraction,
@@ -2494,16 +2728,15 @@ private fun SequencesViewContent(
                                     DesktopSequenceSync.pushLocalSequences(userEmail, accessToken)
                                 }
                             }
-                            .pointerHoverIcon(PointerIcon.Hand)
+                            .pointerHoverIcon(PointerIcon.Hand),
+                        contentAlignment = Alignment.Center
                     ) {
-                        Box(contentAlignment = Alignment.Center) {
-                            Icon(
-                                imageVector = Icons.Rounded.DeleteOutline,
-                                contentDescription = "Delete sequence",
-                                tint = if (isDeleteHovered) Color(0xFFFB7185) else ClotubeStudioTokens.TextSecondary,
-                                modifier = Modifier.size(16.dp)
-                            )
-                        }
+                        Icon(
+                            imageVector = Icons.Rounded.DeleteOutline,
+                            contentDescription = "Delete sequence",
+                            tint = if (isDeleteHovered) Color(0xFFFB7185) else ClotubeStudioTokens.TextSecondary,
+                            modifier = Modifier.size(16.dp)
+                        )
                     }
                 }
             }
@@ -2677,8 +2910,12 @@ private fun SequencePosterThumbnail(
             .width(42.dp)
             .height(56.dp)
             .clip(RoundedCornerShape(8.dp))
-            .background(Color(0xFF161E2E))
-            .border(1.dp, Color(0xFF222B3D), RoundedCornerShape(8.dp)),
+            .background(Color(0x5506090F))
+            .border(
+                1.dp,
+                Brush.linearGradient(listOf(Color(0x36FFFFFF), Color(0x0EFFFFFF))),
+                RoundedCornerShape(8.dp)
+            ),
         contentAlignment = Alignment.Center
     ) {
         if (stepThumbBitmap != null) {
@@ -2717,23 +2954,71 @@ private fun SequenceStepRow(
     val inDrive = step.matchedDriveMedia != null
     val interactionSource = remember { MutableInteractionSource() }
     val isHovered by interactionSource.collectIsHoveredAsState()
+    val isPressed by interactionSource.collectIsPressedAsState()
+    val glassConfig = LocalAmbientGlassConfig.current
+    var checkBounceTrigger by remember { mutableIntStateOf(0) }
 
-    val rowBorderBrush = if (isHovered) {
-        Brush.verticalGradient(listOf(Color(0x55FFFFFF), Color(0x14FFFFFF)))
-    } else {
-        Brush.verticalGradient(listOf(Color(0xFF222B3D), Color(0xFF131824)))
-    }
+    val rowScale by animateFloatAsState(
+        targetValue = if (isPressed) 0.994f else 1f,
+        animationSpec = FluidMotionKit.TactilePress,
+        label = "seq_step_scale"
+    )
+    val rowBg by animateColorAsState(
+        targetValue = when {
+            isUpNext && isHovered -> Color(0x205B9BF8)
+            isUpNext -> Color(0x145B9BF8)
+            isHovered -> Color(0x16FFFFFF)
+            else -> Color(0x0BFFFFFF)
+        },
+        animationSpec = tween(durationMillis = 150, easing = FluidMotionKit.CinemaDecel),
+        label = "seq_step_bg"
+    )
+    val rowTopRim by animateColorAsState(
+        targetValue = when {
+            isUpNext -> ClotubeStudioTokens.SoftIce.copy(alpha = 0.56f)
+            isHovered -> Color.White.copy(alpha = 0.30f * glassConfig.rimIntensity)
+            else -> Color.White.copy(alpha = 0.16f * glassConfig.rimIntensity)
+        },
+        animationSpec = tween(durationMillis = 150, easing = FluidMotionKit.CinemaDecel),
+        label = "seq_step_top_rim"
+    )
+    val rowBottomRim by animateColorAsState(
+        targetValue = when {
+            isUpNext -> ClotubeStudioTokens.CinemaCobalt.copy(alpha = 0.56f)
+            isHovered -> glassConfig.tintColor.copy(alpha = 0.28f * glassConfig.rimIntensity)
+            else -> ClotubeStudioTokens.SoftIce.copy(alpha = 0.08f * glassConfig.rimIntensity)
+        },
+        animationSpec = tween(durationMillis = 150, easing = FluidMotionKit.CinemaDecel),
+        label = "seq_step_bottom_rim"
+    )
+    val rowShape = RoundedCornerShape(14.dp)
 
-    Surface(
+    Box(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(10.dp))
+            .graphicsLayer {
+                scaleX = rowScale
+                scaleY = rowScale
+            }
+            .clip(rowShape)
+            .background(rowBg)
+            .background(
+                Brush.linearGradient(
+                    colors = listOf(
+                        Color.White.copy(alpha = if (isHovered) 0.06f else 0.03f),
+                        Color.Transparent,
+                        glassConfig.tintColor.copy(alpha = if (isUpNext) 0.08f else 0.03f)
+                    )
+                )
+            )
+            .border(
+                width = 1.dp,
+                brush = Brush.linearGradient(listOf(rowTopRim, Color(0x0AFFFFFF), rowBottomRim)),
+                shape = rowShape
+            )
             .hoverable(interactionSource)
             .clickable(interactionSource = interactionSource, indication = null) { onOpenMedia() }
-            .pointerHoverIcon(PointerIcon.Hand),
-        shape = RoundedCornerShape(10.dp),
-        color = if (isHovered) ClotubeStudioTokens.ElevatedHover else ClotubeStudioTokens.ElevatedSurface,
-        border = BorderStroke(width = 1.dp, brush = rowBorderBrush)
+            .pointerHoverIcon(PointerIcon.Hand)
     ) {
         Box(modifier = Modifier.fillMaxWidth()) {
             if (isUpNext) {
@@ -2742,9 +3027,13 @@ private fun SequenceStepRow(
                         .align(Alignment.CenterStart)
                         .padding(vertical = 8.dp)
                         .width(3.dp)
-                        .height(32.dp)
-                        .clip(RoundedCornerShape(topEnd = 2.dp, bottomEnd = 2.dp))
-                        .background(ClotubeStudioTokens.CinemaCobalt)
+                        .height(34.dp)
+                        .clip(RoundedCornerShape(topEnd = 3.dp, bottomEnd = 3.dp))
+                        .background(
+                            Brush.verticalGradient(
+                                listOf(ClotubeStudioTokens.SoftIce, ClotubeStudioTokens.CinemaCobalt)
+                            )
+                        )
                 )
             }
 
@@ -2757,17 +3046,19 @@ private fun SequenceStepRow(
             ) {
                 Box(
                     modifier = Modifier
-                        .size(18.dp)
-                        .clip(RoundedCornerShape(5.dp))
-                        .background(if (step.isWatched) Color(0xFF10B981) else Color.Transparent)
-                        .then(
-                            if (!step.isWatched) {
-                                Modifier.border(1.5.dp, Color(0xFF2C364B), RoundedCornerShape(5.dp))
-                            } else {
-                                Modifier
-                            }
+                        .size(20.dp)
+                        .symbolBounce(checkBounceTrigger, peakScale = 1.24f, durationMs = 260)
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(if (step.isWatched) Color(0xD910B981) else Color(0x10FFFFFF))
+                        .border(
+                            1.dp,
+                            if (step.isWatched) Color(0xFF6EE7B7).copy(alpha = 0.72f) else Color(0x30FFFFFF),
+                            RoundedCornerShape(6.dp)
                         )
-                        .clickable { onToggleWatched(!step.isWatched) }
+                        .clickable {
+                            checkBounceTrigger++
+                            onToggleWatched(!step.isWatched)
+                        }
                         .pointerHoverIcon(PointerIcon.Hand),
                     contentAlignment = Alignment.Center
                 ) {
@@ -2776,14 +3067,14 @@ private fun SequenceStepRow(
                             imageVector = Icons.Rounded.Check,
                             contentDescription = "Watched",
                             tint = Color.White,
-                            modifier = Modifier.size(13.dp)
+                            modifier = Modifier.size(13.5.dp)
                         )
                     }
                 }
 
                 Text(
                     text = "#%02d".format(item.orderIndex),
-                    color = if (isUpNext) ClotubeStudioTokens.CinemaCobalt else ClotubeStudioTokens.TextSecondary,
+                    color = if (isUpNext) ClotubeStudioTokens.SoftIce else ClotubeStudioTokens.TextSecondary,
                     fontSize = 13.sp,
                     fontWeight = FontWeight.Bold,
                     style = ClotubeStudioTokens.TabularNumericStyle,
@@ -2821,102 +3112,161 @@ private fun SequenceStepRow(
                     }
                 }
 
-                Surface(
-                    shape = RoundedCornerShape(6.dp),
-                    color = if (inDrive) Color(0x1F10B981) else ClotubeStudioTokens.RecessedChrome,
-                    border = if (inDrive) BorderStroke(1.dp, Color(0x4010B981)) else null
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(if (inDrive) Color(0x2410B981) else Color(0x10FFFFFF))
+                        .border(
+                            1.dp,
+                            if (inDrive) Color(0x5210B981) else Color(0x1CFFFFFF),
+                            RoundedCornerShape(999.dp)
+                        )
+                        .padding(horizontal = 10.dp, vertical = 4.dp)
                 ) {
                     Text(
                         text = if (inDrive) "In Drive" else "Not in Drive",
                         color = if (inDrive) Color(0xFF6EE7B7) else ClotubeStudioTokens.TextMuted,
                         fontSize = 11.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                        fontWeight = FontWeight.SemiBold
                     )
                 }
 
                 val markAllInteraction = remember { MutableInteractionSource() }
                 val isMarkAllHovered by markAllInteraction.collectIsHoveredAsState()
-                Surface(
-                    shape = RoundedCornerShape(6.dp),
-                    color = if (isMarkAllHovered) ClotubeStudioTokens.ElevatedHover else ClotubeStudioTokens.RecessedChrome,
+                val isMarkAllPressed by markAllInteraction.collectIsPressedAsState()
+                val markAllScale by animateFloatAsState(
+                    targetValue = if (isMarkAllPressed) 0.95f else 1f,
+                    animationSpec = FluidMotionKit.TactilePress,
+                    label = "mark_all_scale"
+                )
+                val markAllBg by animateColorAsState(
+                    targetValue = if (isMarkAllHovered) Color(0x20FFFFFF) else Color(0x10FFFFFF),
+                    animationSpec = tween(durationMillis = 140, easing = FluidMotionKit.CinemaDecel),
+                    label = "mark_all_bg"
+                )
+                val markAllBorder by animateColorAsState(
+                    targetValue = if (isMarkAllHovered) Color(0x36FFFFFF) else Color(0x1EFFFFFF),
+                    animationSpec = tween(durationMillis = 140, easing = FluidMotionKit.CinemaDecel),
+                    label = "mark_all_border"
+                )
+                Box(
                     modifier = Modifier
-                        .clip(RoundedCornerShape(6.dp))
+                        .graphicsLayer {
+                            scaleX = markAllScale
+                            scaleY = markAllScale
+                        }
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(markAllBg)
+                        .border(1.dp, markAllBorder, RoundedCornerShape(999.dp))
                         .hoverable(markAllInteraction)
                         .clickable(
                             interactionSource = markAllInteraction,
                             indication = null
                         ) { onMarkAllUpToHereWatched() }
                         .pointerHoverIcon(PointerIcon.Hand)
+                        .padding(horizontal = 11.dp, vertical = 5.dp)
                 ) {
                     Text(
                         text = "Mark all up to here watched",
-                        color = if (isMarkAllHovered) ClotubeStudioTokens.TextPrimary else ClotubeStudioTokens.TextSecondary,
+                        color = if (isMarkAllHovered) Color.White else ClotubeStudioTokens.TextSecondary,
                         fontSize = 11.sp,
-                        fontWeight = FontWeight.Medium,
-                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp)
+                        fontWeight = FontWeight.Medium
                     )
                 }
 
-                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
                     val upInteraction = remember { MutableInteractionSource() }
                     val isUpHovered by upInteraction.collectIsHoveredAsState()
-                    Surface(
-                        shape = RoundedCornerShape(6.dp),
-                        color = if (!isFirst && isUpHovered) ClotubeStudioTokens.ElevatedHover else ClotubeStudioTokens.RecessedChrome,
+                    val isUpPressed by upInteraction.collectIsPressedAsState()
+                    val upScale by animateFloatAsState(
+                        targetValue = if (!isFirst && isUpPressed) 0.88f else 1f,
+                        animationSpec = FluidMotionKit.TactilePress,
+                        label = "seq_up_scale"
+                    )
+                    Box(
                         modifier = Modifier
                             .size(28.dp)
-                            .clip(RoundedCornerShape(6.dp))
+                            .graphicsLayer {
+                                scaleX = upScale
+                                scaleY = upScale
+                            }
+                            .clip(CircleShape)
+                            .background(if (!isFirst && isUpHovered) Color(0x22FFFFFF) else Color(0x0EFFFFFF))
+                            .border(
+                                1.dp,
+                                when {
+                                    isFirst -> Color(0x10FFFFFF)
+                                    isUpHovered -> Color(0x36FFFFFF)
+                                    else -> Color(0x1EFFFFFF)
+                                },
+                                CircleShape
+                            )
                             .hoverable(upInteraction)
                             .clickable(
                                 enabled = !isFirst,
                                 interactionSource = upInteraction,
                                 indication = null
                             ) { onMoveUp() }
-                            .pointerHoverIcon(if (!isFirst) PointerIcon.Hand else PointerIcon.Default)
+                            .pointerHoverIcon(if (!isFirst) PointerIcon.Hand else PointerIcon.Default),
+                        contentAlignment = Alignment.Center
                     ) {
-                        Box(contentAlignment = Alignment.Center) {
-                            Icon(
-                                imageVector = Icons.Rounded.KeyboardArrowUp,
-                                contentDescription = "Move up",
-                                tint = when {
-                                    isFirst -> Color(0xFF1E2638)
-                                    isUpHovered -> ClotubeStudioTokens.TextPrimary
-                                    else -> ClotubeStudioTokens.TextSecondary
-                                },
-                                modifier = Modifier.size(16.dp)
-                            )
-                        }
+                        Icon(
+                            imageVector = Icons.Rounded.KeyboardArrowUp,
+                            contentDescription = "Move up",
+                            tint = when {
+                                isFirst -> Color(0xFF334155)
+                                isUpHovered -> Color.White
+                                else -> ClotubeStudioTokens.TextSecondary
+                            },
+                            modifier = Modifier.size(16.dp)
+                        )
                     }
 
                     val downInteraction = remember { MutableInteractionSource() }
                     val isDownHovered by downInteraction.collectIsHoveredAsState()
-                    Surface(
-                        shape = RoundedCornerShape(6.dp),
-                        color = if (!isLast && isDownHovered) ClotubeStudioTokens.ElevatedHover else ClotubeStudioTokens.RecessedChrome,
+                    val isDownPressed by downInteraction.collectIsPressedAsState()
+                    val downScale by animateFloatAsState(
+                        targetValue = if (!isLast && isDownPressed) 0.88f else 1f,
+                        animationSpec = FluidMotionKit.TactilePress,
+                        label = "seq_down_scale"
+                    )
+                    Box(
                         modifier = Modifier
                             .size(28.dp)
-                            .clip(RoundedCornerShape(6.dp))
+                            .graphicsLayer {
+                                scaleX = downScale
+                                scaleY = downScale
+                            }
+                            .clip(CircleShape)
+                            .background(if (!isLast && isDownHovered) Color(0x22FFFFFF) else Color(0x0EFFFFFF))
+                            .border(
+                                1.dp,
+                                when {
+                                    isLast -> Color(0x10FFFFFF)
+                                    isDownHovered -> Color(0x36FFFFFF)
+                                    else -> Color(0x1EFFFFFF)
+                                },
+                                CircleShape
+                            )
                             .hoverable(downInteraction)
                             .clickable(
                                 enabled = !isLast,
                                 interactionSource = downInteraction,
                                 indication = null
                             ) { onMoveDown() }
-                            .pointerHoverIcon(if (!isLast) PointerIcon.Hand else PointerIcon.Default)
+                            .pointerHoverIcon(if (!isLast) PointerIcon.Hand else PointerIcon.Default),
+                        contentAlignment = Alignment.Center
                     ) {
-                        Box(contentAlignment = Alignment.Center) {
-                            Icon(
-                                imageVector = Icons.Rounded.KeyboardArrowDown,
-                                contentDescription = "Move down",
-                                tint = when {
-                                    isLast -> Color(0xFF1E2638)
-                                    isDownHovered -> ClotubeStudioTokens.TextPrimary
-                                    else -> ClotubeStudioTokens.TextSecondary
-                                },
-                                modifier = Modifier.size(16.dp)
-                            )
-                        }
+                        Icon(
+                            imageVector = Icons.Rounded.KeyboardArrowDown,
+                            contentDescription = "Move down",
+                            tint = when {
+                                isLast -> Color(0xFF334155)
+                                isDownHovered -> Color.White
+                                else -> ClotubeStudioTokens.TextSecondary
+                            },
+                            modifier = Modifier.size(16.dp)
+                        )
                     }
                 }
             }

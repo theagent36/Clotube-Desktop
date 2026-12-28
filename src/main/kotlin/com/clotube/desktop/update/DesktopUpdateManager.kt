@@ -25,7 +25,7 @@ object DesktopUpdateManager {
         "https://api.github.com/repos/theagent36/Clotube-Desktop/releases/latest"
 
     // Fallback version used only when running via `.\gradlew.bat run` (where jpackage.app-version is null)
-    private const val DEV_FALLBACK_VERSION = "2.4.2"
+    private const val DEV_FALLBACK_VERSION = "2.4.4"
 
     private const val MAX_DOWNLOAD_ATTEMPTS = 5
     private const val CONNECT_TIMEOUT_SEC = 30L
@@ -72,25 +72,32 @@ object DesktopUpdateManager {
     }
 
     private fun getEmbeddedLatestRelease(version: String): CachedReleaseNoteEntry {
-        val targetVersion = if (version.isBlank() || version in listOf("2.0.9", "2.1.1", "2.1.2", "2.1.3", "2.1.4", "2.1.5", "2.1.6", "2.1.7", "2.1.8", "2.2.0", "2.2.1", "2.2.2", "2.2.3", "2.3.0", "2.3.1", "2.4.0", "2.4.1", "2.4.2")) "2.4.2" else version
-        val title = if (targetVersion == "2.4.2") {
-            "Memory Bug Fixes & Installer Stability"
+        val targetVersion = if (version.isBlank() || version in listOf("2.0.9", "2.1.1", "2.1.2", "2.1.3", "2.1.4", "2.1.5", "2.1.6", "2.1.7", "2.1.8", "2.2.0", "2.2.1", "2.2.2", "2.2.3", "2.3.0", "2.3.1", "2.4.0", "2.4.1", "2.4.2", "2.4.3", "2.4.4")) "2.4.4" else version
+        val title = if (targetVersion == "2.4.4") {
+            "BYOK TMDB Key, Watch Party Killfeed & Liquid Glass Polish"
         } else {
             "What's New in Clotube v$targetVersion"
         }
 
         val body = """
-### Fixes & Memory Improvements
-- **Lower Idle & Playback RAM Usage:** Fixed memory bugs causing high idle usage (~500–600 MB), large playback spikes (up to ~1.8 GB), and memory staying elevated after closing a movie.
-- **Byte-Budgeted Image Caches:** Replaced entry-counted image caches with byte-budgeted LRU caches and optimized poster/hero decode caps while preserving artwork provenance locks.
-- **LibVLC & `libmpv` Memory Cleanup:** Explicitly closes native Skia frame bitmaps on LibVLC release, skips eager WGL fallback buffer allocation when PBOs are active, and right-sizes `libmpv` demuxer buffers.
-- **Faster Heap Return & Lower Churn:** Tuned G1GC heap shrinking, added safe post-playback/minimize trimming, shared one `OkHttpClient` pool, and double-buffered the ambient backdrop texture.
-- **MSI Installer Stability:** Disabled the Minimize button on MSI setup dialogs to help prevent the Windows Installer minimize/restore off-screen clipping bug.
+### New Features
+- **Bring Your Own TMDB API Key (BYOK):** Removed the bundled TMDB API key and added device-local credential management (`v3` API Key and `v4` Bearer Token) under **Settings → Account → TMDB API Key**, with live connection testing, automatic `api.tmdb.org` → `api.themoviedb.org` fallback, cache invalidation on key change, and contextual setup prompts/banners in **Discover**, **Global Search**, and **Title Detail**.
+- **Watch Party Live Join/Leave Killfeed:** Added a borderless top-right GPU-animated overlay (`WatchPartyViewerNotificationOverlay`) displaying live viewer join/leave notifications with monotonic staggered choreography and WCAG luminance-adaptive ink contrast across windowed and fullscreen playback.
+- **Watch Party Viewer Names & Host Panel Integration:** Propagated sanitized viewer names across Watch Party handshakes/events (`VIEWER_JOINED` / `VIEWER_LEFT`) and moved series hosting controls into the unified player settings menu with network interface switching.
+
+### UI & Liquid Glass Polish
+- **Join Watch Party & Card Context Menus:** Upgraded `JoinWatchPartyDialog` and `MediaCardContextMenuBox` to `LiquidGlassMorphContainer` droplet morph animations anchored to their trigger bounds, with frosted glass input fields and paste feedback.
+- **Series Detail, Search & Watchlist Dropdowns:** Replaced legacy popups with Liquid Glass overlays for Watch Status, Intro Skipper, Season Selector, and Watchlist dropdowns, plus ambient-tinted spring/rim polish across Watchlist and Sequences cards.
+
+### Fixes & Stability
+- **Instant Mute on Player Teardown:** Immediately mutes (`DirectMemoryVideoPlayer`) and mutes/pauses (`LibMpvVideoPlayer`) before waiting on native thread shutdown so audio stops instantly when exiting playback.
+- **Movie Player Exit & PiP Handoff Safety:** Added `isScreenExiting` and `MovieReuseRef` guards to prevent orphaned native players during screen exit or PiP handoff while initialization is in flight.
+- **Metadata Cache Hardening & Cast Headshots:** Upgraded online metadata caches to schema v2 with atomic writes, shorter retry TTL for sparse entries, and improved IMDb/Wikipedia cast headshot backfilling.
         """.trimIndent()
 
         return CachedReleaseNoteEntry(
             version = targetVersion,
-            tagName = if (targetVersion == "2.4.2") "v2.4.2" else "v$targetVersion",
+            tagName = if (targetVersion == "2.4.4") "v2.4.4" else "v$targetVersion",
             title = title,
             body = body
         )

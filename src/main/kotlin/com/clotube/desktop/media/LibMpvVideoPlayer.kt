@@ -477,8 +477,15 @@ class LibMpvVideoPlayer(
         rdThread?.interrupt()
 
         val finishDestroy = {
-            // Wake mpv off the UI/caller thread so release() never blocks on nativeLifecycleLock.
+            // Immediately mute & pause before waiting for render/event threads so audio stops right away.
             synchronized(nativeLifecycleLock) { mpvCtx }?.let { ctx ->
+                try {
+                    Memory(4L).use { mem ->
+                        mem.setInt(0L, 1)
+                        lib.mpv_set_property(ctx, "mute", MpvConst.MPV_FORMAT_FLAG, mem)
+                        lib.mpv_set_property(ctx, "pause", MpvConst.MPV_FORMAT_FLAG, mem)
+                    }
+                } catch (_: Throwable) {}
                 try { lib.mpv_wakeup(ctx) } catch (_: Throwable) {}
             }
             // Confirm Clotube-MPV-Render has completely exited FIRST so render context init/free

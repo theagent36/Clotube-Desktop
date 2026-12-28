@@ -144,6 +144,14 @@ class WatchPartyCallbackBridge(
         listener?.onPeerCountChanged(connectedGuests)
     }
 
+    override fun onViewerJoined(viewerName: String, peerId: String) {
+        listener?.onViewerJoined(viewerName, peerId)
+    }
+
+    override fun onViewerLeft(viewerName: String, peerId: String) {
+        listener?.onViewerLeft(viewerName, peerId)
+    }
+
     override fun onDisconnected(reason: String) {
         listener?.onDisconnected(reason)
     }

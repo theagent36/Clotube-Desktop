@@ -168,6 +168,9 @@ fun DesktopSeriesPlayerScreen(
     introSkipSeconds: Int = 85,
     accessToken: String = "",
     isGuestWatchParty: Boolean = false,
+    watchPartyActive: Boolean = false,
+    watchPartyGuestCount: Int = 0,
+    watchPartyContent: (@Composable (onDismissMenu: () -> Unit) -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     DesktopSeriesPlayerContent(
@@ -197,6 +200,9 @@ fun DesktopSeriesPlayerScreen(
         introSkipSeconds = introSkipSeconds,
         accessToken = accessToken,
         isGuestWatchParty = isGuestWatchParty,
+        watchPartyActive = watchPartyActive,
+        watchPartyGuestCount = watchPartyGuestCount,
+        watchPartyContent = watchPartyContent,
         modifier = modifier
     )
 }
@@ -358,6 +364,9 @@ private fun DesktopSeriesPlayerContent(
     introSkipSeconds: Int = 85,
     accessToken: String = "",
     isGuestWatchParty: Boolean = false,
+    watchPartyActive: Boolean = false,
+    watchPartyGuestCount: Int = 0,
+    watchPartyContent: (@Composable (onDismissMenu: () -> Unit) -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val latestIsPlayerOwnedByPip by rememberUpdatedState(isPlayerOwnedByPip)
@@ -1406,6 +1415,11 @@ private fun DesktopSeriesPlayerContent(
             onSelectSpeed = { speed ->
                 currentSpeed = speed
                 player?.setPlaybackRate(speed)
+            },
+            watchPartyActive = watchPartyActive,
+            watchPartyGuestCount = watchPartyGuestCount,
+            watchPartyContent = watchPartyContent?.let { contentBuilder ->
+                { contentBuilder { showSettingsMenu = false } }
             },
             infoContent = {
                 VideoPlaybackStatsContent(

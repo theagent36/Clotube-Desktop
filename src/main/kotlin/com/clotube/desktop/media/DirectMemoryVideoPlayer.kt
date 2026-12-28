@@ -1039,6 +1039,9 @@ class DirectMemoryVideoPlayer(
         Thread({
             synchronized(nativeLifecycleLock) {
                 try {
+                    mediaPlayer.audio().setMute(true)
+                } catch (_: Throwable) {}
+                try {
                     mediaPlayer.controls().stop()
                 } catch (_: Throwable) {}
                 try {

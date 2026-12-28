@@ -30,6 +30,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.*
@@ -43,8 +44,10 @@ import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -55,10 +58,26 @@ import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.PointerIcon
 import androidx.compose.ui.input.pointer.pointerHoverIcon
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInParent
+import androidx.compose.ui.platform.LocalUriHandler
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
+import com.clotube.desktop.data.DesktopTmdbKeyManager
 import com.clotube.desktop.ui.components.PacedLoadingSpinner
+import com.clotube.desktop.ui.components.TmdbGlassPalette
+import com.clotube.desktop.ui.components.TmdbPrimaryCobaltButton
+import com.clotube.desktop.ui.components.TmdbSecondaryGlassButton
+import com.clotube.desktop.ui.components.TmdbStatusPill
 import com.clotube.desktop.ui.motion.FluidMotionKit
+import com.clotube.desktop.ui.motion.LiquidGlassPill
+import com.clotube.desktop.ui.motion.LocalAmbientGlassConfig
+import com.clotube.desktop.ui.motion.rememberFocusGatedRotation
+import com.clotube.desktop.ui.motion.symbolBounce
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
 import com.clotube.desktop.data.DesktopAppSettings
@@ -86,10 +105,37 @@ fun DesktopSettingsScreen(
     onSignOut: () -> Unit,
     onRescanLibrary: () -> Unit = {},
     onClearWatchHistory: () -> Unit = {},
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    focusTmdb: Boolean = false,
+    focusTmdbTrigger: Int = 0
 ) {
     var activeTab by remember { mutableStateOf(SettingsTab.ACCOUNT) }
     val scope = rememberCoroutineScope()
+    val accountScrollState = rememberScrollState()
+    var tmdbCardTopPx by remember { mutableIntStateOf(0) }
+    val tmdbPulseGlow = remember { Animatable(0f) }
+
+    LaunchedEffect(focusTmdb, focusTmdbTrigger) {
+        if (focusTmdb || focusTmdbTrigger > 0) {
+            activeTab = SettingsTab.ACCOUNT
+            delay(80L)
+            val targetPx = (tmdbCardTopPx - 24).coerceAtLeast(0)
+            launch {
+                runCatching {
+                    accountScrollState.animateScrollTo(
+                        value = targetPx,
+                        animationSpec = tween(durationMillis = 420, easing = FluidMotionKit.CinemaDecel)
+                    )
+                }
+            }
+            tmdbPulseGlow.snapTo(0f)
+            repeat(3) {
+                tmdbPulseGlow.animateTo(1f, tween(durationMillis = 380, easing = FluidMotionKit.CinemaDecel))
+                tmdbPulseGlow.animateTo(0.18f, tween(durationMillis = 420, easing = FastOutLinearInEasing))
+            }
+            tmdbPulseGlow.animateTo(0f, tween(durationMillis = 320, easing = FastOutLinearInEasing))
+        }
+    }
 
     var cacheSizeBytes by remember { mutableLongStateOf(0L) }
     var isCacheClearing by remember { mutableStateOf(false) }
@@ -310,10 +356,11 @@ fun DesktopSettingsScreen(
                 },
                 label = "SettingsPageTransition"
             ) { currentTab ->
+                val tabScrollState = if (currentTab == SettingsTab.ACCOUNT) accountScrollState else rememberScrollState()
                 Column(
                     modifier = Modifier
                         .fillMaxSize()
-                        .verticalScroll(rememberScrollState())
+                        .verticalScroll(tabScrollState)
                         .padding(horizontal = 36.dp, vertical = 28.dp),
                     verticalArrangement = Arrangement.spacedBy(24.dp)
                 ) {
@@ -448,6 +495,14 @@ fun DesktopSettingsScreen(
                                 }
                             }
                         }
+
+                        TmdbApiKeySettingsCard(
+                            pulseGlow = tmdbPulseGlow.value,
+                            onShowToast = ::showToast,
+                            modifier = Modifier.onGloballyPositioned { coords ->
+                                tmdbCardTopPx = coords.positionInParent().y.toInt()
+                            }
+                        )
                     }
 
                     SettingsTab.PLAYBACK -> {
@@ -1148,6 +1203,493 @@ private fun DestructiveConfirmationDialog(
                     )
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun TmdbApiKeySettingsCard(
+    pulseGlow: Float,
+    onShowToast: (String) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val savedCred by DesktopTmdbKeyManager.credentialState.collectAsState()
+    val authError by DesktopTmdbKeyManager.authErrorState.collectAsState()
+    val scope = rememberCoroutineScope()
+    val uriHandler = LocalUriHandler.current
+    val glassConfig = LocalAmbientGlassConfig.current
+
+    var keyInput by remember { mutableStateOf(savedCred) }
+    var lastSyncedSavedCred by remember { mutableStateOf(savedCred) }
+    var showKeyText by remember { mutableStateOf(false) }
+    var isInputFocused by remember { mutableStateOf(false) }
+    var isTesting by remember { mutableStateOf(false) }
+    var feedbackMessage by remember { mutableStateOf<String?>(null) }
+    var feedbackIsSuccess by remember { mutableStateOf(false) }
+    var keyBounceTrigger by remember { mutableIntStateOf(0) }
+
+    LaunchedEffect(savedCred) {
+        if (savedCred != lastSyncedSavedCred) {
+            keyInput = savedCred
+            lastSyncedSavedCred = savedCred
+        }
+    }
+
+    val sanitizedInput = remember(keyInput) { DesktopTmdbKeyManager.sanitizeCredential(keyInput) }
+    val inputIsBearer = remember(sanitizedInput) { DesktopTmdbKeyManager.isBearerToken(sanitizedInput) }
+    val testSpinAngle = rememberFocusGatedRotation(active = isTesting, periodMs = 850)
+
+    val cardShape = remember { RoundedCornerShape(14.dp) }
+    val borderBrush = when {
+        pulseGlow > 0.01f -> Brush.linearGradient(
+            colors = listOf(
+                TmdbGlassPalette.CobaltStart.copy(alpha = (0.35f + 0.65f * pulseGlow).coerceIn(0f, 1f)),
+                TmdbGlassPalette.SoftIce.copy(alpha = (0.28f + 0.62f * pulseGlow).coerceIn(0f, 1f)),
+                TmdbGlassPalette.CobaltEnd.copy(alpha = (0.35f + 0.65f * pulseGlow).coerceIn(0f, 1f))
+            )
+        )
+        !authError.isNullOrBlank() -> Brush.linearGradient(
+            colors = listOf(
+                TmdbGlassPalette.WarningBorder,
+                Color.White.copy(alpha = 0.12f * glassConfig.rimIntensity),
+                TmdbGlassPalette.WarningBorder.copy(alpha = 0.55f)
+            )
+        )
+        else -> Brush.linearGradient(
+            colors = listOf(
+                Color.White.copy(alpha = 0.18f * glassConfig.rimIntensity),
+                Color.White.copy(alpha = 0.05f * glassConfig.rimIntensity),
+                TmdbGlassPalette.SoftIce.copy(alpha = 0.14f * glassConfig.rimIntensity)
+            )
+        )
+    }
+
+    val (statusLabel, statusAccent) = when {
+        savedCred.isNotBlank() && authError.isNullOrBlank() -> {
+            val modeLabel = if (DesktopTmdbKeyManager.isBearerToken(savedCred)) "Connected (v4)" else "Connected (v3)"
+            modeLabel to TmdbGlassPalette.Emerald
+        }
+        !authError.isNullOrBlank() -> "Key Rejected (401)" to TmdbGlassPalette.WarningAmber
+        else -> "Not Set" to ClotubeStudioTokens.TextMuted
+    }
+
+    Box(
+        modifier = modifier
+            .fillMaxWidth()
+            .then(
+                if (pulseGlow > 0.01f) {
+                    Modifier.shadow(
+                        elevation = (10f * pulseGlow).dp,
+                        shape = cardShape,
+                        ambientColor = TmdbGlassPalette.CobaltStart.copy(alpha = 0.45f * pulseGlow),
+                        spotColor = TmdbGlassPalette.CobaltEnd.copy(alpha = 0.55f * pulseGlow)
+                    )
+                } else {
+                    Modifier
+                }
+            )
+            .clip(cardShape)
+            .background(TmdbGlassPalette.GlassBase.copy(alpha = glassConfig.glassAlpha.coerceIn(0.84f, 0.94f)))
+            .background(
+                Brush.linearGradient(
+                    colors = listOf(
+                        Color.White.copy(alpha = 0.05f * glassConfig.rimIntensity),
+                        Color.Transparent,
+                        TmdbGlassPalette.CobaltEnd.copy(alpha = (0.04f + 0.06f * pulseGlow) * glassConfig.rimIntensity)
+                    )
+                )
+            )
+            .border(
+                width = (1f + 0.75f * pulseGlow).dp,
+                brush = borderBrush,
+                shape = cardShape
+            )
+            .padding(20.dp)
+    ) {
+        Column(
+            modifier = Modifier.fillMaxWidth(),
+            verticalArrangement = Arrangement.spacedBy(14.dp)
+        ) {
+            // 1. Header Row
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(38.dp)
+                            .symbolBounce(trigger = keyBounceTrigger, peakScale = 1.2f, durationMs = 340)
+                            .clip(RoundedCornerShape(11.dp))
+                            .background(statusAccent.copy(alpha = 0.14f))
+                            .border(1.dp, statusAccent.copy(alpha = 0.34f), RoundedCornerShape(11.dp)),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Key,
+                            contentDescription = null,
+                            tint = statusAccent,
+                            modifier = Modifier.size(19.dp)
+                        )
+                    }
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(
+                            text = "TMDB API Key",
+                            color = ClotubeStudioTokens.TextPrimary,
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Text(
+                            text = "Bring your own v3 API Key or v4 Read Access Token",
+                            color = ClotubeStudioTokens.TextMuted,
+                            fontSize = 11.5.sp
+                        )
+                    }
+                }
+                TmdbStatusPill(label = statusLabel, accentColor = statusAccent)
+            }
+
+            // 2. Helper caption
+            Text(
+                text = "Required for Discover feeds, full global search, ratings, cast portraits, trailers, and recommendations. Stored locally on this PC only (never synced to Drive).",
+                color = ClotubeStudioTokens.TextSecondary,
+                fontSize = 12.sp,
+                lineHeight = 17.sp
+            )
+
+            // 3. Auth error callout
+            if (!authError.isNullOrBlank()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(11.dp))
+                        .background(TmdbGlassPalette.WarningFill)
+                        .border(1.dp, TmdbGlassPalette.WarningBorder, RoundedCornerShape(11.dp))
+                        .padding(horizontal = 12.dp, vertical = 9.dp),
+                    verticalAlignment = Alignment.Top,
+                    horizontalArrangement = Arrangement.spacedBy(9.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.WarningAmber,
+                        contentDescription = null,
+                        tint = TmdbGlassPalette.WarningAmber,
+                        modifier = Modifier.padding(top = 1.dp).size(15.dp)
+                    )
+                    Text(
+                        text = authError!!,
+                        color = Color(0xFFFDE68A),
+                        fontSize = 12.sp,
+                        lineHeight = 16.5.sp,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+            }
+
+            // 4. Masked input glass well
+            val inputShape = remember { RoundedCornerShape(13.dp) }
+            val inputBorderBrush = if (isInputFocused) {
+                Brush.linearGradient(
+                    colors = listOf(TmdbGlassPalette.CobaltStart, TmdbGlassPalette.SoftIce)
+                )
+            } else {
+                Brush.verticalGradient(
+                    colors = listOf(
+                        Color.White.copy(alpha = 0.16f),
+                        Color.White.copy(alpha = 0.06f)
+                    )
+                )
+            }
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(inputShape)
+                    .background(Color(0xB3070A10))
+                    .border(width = 1.dp, brush = inputBorderBrush, shape = inputShape)
+                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
+                    if (keyInput.isEmpty()) {
+                        Text(
+                            text = "Paste TMDB v3 API Key or v4 Bearer Token...",
+                            color = ClotubeStudioTokens.TextMuted,
+                            fontSize = 12.5.sp,
+                            fontFamily = FontFamily.Monospace
+                        )
+                    }
+                    BasicTextField(
+                        value = keyInput,
+                        onValueChange = { keyInput = it },
+                        singleLine = true,
+                        visualTransformation = if (showKeyText) {
+                            VisualTransformation.None
+                        } else {
+                            PasswordVisualTransformation()
+                        },
+                        textStyle = TextStyle(
+                            color = ClotubeStudioTokens.TextPrimary,
+                            fontSize = 12.5.sp,
+                            fontFamily = FontFamily.Monospace,
+                            fontFeatureSettings = "tnum"
+                        ),
+                        cursorBrush = SolidColor(TmdbGlassPalette.SoftIce),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .onFocusChanged { state -> isInputFocused = state.isFocused }
+                    )
+                }
+
+                val eyeInteraction = remember { MutableInteractionSource() }
+                val eyeHovered by eyeInteraction.collectIsHoveredAsState()
+                Box(
+                    modifier = Modifier
+                        .size(28.dp)
+                        .clip(CircleShape)
+                        .background(if (eyeHovered) Color.White.copy(alpha = 0.10f) else Color.Transparent)
+                        .clickable(
+                            interactionSource = eyeInteraction,
+                            indication = null
+                        ) { showKeyText = !showKeyText }
+                        .pointerHoverIcon(PointerIcon.Hand),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = if (showKeyText) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                        contentDescription = if (showKeyText) "Hide credential" else "Show credential",
+                        tint = if (eyeHovered) ClotubeStudioTokens.TextPrimary else ClotubeStudioTokens.TextMuted,
+                        modifier = Modifier.size(16.dp)
+                    )
+                }
+            }
+
+            // 5. Live detected format pill
+            if (sanitizedInput.isNotBlank()) {
+                LiquidGlassPill(cornerRadius = 999.dp) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(6.dp)
+                                .clip(CircleShape)
+                                .background(TmdbGlassPalette.SoftIce)
+                        )
+                        Text(
+                            text = if (inputIsBearer) "Detected: v4 Bearer Token" else "Detected: v3 API Key",
+                            color = TmdbGlassPalette.SoftIce,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                }
+            }
+
+            // 6. Action buttons row
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                TmdbPrimaryCobaltButton(
+                    label = "Save Key",
+                    onClick = {
+                        val cleaned = DesktopTmdbKeyManager.sanitizeCredential(keyInput)
+                        when {
+                            cleaned.isBlank() -> {
+                                feedbackIsSuccess = false
+                                feedbackMessage = "Enter a TMDB v3 API Key or v4 Bearer Token first."
+                            }
+                            cleaned.any { it.isWhitespace() } || cleaned.length < 16 -> {
+                                feedbackIsSuccess = false
+                                feedbackMessage = "Credential looks malformed — remove spaces and check that you copied the full key."
+                            }
+                            else -> {
+                                DesktopTmdbKeyManager.saveCredential(cleaned)
+                                keyInput = cleaned
+                                lastSyncedSavedCred = cleaned
+                                keyBounceTrigger++
+                                feedbackIsSuccess = true
+                                feedbackMessage = "Saved locally. Discover, Search & Movie Details are refreshing automatically."
+                                onShowToast("TMDB API key saved locally")
+                            }
+                        }
+                    }
+                )
+
+                TmdbSecondaryGlassButton(
+                    label = if (isTesting) "Testing..." else "Test Key",
+                    enabled = !isTesting,
+                    leadingContent = {
+                        Icon(
+                            imageVector = Icons.Rounded.Refresh,
+                            contentDescription = null,
+                            tint = if (isTesting) TmdbGlassPalette.SoftIce else ClotubeStudioTokens.TextSecondary,
+                            modifier = Modifier
+                                .size(14.dp)
+                                .graphicsLayer { rotationZ = testSpinAngle }
+                        )
+                    },
+                    onClick = {
+                        val candidate = sanitizedInput.ifBlank { savedCred }
+                        scope.launch {
+                            isTesting = true
+                            val result = DesktopTmdbKeyManager.testCredential(candidate)
+                            isTesting = false
+                            feedbackIsSuccess = result.isSuccess
+                            feedbackMessage = result.message
+                            if (result.isSuccess &&
+                                candidate.isNotBlank() &&
+                                candidate == savedCred &&
+                                authError != null
+                            ) {
+                                DesktopTmdbKeyManager.clearAuthError()
+                            }
+                        }
+                    }
+                )
+
+                if (savedCred.isNotBlank()) {
+                    val clearInteraction = remember { MutableInteractionSource() }
+                    val clearHovered by clearInteraction.collectIsHoveredAsState()
+                    val clearShape = RoundedCornerShape(10.dp)
+                    Box(
+                        modifier = Modifier
+                            .clip(clearShape)
+                            .background(
+                                if (clearHovered) Color(0x28E11D48) else TmdbGlassPalette.RoseFill
+                            )
+                            .border(1.dp, TmdbGlassPalette.RoseBorder, clearShape)
+                            .clickable(
+                                interactionSource = clearInteraction,
+                                indication = null
+                            ) {
+                                DesktopTmdbKeyManager.clearCredential()
+                                keyInput = ""
+                                lastSyncedSavedCred = ""
+                                feedbackMessage = null
+                                keyBounceTrigger++
+                                onShowToast("TMDB API key cleared")
+                            }
+                            .pointerHoverIcon(PointerIcon.Hand)
+                            .padding(horizontal = 14.dp, vertical = 9.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = "Clear",
+                            color = TmdbGlassPalette.RoseText,
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1
+                        )
+                    }
+                }
+            }
+
+            // 7. Inline feedback banner
+            AnimatedVisibility(
+                visible = !feedbackMessage.isNullOrBlank(),
+                enter = fadeIn(tween(200, easing = FluidMotionKit.CinemaDecel)),
+                exit = fadeOut(tween(150, easing = FastOutLinearInEasing))
+            ) {
+                val msg = feedbackMessage.orEmpty()
+                val bg = if (feedbackIsSuccess) TmdbGlassPalette.EmeraldFill else TmdbGlassPalette.WarningFill
+                val border = if (feedbackIsSuccess) TmdbGlassPalette.EmeraldBorder else TmdbGlassPalette.WarningBorder
+                val tint = if (feedbackIsSuccess) TmdbGlassPalette.Emerald else TmdbGlassPalette.WarningAmber
+                val textColor = if (feedbackIsSuccess) Color(0xFF6EE7B7) else Color(0xFFFDE68A)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(bg)
+                        .border(1.dp, border, RoundedCornerShape(10.dp))
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(
+                        imageVector = if (feedbackIsSuccess) Icons.Rounded.CheckCircle else Icons.Rounded.WarningAmber,
+                        contentDescription = null,
+                        tint = tint,
+                        modifier = Modifier.size(15.dp)
+                    )
+                    Text(
+                        text = msg,
+                        color = textColor,
+                        fontSize = 12.sp,
+                        lineHeight = 16.sp,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+            }
+
+            HorizontalDivider(color = ClotubeStudioTokens.HairlineDivider)
+
+            // 8. Get key link & guidance
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                val tmdbKeyUrl = "https://www.themoviedb.org/settings/api"
+                val linkInteraction = remember { MutableInteractionSource() }
+                val linkHovered by linkInteraction.collectIsHoveredAsState()
+                val linkShape = RoundedCornerShape(9.dp)
+
+                Row(
+                    modifier = Modifier
+                        .clip(linkShape)
+                        .background(if (linkHovered) Color.White.copy(alpha = 0.11f) else Color.White.copy(alpha = 0.06f))
+                        .border(
+                            1.dp,
+                            if (linkHovered) TmdbGlassPalette.SoftIce.copy(alpha = 0.45f) else Color.White.copy(alpha = 0.12f),
+                            linkShape
+                        )
+                        .clickable(
+                            interactionSource = linkInteraction,
+                            indication = null
+                        ) {
+                            val opened = runCatching {
+                                if (java.awt.Desktop.isDesktopSupported()) {
+                                    java.awt.Desktop.getDesktop().browse(java.net.URI(tmdbKeyUrl))
+                                    true
+                                } else {
+                                    false
+                                }
+                            }.getOrDefault(false)
+                            if (!opened) {
+                                runCatching { uriHandler.openUri(tmdbKeyUrl) }
+                            }
+                        }
+                        .pointerHoverIcon(PointerIcon.Hand)
+                        .padding(horizontal = 12.dp, vertical = 7.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Text(
+                        text = "Get a free TMDB API Key ↗",
+                        color = TmdbGlassPalette.SoftIce,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+
+                Text(
+                    text = "Free for personal non-commercial use. Verify your TMDB account email before generating a key.",
+                    color = ClotubeStudioTokens.TextSecondary,
+                    fontSize = 11.5.sp
+                )
+            }
+
+            // 9. Required TMDB attribution
+            Text(
+                text = "This product uses the TMDB API but is not endorsed or certified by TMDB.",
+                color = ClotubeStudioTokens.TextMuted,
+                fontSize = 11.sp
+            )
         }
     }
 }

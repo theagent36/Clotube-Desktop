@@ -41,7 +41,6 @@ import kotlin.math.ln
  */
 object DesktopGlobalSearchEngine {
 
-    private const val TMDB_API_KEY = "84148a68b492c79f33269f8323e0702e"
     private val httpExecutor = ThreadPoolExecutor(
         4,
         12,
@@ -65,6 +64,31 @@ object DesktopGlobalSearchEngine {
     private const val MAX_ENRICH_CACHE_ENTRIES = 300
     private const val SERIES_CACHE_TTL_MS = 30_000L
     private const val DISCOVER_CACHE_TTL_MS = 15 * 60_000L
+    private const val SPARSE_DISCOVER_CACHE_TTL_MS = 60_000L
+
+    init {
+        DesktopTmdbKeyManager.registerCacheInvalidator {
+            invalidateTmdbBackedCaches()
+        }
+    }
+
+    private fun discoverCacheTtlMs(): Long {
+        return if (DesktopTmdbKeyManager.hasValidConfiguredKey()) {
+            DISCOVER_CACHE_TTL_MS
+        } else {
+            SPARSE_DISCOVER_CACHE_TTL_MS
+        }
+    }
+
+    private suspend fun executeTmdbGetPath(
+        pathAndQuery: String,
+        readTimeoutMs: Long = HTTP_READ_TIMEOUT_MS.toLong()
+    ): String? = withContext(Dispatchers.IO) {
+        DesktopTmdbKeyManager.executeTmdbGet(
+            pathAndQuery = pathAndQuery,
+            readTimeoutMs = readTimeoutMs
+        )
+    }
 
     private const val USER_AGENT_DESKTOP = "Clotube-Desktop/1.0"
     private const val USER_AGENT_BROWSER = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
@@ -905,9 +929,11 @@ object DesktopGlobalSearchEngine {
                 (imdbHits.isNotEmpty() || cinemetaHits.isNotEmpty() || wikidataActorHits.isNotEmpty() || wikipediaActorHits.isNotEmpty() || tvMazeActorHits.isNotEmpty())
 
             val observedNow = System.currentTimeMillis()
+            val hasValidTmdbKey = DesktopTmdbKeyManager.hasValidConfiguredKey()
             cacheExpiryMs = when {
-                allProvidersHealthy -> Long.MAX_VALUE
-                fastImdbCinemetaHealthy -> observedNow + 5 * 60_000L
+                allProvidersHealthy && hasValidTmdbKey -> Long.MAX_VALUE
+                allProvidersHealthy -> observedNow + SPARSE_DISCOVER_CACHE_TTL_MS
+                fastImdbCinemetaHealthy -> observedNow + if (hasValidTmdbKey) 5 * 60_000L else SPARSE_DISCOVER_CACHE_TTL_MS
                 else -> null
             }
 
@@ -1084,7 +1110,7 @@ object DesktopGlobalSearchEngine {
         if (fetched.trendingNow.isNotEmpty() || fetched.popularSeries.isNotEmpty()) {
             discoverFeedsCache[cacheKey] = CachedDiscoverFeeds(
                 feeds = fetched,
-                expiresAtMs = System.currentTimeMillis() + DISCOVER_CACHE_TTL_MS
+                expiresAtMs = System.currentTimeMillis() + discoverCacheTtlMs()
             )
         }
         return fetched
@@ -1093,9 +1119,9 @@ object DesktopGlobalSearchEngine {
     private suspend fun fetchDiscoverTrending(genre: String): List<GlobalSearchResult> {
         val tmdbMovieGenreId = tmdbDiscoverMovieGenreParam(genre)
         val endpoint = if (genre.equals("All", ignoreCase = true) || tmdbMovieGenreId == null) {
-            "https://api.themoviedb.org/3/trending/all/week?api_key=$TMDB_API_KEY&language=en-US&page=1"
+            "/3/trending/all/week?language=en-US&page=1"
         } else {
-            "https://api.themoviedb.org/3/discover/movie?api_key=$TMDB_API_KEY&with_genres=$tmdbMovieGenreId&sort_by=popularity.desc&include_adult=false&language=en-US&page=1"
+            "/3/discover/movie?with_genres=$tmdbMovieGenreId&sort_by=popularity.desc&include_adult=false&language=en-US&page=1"
         }
         val tmdbHits = fetchTmdbSearchList(
             endpoint = endpoint,
@@ -1113,9 +1139,9 @@ object DesktopGlobalSearchEngine {
     private suspend fun fetchDiscoverPopularSeries(genre: String): List<GlobalSearchResult> {
         val tmdbTvGenreId = tmdbDiscoverTvGenreParam(genre)
         val endpoint = if (genre.equals("All", ignoreCase = true) || tmdbTvGenreId == null) {
-            "https://api.themoviedb.org/3/tv/popular?api_key=$TMDB_API_KEY&language=en-US&page=1"
+            "/3/tv/popular?language=en-US&page=1"
         } else {
-            "https://api.themoviedb.org/3/discover/tv?api_key=$TMDB_API_KEY&with_genres=$tmdbTvGenreId&sort_by=popularity.desc&include_adult=false&language=en-US&page=1"
+            "/3/discover/tv?with_genres=$tmdbTvGenreId&sort_by=popularity.desc&include_adult=false&language=en-US&page=1"
         }
         val tmdbHits = fetchTmdbSearchList(
             endpoint = endpoint,
@@ -1168,11 +1194,7 @@ object DesktopGlobalSearchEngine {
         endpoint: String,
         mediaType: SearchMediaType?
     ): TmdbPagedResponse? {
-        val jsonText = executeHttpGet(
-            endpoint = endpoint,
-            userAgent = USER_AGENT_DESKTOP,
-            acceptJson = true
-        ) ?: return null
+        val jsonText = executeTmdbGetPath(endpoint) ?: return null
 
         val root = try {
             JsonParser.parseString(jsonText).takeIf { it.isJsonObject }?.asJsonObject
@@ -1286,7 +1308,7 @@ object DesktopGlobalSearchEngine {
                 if (cleanGenre != null) return@async emptyList()
                 safeAsyncOrDefault(PROVIDER_TIMEOUT_MS + 1500L, emptyList()) {
                     fetchTmdbPagedList(
-                        endpoint = "https://api.themoviedb.org/3/trending/movie/week?api_key=$TMDB_API_KEY&language=en-US&page=$page",
+                        endpoint = "/3/trending/movie/week?language=en-US&page=$page",
                         mediaType = SearchMediaType.MOVIE
                     )?.items.orEmpty()
                 }
@@ -1296,9 +1318,9 @@ object DesktopGlobalSearchEngine {
                 val genreId = cleanGenre?.let { tmdbDiscoverMovieGenreParam(it) }
                 if (cleanGenre != null && genreId == null) return@async emptyList()
                 val endpoint = if (genreId != null) {
-                    "https://api.themoviedb.org/3/discover/movie?api_key=$TMDB_API_KEY&with_genres=$genreId&sort_by=popularity.desc&vote_count.gte=100&include_adult=false&language=en-US&page=$page"
+                    "/3/discover/movie?with_genres=$genreId&sort_by=popularity.desc&vote_count.gte=100&include_adult=false&language=en-US&page=$page"
                 } else {
-                    "https://api.themoviedb.org/3/discover/movie?api_key=$TMDB_API_KEY&sort_by=popularity.desc&include_adult=false&language=en-US&page=$page"
+                    "/3/discover/movie?sort_by=popularity.desc&include_adult=false&language=en-US&page=$page"
                 }
                 safeAsyncOrDefault(PROVIDER_TIMEOUT_MS + 1500L, emptyList()) {
                     fetchTmdbPagedList(
@@ -1326,7 +1348,7 @@ object DesktopGlobalSearchEngine {
         if (mergedPageItems.isNotEmpty()) {
             pagedDiscoveryCache[cacheKey] = CachedPagedDiscovery(
                 result = result,
-                expiresAtMs = System.currentTimeMillis() + DISCOVER_CACHE_TTL_MS
+                expiresAtMs = System.currentTimeMillis() + discoverCacheTtlMs()
             )
         }
         return@withContext result
@@ -1401,7 +1423,7 @@ object DesktopGlobalSearchEngine {
                 if (cleanGenre != null) return@async emptyList()
                 safeAsyncOrDefault(PROVIDER_TIMEOUT_MS + 1500L, emptyList()) {
                     fetchTmdbPagedList(
-                        endpoint = "https://api.themoviedb.org/3/trending/tv/week?api_key=$TMDB_API_KEY&language=en-US&page=$page",
+                        endpoint = "/3/trending/tv/week?language=en-US&page=$page",
                         mediaType = SearchMediaType.TV_SERIES
                     )?.items.orEmpty()
                 }
@@ -1411,9 +1433,9 @@ object DesktopGlobalSearchEngine {
                 val genreId = cleanGenre?.let { tmdbDiscoverTvGenreParam(it) }
                 if (cleanGenre != null && genreId == null) return@async emptyList()
                 val endpoint = if (genreId != null) {
-                    "https://api.themoviedb.org/3/discover/tv?api_key=$TMDB_API_KEY&with_genres=$genreId&sort_by=popularity.desc&vote_count.gte=50&include_adult=false&language=en-US&page=$page"
+                    "/3/discover/tv?with_genres=$genreId&sort_by=popularity.desc&vote_count.gte=50&include_adult=false&language=en-US&page=$page"
                 } else {
-                    "https://api.themoviedb.org/3/tv/popular?api_key=$TMDB_API_KEY&language=en-US&page=$page"
+                    "/3/tv/popular?language=en-US&page=$page"
                 }
                 safeAsyncOrDefault(PROVIDER_TIMEOUT_MS + 1500L, emptyList()) {
                     fetchTmdbPagedList(
@@ -1442,7 +1464,7 @@ object DesktopGlobalSearchEngine {
         if (mergedPageItems.isNotEmpty()) {
             pagedDiscoveryCache[cacheKey] = CachedPagedDiscovery(
                 result = result,
-                expiresAtMs = System.currentTimeMillis() + DISCOVER_CACHE_TTL_MS
+                expiresAtMs = System.currentTimeMillis() + discoverCacheTtlMs()
             )
         }
         return@withContext result
@@ -1563,7 +1585,7 @@ object DesktopGlobalSearchEngine {
             val trendingPagesDeferred = (1..3).map { page ->
                 async(Dispatchers.IO) {
                     withTimeoutOrNull(PROVIDER_TIMEOUT_MS + 1500L) {
-                        val endpoint = "https://api.themoviedb.org/3/trending/movie/week?api_key=$TMDB_API_KEY&language=en-US&page=$page"
+                        val endpoint = "/3/trending/movie/week?language=en-US&page=$page"
                         val hits = fetchTmdbSearchList(
                             endpoint = endpoint,
                             query = "",
@@ -1577,9 +1599,9 @@ object DesktopGlobalSearchEngine {
                 async(Dispatchers.IO) {
                     withTimeoutOrNull(PROVIDER_TIMEOUT_MS + 1500L) {
                         val endpoint = if (tmdbMovieGenreId != null) {
-                            "https://api.themoviedb.org/3/discover/movie?api_key=$TMDB_API_KEY&with_genres=$tmdbMovieGenreId&sort_by=popularity.desc&include_adult=false&language=en-US&page=$page"
+                            "/3/discover/movie?with_genres=$tmdbMovieGenreId&sort_by=popularity.desc&include_adult=false&language=en-US&page=$page"
                         } else {
-                            "https://api.themoviedb.org/3/discover/movie?api_key=$TMDB_API_KEY&sort_by=popularity.desc&include_adult=false&language=en-US&page=$page"
+                            "/3/discover/movie?sort_by=popularity.desc&include_adult=false&language=en-US&page=$page"
                         }
                         val hits = fetchTmdbSearchList(
                             endpoint = endpoint,
@@ -1623,7 +1645,7 @@ object DesktopGlobalSearchEngine {
         if (deduplicated.isNotEmpty()) {
             expandedTrendingMoviesCache[cacheKey] = CachedExpandedCatalog(
                 items = deduplicated,
-                expiresAtMs = System.currentTimeMillis() + DISCOVER_CACHE_TTL_MS
+                expiresAtMs = System.currentTimeMillis() + discoverCacheTtlMs()
             )
         }
         return deduplicated
@@ -1650,7 +1672,7 @@ object DesktopGlobalSearchEngine {
             val trendingPagesDeferred = (1..3).map { page ->
                 async(Dispatchers.IO) {
                     withTimeoutOrNull(PROVIDER_TIMEOUT_MS + 1500L) {
-                        val endpoint = "https://api.themoviedb.org/3/trending/tv/week?api_key=$TMDB_API_KEY&language=en-US&page=$page"
+                        val endpoint = "/3/trending/tv/week?language=en-US&page=$page"
                         val hits = fetchTmdbSearchList(
                             endpoint = endpoint,
                             query = "",
@@ -1664,9 +1686,9 @@ object DesktopGlobalSearchEngine {
                 async(Dispatchers.IO) {
                     withTimeoutOrNull(PROVIDER_TIMEOUT_MS + 1500L) {
                         val endpoint = if (tmdbTvGenreId != null) {
-                            "https://api.themoviedb.org/3/discover/tv?api_key=$TMDB_API_KEY&with_genres=$tmdbTvGenreId&sort_by=popularity.desc&include_adult=false&language=en-US&page=$page"
+                            "/3/discover/tv?with_genres=$tmdbTvGenreId&sort_by=popularity.desc&include_adult=false&language=en-US&page=$page"
                         } else {
-                            "https://api.themoviedb.org/3/tv/popular?api_key=$TMDB_API_KEY&language=en-US&page=$page"
+                            "/3/tv/popular?language=en-US&page=$page"
                         }
                         val hits = fetchTmdbSearchList(
                             endpoint = endpoint,
@@ -1710,7 +1732,7 @@ object DesktopGlobalSearchEngine {
         if (deduplicated.isNotEmpty()) {
             expandedPopularSeriesCache[cacheKey] = CachedExpandedCatalog(
                 items = deduplicated,
-                expiresAtMs = System.currentTimeMillis() + DISCOVER_CACHE_TTL_MS
+                expiresAtMs = System.currentTimeMillis() + discoverCacheTtlMs()
             )
         }
         return deduplicated
@@ -1873,16 +1895,24 @@ object DesktopGlobalSearchEngine {
     }
 
     /**
-     * Clears all in-memory online search, detail enrichment, and series cache entries
-     * (call on profile switch or sign-out).
+     * Clears all TMDB-backed in-memory search, discover, pagination, and detail enrichment caches
+     * while preserving local Drive [seriesMemoryCache].
      */
-    fun clearCache() {
+    fun invalidateTmdbBackedCaches() {
         onlineSearchCache.clear()
         discoverFeedsCache.clear()
         expandedTrendingMoviesCache.clear()
         expandedPopularSeriesCache.clear()
         pagedDiscoveryCache.clear()
         detailEnrichmentCache.clear()
+    }
+
+    /**
+     * Clears all in-memory online search, detail enrichment, and series cache entries
+     * (call on profile switch or sign-out).
+     */
+    fun clearCache() {
+        invalidateTmdbBackedCaches()
         seriesMemoryCache.clear()
     }
 
@@ -2461,7 +2491,7 @@ object DesktopGlobalSearchEngine {
 
         val moviePage1Deferred = async(Dispatchers.IO) {
             fetchTmdbSearchList(
-                endpoint = "https://api.themoviedb.org/3/search/movie?api_key=$TMDB_API_KEY&query=$encodedQuery&include_adult=false&language=en-US&page=1",
+                endpoint = "/3/search/movie?query=$encodedQuery&include_adult=false&language=en-US&page=1",
                 query = query,
                 mediaType = SearchMediaType.MOVIE,
                 intent = intent
@@ -2469,7 +2499,7 @@ object DesktopGlobalSearchEngine {
         }
         val moviePage2Deferred = async(Dispatchers.IO) {
             fetchTmdbSearchList(
-                endpoint = "https://api.themoviedb.org/3/search/movie?api_key=$TMDB_API_KEY&query=$encodedQuery&include_adult=false&language=en-US&page=2",
+                endpoint = "/3/search/movie?query=$encodedQuery&include_adult=false&language=en-US&page=2",
                 query = query,
                 mediaType = SearchMediaType.MOVIE,
                 intent = intent
@@ -2477,7 +2507,7 @@ object DesktopGlobalSearchEngine {
         }
         val tvPage1Deferred = async(Dispatchers.IO) {
             fetchTmdbSearchList(
-                endpoint = "https://api.themoviedb.org/3/search/tv?api_key=$TMDB_API_KEY&query=$encodedQuery&include_adult=false&language=en-US&page=1",
+                endpoint = "/3/search/tv?query=$encodedQuery&include_adult=false&language=en-US&page=1",
                 query = query,
                 mediaType = SearchMediaType.TV_SERIES,
                 intent = intent
@@ -2532,10 +2562,8 @@ object DesktopGlobalSearchEngine {
         if (trimmedPerson.length < 2) return emptyList()
 
         val encodedPerson = encodeUrlComponent(trimmedPerson)
-        val searchJson = executeHttpGet(
-            endpoint = "https://api.themoviedb.org/3/search/person?api_key=$TMDB_API_KEY&query=$encodedPerson&include_adult=false",
-            userAgent = USER_AGENT_DESKTOP,
-            acceptJson = true
+        val searchJson = executeTmdbGetPath(
+            "/3/search/person?query=$encodedPerson&include_adult=false"
         ) ?: return null
 
         val searchRoot = try {
@@ -2590,10 +2618,8 @@ object DesktopGlobalSearchEngine {
 
         if (bestPersonId <= 0L || bestPersonName.isBlank()) return emptyList()
 
-        val creditsJson = executeHttpGet(
-            endpoint = "https://api.themoviedb.org/3/person/$bestPersonId/combined_credits?api_key=$TMDB_API_KEY&language=en-US",
-            userAgent = USER_AGENT_DESKTOP,
-            acceptJson = true
+        val creditsJson = executeTmdbGetPath(
+            "/3/person/$bestPersonId/combined_credits?language=en-US"
         ) ?: return null
 
         val creditsRoot = try {
@@ -2765,7 +2791,7 @@ object DesktopGlobalSearchEngine {
         val movieDeferred = if (movieGenreIds.isNotBlank()) {
             async(Dispatchers.IO) {
                 fetchTmdbSearchList(
-                    endpoint = "https://api.themoviedb.org/3/discover/movie?api_key=$TMDB_API_KEY&with_genres=${encodeUrlComponent(movieGenreIds)}&sort_by=popularity.desc&vote_count.gte=150&include_adult=false&language=en-US&page=1",
+                    endpoint = "/3/discover/movie?with_genres=${encodeUrlComponent(movieGenreIds)}&sort_by=popularity.desc&vote_count.gte=150&include_adult=false&language=en-US&page=1",
                     query = intent.rawQuery,
                     mediaType = SearchMediaType.MOVIE,
                     intent = intent
@@ -2778,7 +2804,7 @@ object DesktopGlobalSearchEngine {
         val tvDeferred = if (tvGenreIds.isNotBlank()) {
             async(Dispatchers.IO) {
                 fetchTmdbSearchList(
-                    endpoint = "https://api.themoviedb.org/3/discover/tv?api_key=$TMDB_API_KEY&with_genres=${encodeUrlComponent(tvGenreIds)}&sort_by=popularity.desc&vote_count.gte=80&include_adult=false&language=en-US&page=1",
+                    endpoint = "/3/discover/tv?with_genres=${encodeUrlComponent(tvGenreIds)}&sort_by=popularity.desc&vote_count.gte=80&include_adult=false&language=en-US&page=1",
                     query = intent.rawQuery,
                     mediaType = SearchMediaType.TV_SERIES,
                     intent = intent
@@ -2808,11 +2834,7 @@ object DesktopGlobalSearchEngine {
         mediaType: SearchMediaType?,
         intent: ParsedSearchIntent? = null
     ): List<GlobalSearchResult>? {
-        val jsonText = executeHttpGet(
-            endpoint = endpoint,
-            userAgent = USER_AGENT_DESKTOP,
-            acceptJson = true
-        ) ?: return null
+        val jsonText = executeTmdbGetPath(endpoint) ?: return null
 
         val root = try {
             JsonParser.parseString(jsonText).takeIf { it.isJsonObject }?.asJsonObject
@@ -2830,12 +2852,8 @@ object DesktopGlobalSearchEngine {
         intent: ParsedSearchIntent? = null
     ): List<GlobalSearchResult>? {
         val searchEndpoint =
-            "https://api.themoviedb.org/3/search/collection?api_key=$TMDB_API_KEY&query=$encodedQuery&include_adult=false&language=en-US"
-        val jsonText = executeHttpGet(
-            endpoint = searchEndpoint,
-            userAgent = USER_AGENT_DESKTOP,
-            acceptJson = true
-        ) ?: return null
+            "/3/search/collection?query=$encodedQuery&include_adult=false&language=en-US"
+        val jsonText = executeTmdbGetPath(searchEndpoint) ?: return null
 
         val root = try {
             JsonParser.parseString(jsonText).takeIf { it.isJsonObject }?.asJsonObject
@@ -2861,10 +2879,8 @@ object DesktopGlobalSearchEngine {
         return supervisorScope {
             matchingCollectionIds.map { colId ->
                 async(Dispatchers.IO) {
-                    val colJson = executeHttpGet(
-                        endpoint = "https://api.themoviedb.org/3/collection/$colId?api_key=$TMDB_API_KEY&language=en-US",
-                        userAgent = USER_AGENT_DESKTOP,
-                        acceptJson = true
+                    val colJson = executeTmdbGetPath(
+                        "/3/collection/$colId?language=en-US"
                     ) ?: return@async emptyList()
                     val colRoot = try {
                         JsonParser.parseString(colJson).takeIf { it.isJsonObject }?.asJsonObject
@@ -3026,14 +3042,9 @@ object DesktopGlobalSearchEngine {
         imdbId: String
     ): GlobalSearchResult? {
         val encodedImdb = encodeUrlComponent(imdbId)
-        val endpoint =
-            "https://api.themoviedb.org/3/find/$encodedImdb?api_key=$TMDB_API_KEY&external_source=imdb_id"
+        val endpoint = "/3/find/$encodedImdb?external_source=imdb_id"
 
-        val jsonText = executeHttpGet(
-            endpoint = endpoint,
-            userAgent = USER_AGENT_DESKTOP,
-            acceptJson = true
-        ) ?: return null
+        val jsonText = executeTmdbGetPath(endpoint) ?: return null
 
         val root = try {
             JsonParser.parseString(jsonText).takeIf { it.isJsonObject }?.asJsonObject

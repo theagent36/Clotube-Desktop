@@ -7,8 +7,11 @@ import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.FastOutLinearInEasing
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.MutableTransitionState
 import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.rememberTransition
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
@@ -28,6 +31,7 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
@@ -108,6 +112,8 @@ import com.clotube.desktop.data.DesktopAppSettings
 import com.clotube.desktop.data.DesktopContinueWatchingItem
 import com.clotube.desktop.data.DesktopContinueWatchingSnapshotStore
 import com.clotube.desktop.data.DesktopGlobalSearchEngine
+import com.clotube.desktop.data.DesktopTmdbKeyManager
+import com.clotube.desktop.ui.components.DesktopTmdbKeyPromptDialog
 import com.clotube.desktop.data.DesktopLibraryCache
 import com.clotube.desktop.data.DesktopSearchHistoryManager
 import com.clotube.desktop.data.DesktopSeriesCache
@@ -152,6 +158,7 @@ import com.clotube.desktop.ui.motion.LocalTabBarMinimizeState
 import com.clotube.desktop.ui.motion.PosterTransitionState
 import com.clotube.desktop.ui.motion.rememberTabBarMinimizeState
 import com.clotube.desktop.ui.motion.scrollTransitionItem
+import com.clotube.desktop.ui.motion.symbolBounce
 import com.clotube.desktop.ui.theme.ClotubeStudioTokens
 import com.clotube.desktop.ui.theme.TypographicFallbackPoster
 import com.clotube.desktop.lifecycle.AppLifecycleManager
@@ -309,6 +316,7 @@ fun DesktopHomeScreen(
     var selectedMovieForPlayer by remember { mutableStateOf<DesktopMediaItem?>(null) }
     var activeGuestWatchPartySession by remember { mutableStateOf<GuestWatchPartySession?>(null) }
     var showJoinWatchPartyDialog by remember { mutableStateOf(false) }
+    var watchPartyAnchorBounds by remember { mutableStateOf<Rect?>(null) }
     var watchPartyEndedReason by remember { mutableStateOf<String?>(null) }
     var pipSession by remember { mutableStateOf<MoviePipSession?>(null) }
     var expandedPlayerSession by remember { mutableStateOf<MoviePipSession?>(null) }
@@ -323,6 +331,18 @@ fun DesktopHomeScreen(
     var watchlistScrollTarget by remember { mutableStateOf<WatchlistScrollTarget?>(null) }
     var watchHistoryRevision by remember { mutableIntStateOf(0) }
     var isSidebarOpen by remember { mutableStateOf(false) }
+    val savedTmdbCred by DesktopTmdbKeyManager.credentialState.collectAsState()
+    val tmdbDontAsk by DesktopTmdbKeyManager.dontAskState.collectAsState()
+    val tmdbAuthError by DesktopTmdbKeyManager.authErrorState.collectAsState()
+    val needsTmdbKey = savedTmdbCred.isBlank() || tmdbAuthError != null
+    var focusTmdbOnSettings by remember { mutableStateOf(false) }
+    var focusTmdbTrigger by remember { mutableIntStateOf(0) }
+    var showTmdbKeyPrompt by remember { mutableStateOf(false) }
+    var activeTmdbPromptSource by remember { mutableStateOf<String?>(null) }
+    var discoverPopupDismissedThisVisit by remember { mutableStateOf(false) }
+    var searchPopupDismissedThisSession by remember { mutableStateOf(false) }
+    var lastAuthErrorSeenForDiscover by remember { mutableStateOf<String?>(null) }
+    var lastAuthErrorSeenForSearch by remember { mutableStateOf<String?>(null) }
     val backStack = remember { mutableStateListOf<NavHistoryEntry>() }
     val forwardStack = remember { mutableStateListOf<NavHistoryEntry>() }
     val coroutineScope = rememberCoroutineScope()
@@ -826,6 +846,9 @@ fun DesktopHomeScreen(
         }
         currentSection = entry.section
         onNavigateSection(entry.section)
+        if (entry.section != DesktopNavSection.SETTINGS) {
+            focusTmdbOnSettings = false
+        }
         isSidebarOpen = false
         isTrailerFullscreen = false
         isSearchDetailOpen = entry.titleDetailResult != null
@@ -936,6 +959,9 @@ fun DesktopHomeScreen(
         isSidebarOpen = false
         clearPendingSeriesNavigation()
         clearPendingMovieNavigation()
+        if (section != DesktopNavSection.SETTINGS) {
+            focusTmdbOnSettings = false
+        }
         if (section != DesktopNavSection.DISCOVER) {
             isSearchFieldFocused = false
             focusManager.clearFocus()
@@ -958,6 +984,79 @@ fun DesktopHomeScreen(
         )
         selectedMovieForPlayer = null
         selectedSeriesForDetail = null
+    }
+
+    val openTmdbSettings: () -> Unit = {
+        showTmdbKeyPrompt = false
+        posterTransitionState.clear()
+        isSidebarOpen = false
+        clearPendingSeriesNavigation()
+        clearPendingMovieNavigation()
+        isSearchFieldFocused = false
+        focusManager.clearFocus()
+        isTrailerFullscreen = false
+        isSearchDetailOpen = false
+        previewExternalResult = null
+        minimizeActiveMovieToPip()
+        activeGuestWatchPartySession = null
+        if (effectiveFullscreen) {
+            onToggleFullscreen()
+        }
+        focusTmdbOnSettings = true
+        focusTmdbTrigger++
+        navigateWithHistory(
+            NavHistoryEntry(
+                section = DesktopNavSection.SETTINGS,
+                searchQuery = "",
+                isSearchOverlayOpen = false,
+                titleDetailResult = null
+            )
+        )
+        selectedMovieForPlayer = null
+        selectedSeriesForDetail = null
+    }
+
+    // Trigger 1: Show TMDB key prompt when opening Discover without a valid key
+    LaunchedEffect(currentSection, needsTmdbKey, tmdbDontAsk, tmdbAuthError) {
+        if (currentSection != DesktopNavSection.DISCOVER) {
+            discoverPopupDismissedThisVisit = false
+        } else if (searchQuery.trim().length < 2 && activeTitleDetailResult == null) {
+            val authChanged = tmdbAuthError != null && tmdbAuthError != lastAuthErrorSeenForDiscover
+            val shouldPrompt = needsTmdbKey && (
+                (!tmdbDontAsk && !discoverPopupDismissedThisVisit) ||
+                    (tmdbAuthError != null && (authChanged || !discoverPopupDismissedThisVisit))
+                )
+            if (shouldPrompt) {
+                activeTmdbPromptSource = "DISCOVER"
+                lastAuthErrorSeenForDiscover = tmdbAuthError
+                showTmdbKeyPrompt = true
+            }
+        }
+    }
+
+    // Trigger 2: Debounced (350 ms) TMDB key prompt when typing in Global Search
+    LaunchedEffect(isSearchFieldFocused, searchQuery, needsTmdbKey, tmdbDontAsk, tmdbAuthError) {
+        val trimmed = searchQuery.trim()
+        if ((isSearchFieldFocused || currentSection == DesktopNavSection.DISCOVER) && trimmed.length >= 2) {
+            delay(350L)
+            val authChanged = tmdbAuthError != null && tmdbAuthError != lastAuthErrorSeenForSearch
+            val shouldPrompt = needsTmdbKey && (
+                (!tmdbDontAsk && !searchPopupDismissedThisSession) ||
+                    (tmdbAuthError != null && authChanged)
+                )
+            if (shouldPrompt) {
+                activeTmdbPromptSource = "SEARCH"
+                lastAuthErrorSeenForSearch = tmdbAuthError
+                showTmdbKeyPrompt = true
+            }
+        }
+    }
+
+    // Auto-close prompt as soon as a valid key is active
+    LaunchedEffect(needsTmdbKey) {
+        if (!needsTmdbKey && showTmdbKeyPrompt) {
+            showTmdbKeyPrompt = false
+        }
     }
 
     val filteredMovies = remember(movies, searchQuery) {
@@ -1144,8 +1243,17 @@ fun DesktopHomeScreen(
                             }
                         },
                         onSearchSubmit = {
+                            val trimmed = searchQuery.trim()
+                            if (trimmed.isNotEmpty()) {
+                                val authChanged = tmdbAuthError != null && tmdbAuthError != lastAuthErrorSeenForSearch
+                                if (needsTmdbKey && ((!tmdbDontAsk && !searchPopupDismissedThisSession) || authChanged)) {
+                                    activeTmdbPromptSource = "SEARCH"
+                                    lastAuthErrorSeenForSearch = tmdbAuthError
+                                    showTmdbKeyPrompt = true
+                                }
+                            }
                             openDiscoverAndFocusSearch(false)
-                            if (searchQuery.trim().length >= 2) {
+                            if (trimmed.length >= 2) {
                                 DesktopSearchHistoryManager.recordSearchQuery(userEmail, searchQuery)
                             }
                         },
@@ -1162,7 +1270,9 @@ fun DesktopHomeScreen(
                         canGoForward = forwardStack.isNotEmpty(),
                         onNavigateBack = ::navigateBack,
                         onNavigateForward = ::navigateForward,
-                        onJoinWatchParty = { showJoinWatchPartyDialog = true },
+                        onJoinWatchParty = { showJoinWatchPartyDialog = !showJoinWatchPartyDialog },
+                        isWatchPartyPopupOpen = showJoinWatchPartyDialog,
+                        onWatchPartyButtonBoundsChanged = { watchPartyAnchorBounds = it },
                         minimizeFraction = topBarMinimizeState.fraction
                     )
                 }
@@ -1307,6 +1417,7 @@ fun DesktopHomeScreen(
                                 allMovies = emptyList(),
                                 accessToken = "",
                                 userEmail = "",
+                                viewerName = userName.ifBlank { userEmail.substringBefore('@') },
                                 initialSeekMs = 0L,
                                 initialDurationMs = 0L,
                                 fromContinueWatching = false,
@@ -1465,6 +1576,7 @@ fun DesktopHomeScreen(
                                 allMovies = filteredMovies,
                                 accessToken = accessToken,
                                 userEmail = userEmail,
+                                viewerName = userName.ifBlank { userEmail.substringBefore('@') },
                                 initialSeekMs = movieResumePos,
                                 initialDurationMs = movieResumeDur,
                                 fromContinueWatching = pendingFromContinueWatching,
@@ -1717,6 +1829,7 @@ fun DesktopHomeScreen(
                                         watchlistScrollTarget = target
                                         navigateTo(DesktopNavSection.WATCHLIST)
                                     },
+                                    onOpenTmdbSettings = openTmdbSettings,
                                     modifier = Modifier.fillMaxSize()
                                 )
                             }
@@ -1852,7 +1965,9 @@ fun DesktopHomeScreen(
                                         DesktopWatchHistoryManager.clearLocalHistory(userEmail)
                                         onClearHistory()
                                         watchHistoryRevision++
-                                    }
+                                    },
+                                    focusTmdb = focusTmdbOnSettings,
+                                    focusTmdbTrigger = focusTmdbTrigger
                                 )
                             }
                         }
@@ -1923,6 +2038,7 @@ fun DesktopHomeScreen(
                                                 watchlistScrollTarget = target
                                                 navigateTo(DesktopNavSection.WATCHLIST)
                                             },
+                                            onOpenTmdbSettings = openTmdbSettings,
                                             modifier = Modifier.fillMaxSize()
                                         )
                                     }
@@ -2103,41 +2219,58 @@ fun DesktopHomeScreen(
         )
     }
 
-    AnimatedVisibility(
-        visible = showJoinWatchPartyDialog,
-        enter = fadeIn(animationSpec = tween(durationMillis = 160)),
-        exit = fadeOut(animationSpec = tween(durationMillis = 150)),
-        modifier = Modifier.zIndex(60f)
-    ) {
-        JoinWatchPartyDialog(
-            onDismiss = { showJoinWatchPartyDialog = false },
-            onJoin = { session ->
-                showJoinWatchPartyDialog = false
-                isSidebarOpen = false
-                if (effectiveFullscreen) {
-                    onToggleFullscreen()
-                }
-                if (activeGuestWatchPartySession != null) {
-                    val activeGuest = activeMoviePlayerHolder.session?.takeIf { it.isGuestWatchParty }
-                    activeMoviePlayerHolder.session = null
-                    if (activeGuest != null) {
-                        teardownPipWatchPartyIfNeeded(activeGuest)
-                        activeGuest.player.release()
-                    }
-                } else {
-                    minimizeActiveMovieToPip()
-                }
-                if (pipSession?.isGuestWatchParty == true) {
-                    closeAndReleasePip()
-                }
-                clearPendingSeriesNavigation()
-                clearPendingMovieNavigation()
-                selectedSeriesForDetail = null
-                selectedMovieForPlayer = null
-                activeGuestWatchPartySession = session
+    // Root-layered TMDB BYOK prompt dialog (above Top Bar, Search, Discover, and Sidebars)
+    DesktopTmdbKeyPromptDialog(
+        visible = showTmdbKeyPrompt && needsTmdbKey,
+        authError = tmdbAuthError,
+        onAddKeyInSettings = openTmdbSettings,
+        onContinueAnyway = { dontAskAgain ->
+            showTmdbKeyPrompt = false
+            when (activeTmdbPromptSource) {
+                "DISCOVER" -> discoverPopupDismissedThisVisit = true
+                "SEARCH" -> searchPopupDismissedThisSession = true
             }
-        )
-    }
+            if (dontAskAgain && tmdbAuthError == null) {
+                DesktopTmdbKeyManager.setDontAskAgain(true)
+            }
+        }
+    )
+
+    // Root-layered iOS 27 Liquid Glass Morph popover anchored directly to the top-right Watch Party pill.
+    // Kept mounted across exit so LiquidGlassMorphContainer finishes its full droplet drain animation.
+    JoinWatchPartyDialog(
+        visible = showJoinWatchPartyDialog,
+        anchorBoundsInRoot = watchPartyAnchorBounds,
+        workspaceBoundsInRoot = workspaceBounds,
+        containerSizePx = rootContainerSize,
+        onDismiss = { showJoinWatchPartyDialog = false },
+        onJoin = { session ->
+            showJoinWatchPartyDialog = false
+            isSidebarOpen = false
+            if (effectiveFullscreen) {
+                onToggleFullscreen()
+            }
+            if (activeGuestWatchPartySession != null) {
+                val activeGuest = activeMoviePlayerHolder.session?.takeIf { it.isGuestWatchParty }
+                activeMoviePlayerHolder.session = null
+                if (activeGuest != null) {
+                    teardownPipWatchPartyIfNeeded(activeGuest)
+                    activeGuest.player.release()
+                }
+            } else {
+                minimizeActiveMovieToPip()
+            }
+            if (pipSession?.isGuestWatchParty == true) {
+                closeAndReleasePip()
+            }
+            clearPendingSeriesNavigation()
+            clearPendingMovieNavigation()
+            selectedSeriesForDetail = null
+            selectedMovieForPlayer = null
+            activeGuestWatchPartySession = session
+        },
+        modifier = Modifier.zIndex(60f)
+    )
 
     // Root-level animated modal when the Host closes or switches episodes in Watch Party (works from full player OR PiP).
     AnimatedVisibility(
@@ -2426,21 +2559,191 @@ private fun parseJoinWatchPartyInput(
 }
 
 @Composable
-private fun JoinWatchPartyDialog(
-    onDismiss: () -> Unit,
-    onJoin: (GuestWatchPartySession) -> Unit
+private fun JoinWatchPartyGlassInputField(
+    value: String,
+    onValueChange: (String) -> Unit,
+    placeholder: String,
+    modifier: Modifier = Modifier,
+    label: String? = null,
+    hasError: Boolean = false,
+    isMonospace: Boolean = true,
+    focusRequester: FocusRequester? = null,
+    imeAction: ImeAction = ImeAction.Done,
+    onSubmit: (() -> Unit)? = null,
+    trailingContent: (@Composable RowScope.() -> Unit)? = null
 ) {
+    var isFocused by remember { mutableStateOf(false) }
+    val borderColor by animateColorAsState(
+        targetValue = when {
+            hasError -> Color(0xB3FB7185)
+            isFocused -> ClotubeStudioTokens.CinemaCobalt.copy(alpha = 0.78f)
+            else -> Color(0x24FFFFFF)
+        },
+        animationSpec = tween(durationMillis = 180, easing = FluidMotionKit.CinemaDecel),
+        label = "wp_input_border"
+    )
+    val wellFill by animateColorAsState(
+        targetValue = if (isFocused) Color(0xA6080C15) else Color(0x73060A11),
+        animationSpec = tween(durationMillis = 180, easing = FluidMotionKit.CinemaDecel),
+        label = "wp_input_fill"
+    )
+    val shape = remember { RoundedCornerShape(13.dp) }
+
+    Column(
+        modifier = modifier,
+        verticalArrangement = Arrangement.spacedBy(5.dp)
+    ) {
+        if (!label.isNullOrBlank()) {
+            Text(
+                text = label,
+                color = if (isFocused) ClotubeStudioTokens.SoftIce else ClotubeStudioTokens.TextMuted,
+                fontSize = 10.sp,
+                fontWeight = FontWeight.SemiBold,
+                letterSpacing = 0.8.sp,
+                maxLines = 1
+            )
+        }
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(44.dp)
+                .clip(shape)
+                .background(wellFill)
+                .border(1.dp, borderColor, shape)
+                .padding(start = 13.dp, end = if (trailingContent != null) 6.dp else 13.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Box(
+                modifier = Modifier.weight(1f),
+                contentAlignment = Alignment.CenterStart
+            ) {
+                if (value.isEmpty()) {
+                    Text(
+                        text = placeholder,
+                        color = Color(0xFF526074),
+                        fontSize = 11.5.sp,
+                        fontFamily = if (isMonospace) FontFamily.Monospace else FontFamily.SansSerif,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                BasicTextField(
+                    value = value,
+                    onValueChange = onValueChange,
+                    singleLine = true,
+                    textStyle = androidx.compose.ui.text.TextStyle(
+                        color = ClotubeStudioTokens.TextPrimary,
+                        fontSize = 12.sp,
+                        fontFamily = if (isMonospace) FontFamily.Monospace else FontFamily.SansSerif,
+                        fontWeight = FontWeight.Normal
+                    ),
+                    cursorBrush = SolidColor(ClotubeStudioTokens.CinemaCobalt),
+                    keyboardOptions = KeyboardOptions(imeAction = imeAction),
+                    keyboardActions = KeyboardActions(onDone = { onSubmit?.invoke() }),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier)
+                        .onFocusChanged { isFocused = it.isFocused }
+                        .onPreviewKeyEvent { keyEvent ->
+                            if (keyEvent.type == KeyEventType.KeyDown &&
+                                (keyEvent.key == Key.Enter || keyEvent.key == Key.NumPadEnter) &&
+                                onSubmit != null
+                            ) {
+                                onSubmit()
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                )
+            }
+            if (trailingContent != null) {
+                trailingContent()
+            }
+        }
+    }
+}
+
+@Composable
+private fun JoinWatchPartyDialog(
+    visible: Boolean,
+    anchorBoundsInRoot: Rect?,
+    workspaceBoundsInRoot: Rect?,
+    containerSizePx: IntSize,
+    onDismiss: () -> Unit,
+    onJoin: (GuestWatchPartySession) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    // Keep the scrim and morph container mounted until the exit droplet animation finishes.
+    val scrimTransitionState = remember { MutableTransitionState(false) }
+    scrimTransitionState.targetState = visible
+
     var streamUrlInput by remember { mutableStateOf("") }
     var showAdvanced by remember { mutableStateOf(false) }
     var customSyncUrlInput by remember { mutableStateOf("") }
     var customTokenInput by remember { mutableStateOf("") }
     var errorMessage by remember { mutableStateOf<String?>(null) }
+    var pasteFeedback by remember { mutableStateOf(false) }
+    var pasteBounceTrigger by remember { mutableIntStateOf(0) }
+    var openBounceTrigger by remember { mutableIntStateOf(0) }
+
+    val linkFocusRequester = remember { FocusRequester() }
+    val latestOnDismiss by rememberUpdatedState(onDismiss)
+
+    // Reset form only when opening so text remains intact while draining closed.
+    LaunchedEffect(visible) {
+        if (visible) {
+            errorMessage = null
+            pasteFeedback = false
+            openBounceTrigger++
+            kotlinx.coroutines.delay(130L)
+            runCatching { linkFocusRequester.requestFocus() }
+        }
+    }
+
+    LaunchedEffect(pasteBounceTrigger) {
+        if (pasteBounceTrigger > 0) {
+            pasteFeedback = true
+            kotlinx.coroutines.delay(1200L)
+            pasteFeedback = false
+        }
+    }
+
+    DisposableEffect(visible) {
+        if (!visible) return@DisposableEffect onDispose {}
+        val dispatcher = KeyEventDispatcher { e ->
+            if (e.id == java.awt.event.KeyEvent.KEY_PRESSED && e.keyCode == java.awt.event.KeyEvent.VK_ESCAPE) {
+                latestOnDismiss()
+                true
+            } else {
+                false
+            }
+        }
+        val kfm = KeyboardFocusManager.getCurrentKeyboardFocusManager()
+        kfm.addKeyEventDispatcher(dispatcher)
+        onDispose { kfm.removeKeyEventDispatcher(dispatcher) }
+    }
+
+    if (!scrimTransitionState.currentState && !scrimTransitionState.targetState) {
+        return
+    }
+
+    val scrimTransition = rememberTransition(scrimTransitionState, label = "wp_scrim_transition")
+    val scrimAlpha by scrimTransition.animateFloat(
+        transitionSpec = {
+            if (targetState) tween(durationMillis = 220, easing = FluidMotionKit.CinemaDecel)
+            else tween(durationMillis = 235, easing = FastOutLinearInEasing)
+        },
+        label = "wp_scrim_alpha"
+    ) { isOpen -> if (isOpen) 1f else 0f }
 
     val liveParse = remember(streamUrlInput, customSyncUrlInput, customTokenInput) {
         if (streamUrlInput.isBlank()) null
         else parseJoinWatchPartyInput(streamUrlInput, customSyncUrlInput, customTokenInput)
     }
     val canJoin = liveParse?.session != null
+    val hasLiveError = !errorMessage.isNullOrBlank() || (streamUrlInput.isNotBlank() && liveParse?.session == null)
 
     val readClipboardText: () -> String? = {
         try {
@@ -2453,333 +2756,616 @@ private fun JoinWatchPartyDialog(
         }
     }
 
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(Color(0x9905070C))
-            .clickable(
-                interactionSource = remember { MutableInteractionSource() },
-                indication = null,
-                onClick = onDismiss
-            )
-            .onPreviewKeyEvent { ev ->
-                if (ev.type == KeyEventType.KeyDown && ev.key == Key.Escape) {
-                    onDismiss()
-                    true
-                } else false
-            },
-        contentAlignment = Alignment.Center
-    ) {
-        Surface(
+    val submitJoin: () -> Unit = {
+        val parsed = parseJoinWatchPartyInput(
+            rawStreamUrl = streamUrlInput,
+            rawCustomSyncUrl = customSyncUrlInput,
+            rawCustomToken = customTokenInput
+        )
+        val session = parsed.session
+        if (session != null) {
+            onJoin(session)
+        } else {
+            errorMessage = parsed.errorMessage ?: "Invalid Watch Party URL."
+        }
+    }
+
+    val density = LocalDensity.current
+    val panelWidth = 412.dp
+    val panelWidthPx = with(density) { panelWidth.toPx() }
+    val edgeMarginPx = with(density) { 16.dp.toPx() }
+    val anchorGapPx = with(density) { 10.dp.toPx() }
+
+    val originOffset = workspaceBoundsInRoot?.topLeft ?: Offset.Zero
+    val hasValidAnchor = anchorBoundsInRoot != null &&
+        anchorBoundsInRoot.width > 1f &&
+        containerSizePx.width > 0
+
+    val panelOffset: IntOffset
+    val morphOrigin: TransformOrigin
+    if (hasValidAnchor) {
+        val localAnchor = anchorBoundsInRoot!!.translate(-originOffset.x, -originOffset.y)
+        val maxLeft = (containerSizePx.width - panelWidthPx - edgeMarginPx).coerceAtLeast(edgeMarginPx)
+        val desiredLeft = localAnchor.right + with(density) { 8.dp.toPx() } - panelWidthPx
+        val clampedLeft = desiredLeft.coerceIn(edgeMarginPx, maxLeft)
+        val clampedTop = (localAnchor.bottom + anchorGapPx)
+            .coerceIn(with(density) { 54.dp.toPx() }, (containerSizePx.height - with(density) { 260.dp.toPx() }).coerceAtLeast(54f))
+        val anchorCenterX = (localAnchor.left + localAnchor.right) * 0.5f
+        val pivotX = ((anchorCenterX - clampedLeft) / panelWidthPx.coerceAtLeast(1f)).coerceIn(0.18f, 0.90f)
+        panelOffset = IntOffset(clampedLeft.roundToInt(), clampedTop.roundToInt())
+        morphOrigin = TransformOrigin(pivotX, 0.0f)
+    } else {
+        panelOffset = IntOffset(0, with(density) { 64.dp.roundToPx() })
+        morphOrigin = TransformOrigin(0.84f, 0.0f)
+    }
+
+    val glassBadgeRim = remember {
+        Brush.verticalGradient(
+            colors = listOf(Color(0x52FFFFFF), Color(0x14FFFFFF), Color(0x3D5B9BF8))
+        )
+    }
+    val glassDividerBrush = remember {
+        Brush.horizontalGradient(
+            colors = listOf(Color.Transparent, Color(0x26FFFFFF), Color.Transparent)
+        )
+    }
+
+    val closeInteraction = remember { MutableInteractionSource() }
+    val isCloseHovered by closeInteraction.collectIsHoveredAsState()
+    val isClosePressed by closeInteraction.collectIsPressedAsState()
+    val closeScale by animateFloatAsState(
+        targetValue = when {
+            isClosePressed -> 0.86f
+            isCloseHovered -> 1.08f
+            else -> 1f
+        },
+        animationSpec = if (isClosePressed) FluidMotionKit.TactilePress else FluidMotionKit.SilkSpring,
+        label = "wp_close_scale"
+    )
+
+    val pasteInteraction = remember { MutableInteractionSource() }
+    val isPasteHovered by pasteInteraction.collectIsHoveredAsState()
+    val isPastePressed by pasteInteraction.collectIsPressedAsState()
+    val pasteScale by animateFloatAsState(
+        targetValue = if (isPastePressed) 0.92f else 1f,
+        animationSpec = FluidMotionKit.TactilePress,
+        label = "wp_paste_scale"
+    )
+
+    val cancelInteraction = remember { MutableInteractionSource() }
+    val isCancelHovered by cancelInteraction.collectIsHoveredAsState()
+    val isCancelPressed by cancelInteraction.collectIsPressedAsState()
+    val cancelScale by animateFloatAsState(
+        targetValue = if (isCancelPressed) 0.94f else 1f,
+        animationSpec = FluidMotionKit.TactilePress,
+        label = "wp_cancel_scale"
+    )
+
+    val joinInteraction = remember { MutableInteractionSource() }
+    val isJoinHovered by joinInteraction.collectIsHoveredAsState()
+    val isJoinPressed by joinInteraction.collectIsPressedAsState()
+    val joinScale by animateFloatAsState(
+        targetValue = when {
+            isJoinPressed -> 0.94f
+            isJoinHovered && canJoin -> 1.03f
+            else -> 1f
+        },
+        animationSpec = if (isJoinPressed) FluidMotionKit.TactilePress else FluidMotionKit.SilkSpring,
+        label = "wp_join_scale"
+    )
+
+    val advChevronRotation by animateFloatAsState(
+        targetValue = if (showAdvanced) 180f else 0f,
+        animationSpec = FluidMotionKit.SilkSpring,
+        label = "wp_adv_chevron"
+    )
+
+    Box(modifier = modifier.fillMaxSize()) {
+        // Subtle frosted dim scrim fading smoothly in sync with the Liquid Glass droplet morph.
+        Box(
             modifier = Modifier
-                .width(440.dp)
-                .clickable(
-                    interactionSource = remember { MutableInteractionSource() },
-                    indication = null
-                ) { /* Consume clicks inside modal */ },
-            shape = RoundedCornerShape(14.dp),
-            color = Color(0xF20F1420),
-            border = BorderStroke(1.dp, Color(0x1FFFFFFF)),
-            shadowElevation = 20.dp
+                .fillMaxSize()
+                .graphicsLayer { alpha = scrimAlpha.coerceIn(0f, 1f) }
+                .background(Color(0x6605070C))
+                .then(
+                    if (visible) {
+                        Modifier.clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null,
+                            onClick = onDismiss
+                        )
+                    } else {
+                        Modifier
+                    }
+                )
+        )
+
+        // Anchored iOS 27 Liquid Glass Morph card blooming directly from the Watch Party pill.
+        Box(
+            modifier = if (hasValidAnchor) {
+                Modifier.offset { panelOffset }
+            } else {
+                Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(top = 64.dp, end = 24.dp)
+            }
         ) {
-            Column(
-                modifier = Modifier.padding(20.dp),
-                verticalArrangement = Arrangement.spacedBy(14.dp)
+            LiquidGlassMorphContainer(
+                visible = visible,
+                seedSize = 34.dp,
+                targetCornerRadius = 22.dp,
+                transformOrigin = morphOrigin,
+                liftOffsetDp = 12f,
+                animateOnMount = true,
+                consumeClicksWhenVisible = true,
+                modifier = Modifier.width(panelWidth)
             ) {
-                // Header
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(20.dp),
+                    verticalArrangement = Arrangement.spacedBy(14.dp)
                 ) {
+                    // Header
                     Row(
+                        modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        horizontalArrangement = Arrangement.SpaceBetween
                     ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(36.dp)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(
+                                        Brush.linearGradient(
+                                            colors = listOf(Color(0x385B9BF8), Color(0x1493C5FD))
+                                        )
+                                    )
+                                    .border(1.dp, glassBadgeRim, RoundedCornerShape(12.dp))
+                                    .symbolBounce(openBounceTrigger, peakScale = 1.16f, durationMs = 380),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Groups,
+                                    contentDescription = null,
+                                    tint = ClotubeStudioTokens.SoftIce,
+                                    modifier = Modifier.size(19.dp)
+                                )
+                            }
+                            Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                                Text(
+                                    text = "Join Watch Party",
+                                    color = Color.White,
+                                    fontSize = 15.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    letterSpacing = (-0.2).sp
+                                )
+                                Text(
+                                    text = "Paste a LAN or Tailscale invite link",
+                                    color = ClotubeStudioTokens.TextSecondary,
+                                    fontSize = 11.5.sp
+                                )
+                            }
+                        }
+
                         Box(
                             modifier = Modifier
-                                .size(32.dp)
-                                .clip(RoundedCornerShape(8.dp))
-                                .background(Color(0x1F5B9BF8)),
+                                .size(28.dp)
+                                .graphicsLayer {
+                                    scaleX = closeScale
+                                    scaleY = closeScale
+                                }
+                                .clip(CircleShape)
+                                .background(
+                                    if (isCloseHovered) Color(0x26FFFFFF) else Color(0x12FFFFFF)
+                                )
+                                .border(1.dp, Color(0x1FFFFFFF), CircleShape)
+                                .clickable(
+                                    interactionSource = closeInteraction,
+                                    indication = null,
+                                    onClick = onDismiss
+                                )
+                                .pointerHoverIcon(PointerIcon.Hand),
                             contentAlignment = Alignment.Center
                         ) {
                             Icon(
-                                imageVector = Icons.Rounded.Groups,
-                                contentDescription = null,
-                                tint = ClotubeStudioTokens.CinemaCobalt,
-                                modifier = Modifier.size(18.dp)
-                            )
-                        }
-                        Column {
-                            Text(
-                                text = "Join Watch Party",
-                                color = Color.White,
-                                fontSize = 15.5.sp,
-                                fontWeight = FontWeight.Bold
-                            )
-                            Text(
-                                text = "Paste a LAN or Tailscale invite link from your host",
-                                color = Color(0xFF94A3B8),
-                                fontSize = 11.5.sp
+                                imageVector = Icons.Rounded.Close,
+                                contentDescription = "Close",
+                                tint = if (isCloseHovered) Color.White else ClotubeStudioTokens.TextSecondary,
+                                modifier = Modifier.size(14.dp)
                             )
                         }
                     }
-                    IconButton(
-                        onClick = onDismiss,
-                        modifier = Modifier
-                            .size(26.dp)
-                            .pointerHoverIcon(PointerIcon.Hand)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Close,
-                            contentDescription = "Close",
-                            tint = Color(0xFF64748B),
-                            modifier = Modifier.size(16.dp)
-                        )
-                    }
-                }
 
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(1.dp)
-                        .background(Color(0x14FFFFFF))
-                )
-
-                // Invite Link Input
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text(
-                        text = "INVITE LINK",
-                        color = Color(0xFF64748B),
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.Bold,
-                        letterSpacing = 1.sp
-                    )
-                    OutlinedTextField(
-                        value = streamUrlInput,
-                        onValueChange = {
-                            streamUrlInput = it
-                            errorMessage = null
-                        },
-                        placeholder = {
-                            Text(
-                                text = "http://<host-ip>:<port>/share/<token>?sync=<port>",
-                                color = Color(0xFF475569),
-                                fontSize = 11.5.sp,
-                                fontFamily = FontFamily.Monospace
-                            )
-                        },
-                        trailingIcon = {
-                            Surface(
-                                shape = RoundedCornerShape(6.dp),
-                                color = ClotubeStudioTokens.ElevatedSurface,
-                                modifier = Modifier
-                                    .padding(end = 6.dp)
-                                    .clip(RoundedCornerShape(6.dp))
-                                    .clickable {
-                                        readClipboardText()?.let { pasted ->
-                                            streamUrlInput = pasted
-                                            errorMessage = null
-                                        }
-                                    }
-                                    .pointerHoverIcon(PointerIcon.Hand)
-                            ) {
-                                Text(
-                                    text = "Paste",
-                                    color = Color(0xFFCBD5E1),
-                                    fontSize = 10.5.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
-                                )
-                            }
-                        },
-                        singleLine = true,
-                        colors = OutlinedTextFieldDefaults.colors(
-                            focusedBorderColor = ClotubeStudioTokens.CinemaCobalt,
-                            unfocusedBorderColor = Color(0x1FFFFFFF),
-                            focusedTextColor = Color.White,
-                            unfocusedTextColor = Color(0xFFE2E8F0),
-                            cursorColor = ClotubeStudioTokens.CinemaCobalt,
-                            focusedContainerColor = Color(0xFF0C1018),
-                            unfocusedContainerColor = Color(0xFF0C1018)
-                        ),
-                        shape = RoundedCornerShape(10.dp),
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                }
-
-                if (liveParse?.session != null) {
-                    Surface(
-                        shape = RoundedCornerShape(8.dp),
-                        color = Color(0x145B9BF8),
-                        border = BorderStroke(1.dp, Color(0x2E5B9BF8)),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Text(
-                            text = "Sync: ${liveParse.session.syncUrl} • Token ready",
-                            color = Color(0xFFBFDBFE),
-                            fontSize = 10.5.sp,
-                            fontFamily = FontFamily.Monospace,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp)
-                        )
-                    }
-                }
-
-                // Collapsible Advanced Section
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    // Subtle refracted glass hairline
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(1.dp)
-                            .background(Color(0x14FFFFFF))
+                            .background(glassDividerBrush)
                     )
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(6.dp))
-                            .clickable { showAdvanced = !showAdvanced }
-                            .pointerHoverIcon(PointerIcon.Hand)
-                            .padding(vertical = 2.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Text(
-                            text = "Advanced — Sync URL & Token override",
-                            color = Color(0xFF64748B),
-                            fontSize = 11.5.sp,
-                            fontWeight = FontWeight.Medium
-                        )
-                        Icon(
-                            imageVector = if (showAdvanced) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
-                            contentDescription = null,
-                            tint = Color(0xFF64748B),
-                            modifier = Modifier.size(16.dp)
+
+                    // Primary Invite Link Glass Field
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text(
+                                text = "INVITE LINK",
+                                color = ClotubeStudioTokens.TextMuted,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold,
+                                letterSpacing = 1.1.sp
+                            )
+                            AnimatedContent(
+                                targetState = when {
+                                    canJoin -> "ready"
+                                    streamUrlInput.isNotBlank() -> "invalid"
+                                    else -> "idle"
+                                },
+                                transitionSpec = {
+                                    (fadeIn(tween(160)) + scaleIn(initialScale = 0.88f, animationSpec = FluidMotionKit.Snappy))
+                                        .togetherWith(fadeOut(tween(120)))
+                                },
+                                label = "wp_link_status"
+                            ) { status ->
+                                when (status) {
+                                    "ready" -> Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(6.dp)
+                                                .clip(CircleShape)
+                                                .background(ClotubeStudioTokens.CinemaCobalt)
+                                        )
+                                        Text(
+                                            text = "Ready to join",
+                                            color = ClotubeStudioTokens.SoftIce,
+                                            fontSize = 10.5.sp,
+                                            fontWeight = FontWeight.Medium
+                                        )
+                                    }
+                                    "invalid" -> Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(6.dp)
+                                                .clip(CircleShape)
+                                                .background(Color(0xFFFB7185))
+                                        )
+                                        Text(
+                                            text = "Check link",
+                                            color = Color(0xFFFDA4AF),
+                                            fontSize = 10.5.sp,
+                                            fontWeight = FontWeight.Medium
+                                        )
+                                    }
+                                    else -> Spacer(modifier = Modifier.height(14.dp))
+                                }
+                            }
+                        }
+
+                        JoinWatchPartyGlassInputField(
+                            value = streamUrlInput,
+                            onValueChange = {
+                                streamUrlInput = it
+                                errorMessage = null
+                            },
+                            placeholder = "http://<host>:<port>/share/<token>",
+                            hasError = hasLiveError && !errorMessage.isNullOrBlank(),
+                            focusRequester = linkFocusRequester,
+                            imeAction = ImeAction.Done,
+                            onSubmit = submitJoin,
+                            trailingContent = {
+                                Row(
+                                    modifier = Modifier
+                                        .graphicsLayer {
+                                            scaleX = pasteScale
+                                            scaleY = pasteScale
+                                        }
+                                        .clip(RoundedCornerShape(9.dp))
+                                        .background(
+                                            when {
+                                                pasteFeedback -> Color(0x335B9BF8)
+                                                isPasteHovered -> Color(0x2BFFFFFF)
+                                                else -> Color(0x17FFFFFF)
+                                            }
+                                        )
+                                        .border(
+                                            width = 1.dp,
+                                            color = if (pasteFeedback) Color(0x665B9BF8) else Color(0x1FFFFFFF),
+                                            shape = RoundedCornerShape(9.dp)
+                                        )
+                                        .clickable(
+                                            interactionSource = pasteInteraction,
+                                            indication = null
+                                        ) {
+                                            readClipboardText()?.let { pasted ->
+                                                streamUrlInput = pasted
+                                                errorMessage = null
+                                                pasteBounceTrigger++
+                                            }
+                                        }
+                                        .pointerHoverIcon(PointerIcon.Hand)
+                                        .symbolBounce(pasteBounceTrigger, peakScale = 1.12f, durationMs = 280)
+                                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    if (pasteFeedback) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Check,
+                                            contentDescription = null,
+                                            tint = ClotubeStudioTokens.SoftIce,
+                                            modifier = Modifier.size(12.dp)
+                                        )
+                                    }
+                                    Text(
+                                        text = if (pasteFeedback) "Pasted" else "Paste",
+                                        color = if (pasteFeedback) ClotubeStudioTokens.SoftIce else Color(0xFFE2E8F0),
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1
+                                    )
+                                }
+                            }
                         )
                     }
 
-                    AnimatedVisibility(visible = showAdvanced) {
-                        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                            OutlinedTextField(
-                                value = customSyncUrlInput,
-                                onValueChange = {
-                                    customSyncUrlInput = it
-                                    errorMessage = null
-                                },
-                                label = {
-                                    Text("Custom Sync URL (optional)", fontSize = 11.sp, color = Color(0xFF64748B))
-                                },
-                                placeholder = {
+                    // Live Parsed Sync Readiness Capsule
+                    AnimatedVisibility(
+                        visible = canJoin,
+                        enter = fadeIn(tween(200)) + expandVertically(
+                            animationSpec = spring(dampingRatio = 0.85f, stiffness = 380f)
+                        ),
+                        exit = fadeOut(tween(130)) + shrinkVertically(tween(160))
+                    ) {
+                        val parsedSession = liveParse?.session
+                        if (parsedSession != null) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(Color(0x1F5B9BF8))
+                                    .border(1.dp, Color(0x385B9BF8), RoundedCornerShape(12.dp))
+                                    .padding(horizontal = 11.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.CheckCircle,
+                                    contentDescription = null,
+                                    tint = ClotubeStudioTokens.CinemaCobalt,
+                                    modifier = Modifier.size(15.dp)
+                                )
+                                Text(
+                                    text = parsedSession.syncUrl,
+                                    color = Color(0xFFDBEAFE),
+                                    fontSize = 10.5.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(999.dp))
+                                        .background(Color(0x2E5B9BF8))
+                                        .padding(horizontal = 7.dp, vertical = 2.dp)
+                                ) {
                                     Text(
-                                        text = liveParse?.derivedSyncUrl?.ifBlank { "ws://<host-ip>:<port>/sync" }
-                                            ?: "ws://<host-ip>:<port>/sync",
-                                        color = Color(0xFF475569),
-                                        fontSize = 11.5.sp,
-                                        fontFamily = FontFamily.Monospace
+                                        text = "Token OK",
+                                        color = ClotubeStudioTokens.SoftIce,
+                                        fontSize = 9.5.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1
                                     )
-                                },
-                                singleLine = true,
-                                colors = OutlinedTextFieldDefaults.colors(
-                                    focusedBorderColor = ClotubeStudioTokens.CinemaCobalt,
-                                    unfocusedBorderColor = Color(0x1FFFFFFF),
-                                    focusedTextColor = Color.White,
-                                    unfocusedTextColor = Color(0xFFE2E8F0),
-                                    cursorColor = ClotubeStudioTokens.CinemaCobalt,
-                                    focusedContainerColor = Color(0xFF0C1018),
-                                    unfocusedContainerColor = Color(0xFF0C1018)
-                                ),
-                                shape = RoundedCornerShape(10.dp),
-                                modifier = Modifier.fillMaxWidth()
+                                }
+                            }
+                        }
+                    }
+
+                    // Collapsible Advanced Override Section
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(1.dp)
+                                .background(glassDividerBrush)
+                        )
+                        val advInteraction = remember { MutableInteractionSource() }
+                        val isAdvHovered by advInteraction.collectIsHoveredAsState()
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(if (isAdvHovered) Color(0x12FFFFFF) else Color.Transparent)
+                                .clickable(
+                                    interactionSource = advInteraction,
+                                    indication = null
+                                ) { showAdvanced = !showAdvanced }
+                                .pointerHoverIcon(PointerIcon.Hand)
+                                .padding(horizontal = 6.dp, vertical = 5.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(7.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Tune,
+                                    contentDescription = null,
+                                    tint = if (isAdvHovered || showAdvanced) ClotubeStudioTokens.SoftIce else ClotubeStudioTokens.TextMuted,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                                Text(
+                                    text = "Advanced — Sync URL & Token override",
+                                    color = if (isAdvHovered || showAdvanced) ClotubeStudioTokens.TextPrimary else ClotubeStudioTokens.TextSecondary,
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.Medium
+                                )
+                            }
+                            Icon(
+                                imageVector = Icons.Rounded.ExpandMore,
+                                contentDescription = null,
+                                tint = if (isAdvHovered || showAdvanced) Color.White else ClotubeStudioTokens.TextMuted,
+                                modifier = Modifier
+                                    .size(16.dp)
+                                    .graphicsLayer {
+                                        transformOrigin = TransformOrigin.Center
+                                        rotationZ = advChevronRotation
+                                    }
                             )
-                            OutlinedTextField(
-                                value = customTokenInput,
-                                onValueChange = {
-                                    customTokenInput = it
-                                    errorMessage = null
-                                },
-                                label = {
-                                    Text("Custom Session Token (optional)", fontSize = 11.sp, color = Color(0xFF64748B))
-                                },
-                                placeholder = {
-                                    Text(
-                                        text = if (!liveParse?.derivedToken.isNullOrBlank()) {
-                                            "Auto-extracted from /share/..."
-                                        } else {
-                                            "Override session token"
-                                        },
-                                        color = Color(0xFF475569),
-                                        fontSize = 11.5.sp
-                                    )
-                                },
-                                singleLine = true,
-                                colors = OutlinedTextFieldDefaults.colors(
-                                    focusedBorderColor = ClotubeStudioTokens.CinemaCobalt,
-                                    unfocusedBorderColor = Color(0x1FFFFFFF),
-                                    focusedTextColor = Color.White,
-                                    unfocusedTextColor = Color(0xFFE2E8F0),
-                                    cursorColor = ClotubeStudioTokens.CinemaCobalt,
-                                    focusedContainerColor = Color(0xFF0C1018),
-                                    unfocusedContainerColor = Color(0xFF0C1018)
-                                ),
-                                shape = RoundedCornerShape(10.dp),
-                                modifier = Modifier.fillMaxWidth()
+                        }
+
+                        AnimatedVisibility(
+                            visible = showAdvanced,
+                            enter = fadeIn(tween(200, easing = FluidMotionKit.CinemaDecel)) + expandVertically(
+                                animationSpec = spring(dampingRatio = 0.86f, stiffness = 360f)
+                            ),
+                            exit = fadeOut(tween(130)) + shrinkVertically(tween(170))
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(top = 2.dp),
+                                verticalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                JoinWatchPartyGlassInputField(
+                                    value = customSyncUrlInput,
+                                    onValueChange = {
+                                        customSyncUrlInput = it
+                                        errorMessage = null
+                                    },
+                                    label = "CUSTOM SYNC URL (OPTIONAL)",
+                                    placeholder = liveParse?.derivedSyncUrl?.ifBlank { "ws://<host>:<port>/sync" }
+                                        ?: "ws://<host>:<port>/sync",
+                                    imeAction = ImeAction.Next
+                                )
+                                JoinWatchPartyGlassInputField(
+                                    value = customTokenInput,
+                                    onValueChange = {
+                                        customTokenInput = it
+                                        errorMessage = null
+                                    },
+                                    label = "CUSTOM SESSION TOKEN (OPTIONAL)",
+                                    placeholder = if (!liveParse?.derivedToken.isNullOrBlank()) {
+                                        "Auto-extracted from /share/..."
+                                    } else {
+                                        "Override session token"
+                                    },
+                                    isMonospace = false,
+                                    imeAction = ImeAction.Done,
+                                    onSubmit = submitJoin
+                                )
+                            }
+                        }
+                    }
+
+                    // Inline Validation Error Pill
+                    AnimatedVisibility(
+                        visible = !errorMessage.isNullOrBlank(),
+                        enter = fadeIn(tween(160)) + expandVertically(tween(180)),
+                        exit = fadeOut(tween(120)) + shrinkVertically(tween(150))
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(11.dp))
+                                .background(Color(0x1FFB7185))
+                                .border(1.dp, Color(0x4DFB7185), RoundedCornerShape(11.dp))
+                                .padding(horizontal = 11.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(7.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.ErrorOutline,
+                                contentDescription = null,
+                                tint = Color(0xFFFB7185),
+                                modifier = Modifier.size(14.dp)
+                            )
+                            Text(
+                                text = errorMessage.orEmpty(),
+                                color = Color(0xFFFECDD3),
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.Medium
                             )
                         }
                     }
-                }
 
-                if (!errorMessage.isNullOrBlank()) {
-                    Text(
-                        text = errorMessage!!,
-                        color = Color(0xFFFB7185),
-                        fontSize = 11.5.sp,
-                        fontWeight = FontWeight.Medium
-                    )
-                }
-
-                // Action Footer
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.End),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    TextButton(
-                        onClick = onDismiss,
-                        modifier = Modifier.pointerHoverIcon(PointerIcon.Hand)
-                    ) {
-                        Text(
-                            text = "Cancel",
-                            color = Color(0xFF94A3B8),
-                            fontSize = 12.5.sp,
-                            fontWeight = FontWeight.Medium
-                        )
-                    }
-                    Surface(
-                        shape = RoundedCornerShape(10.dp),
-                        color = ClotubeStudioTokens.StudioWhite.copy(alpha = if (canJoin) 1f else 0.42f),
+                    // Action Footer (iOS 27 Glass Pill Buttons)
+                    Row(
                         modifier = Modifier
-                            .height(36.dp)
-                            .clip(RoundedCornerShape(10.dp))
-                            .clickable {
-                                val parsed = parseJoinWatchPartyInput(
-                                    rawStreamUrl = streamUrlInput,
-                                    rawCustomSyncUrl = customSyncUrlInput,
-                                    rawCustomToken = customTokenInput
-                                )
-                                val session = parsed.session
-                                if (session != null) {
-                                    onJoin(session)
-                                } else {
-                                    errorMessage = parsed.errorMessage ?: "Invalid Watch Party URL."
-                                }
-                            }
-                            .pointerHoverIcon(PointerIcon.Hand)
+                            .fillMaxWidth()
+                            .padding(top = 2.dp),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.End),
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
                         Box(
-                            modifier = Modifier.padding(horizontal = 18.dp),
+                            modifier = Modifier
+                                .height(36.dp)
+                                .graphicsLayer {
+                                    scaleX = cancelScale
+                                    scaleY = cancelScale
+                                }
+                                .clip(RoundedCornerShape(999.dp))
+                                .background(
+                                    if (isCancelHovered) Color(0x1FFFFFFF) else Color(0x0DFFFFFF)
+                                )
+                                .border(1.dp, Color(0x1AFFFFFF), RoundedCornerShape(999.dp))
+                                .clickable(
+                                    interactionSource = cancelInteraction,
+                                    indication = null,
+                                    onClick = onDismiss
+                                )
+                                .pointerHoverIcon(PointerIcon.Hand)
+                                .padding(horizontal = 16.dp),
                             contentAlignment = Alignment.Center
                         ) {
+                            Text(
+                                text = "Cancel",
+                                color = if (isCancelHovered) Color.White else ClotubeStudioTokens.TextSecondary,
+                                fontSize = 12.5.sp,
+                                fontWeight = FontWeight.Medium
+                            )
+                        }
+
+                        Row(
+                            modifier = Modifier
+                                .height(36.dp)
+                                .graphicsLayer {
+                                    scaleX = joinScale
+                                    scaleY = joinScale
+                                }
+                                .clip(RoundedCornerShape(999.dp))
+                                .background(
+                                    ClotubeStudioTokens.StudioWhite.copy(alpha = if (canJoin) 1f else 0.36f)
+                                )
+                                .clickable(
+                                    interactionSource = joinInteraction,
+                                    indication = null,
+                                    onClick = submitJoin
+                                )
+                                .pointerHoverIcon(PointerIcon.Hand)
+                                .padding(horizontal = 18.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.PlayArrow,
+                                contentDescription = null,
+                                tint = ClotubeStudioTokens.StudioWhiteInk,
+                                modifier = Modifier.size(16.dp)
+                            )
                             Text(
                                 text = "Join Stream",
                                 color = ClotubeStudioTokens.StudioWhiteInk,
@@ -3146,6 +3732,8 @@ private fun DesktopFigmaTopBar(
     onNavigateBack: () -> Unit = {},
     onNavigateForward: () -> Unit = {},
     onJoinWatchParty: () -> Unit = {},
+    isWatchPartyPopupOpen: Boolean = false,
+    onWatchPartyButtonBoundsChanged: (Rect) -> Unit = {},
     minimizeFraction: Float = 0f
 ) {
     var showAccountMenu by remember { mutableStateOf(false) }
@@ -3440,17 +4028,53 @@ private fun DesktopFigmaTopBar(
             val isOnline by DesktopNetworkMonitor.isOnline.collectAsState()
             val joinInteraction = remember { MutableInteractionSource() }
             val isJoinHovered by joinInteraction.collectIsHoveredAsState()
+            val isJoinPressed by joinInteraction.collectIsPressedAsState()
+            var joinBounceTrigger by remember { mutableIntStateOf(0) }
+            val joinPillScale by animateFloatAsState(
+                targetValue = if (isJoinPressed) 0.94f else 1f,
+                animationSpec = FluidMotionKit.TactilePress,
+                label = "wp_header_pill_scale"
+            )
+            val joinPillFill by animateColorAsState(
+                targetValue = when {
+                    isWatchPartyPopupOpen -> Color(0x2E5B9BF8)
+                    isJoinHovered -> Color(0xFF1A2436)
+                    else -> ClotubeStudioTokens.ElevatedSurface
+                },
+                animationSpec = tween(durationMillis = 180, easing = FluidMotionKit.CinemaDecel),
+                label = "wp_header_pill_fill"
+            )
+            val joinPillBorder by animateColorAsState(
+                targetValue = when {
+                    isWatchPartyPopupOpen -> Color(0x665B9BF8)
+                    isJoinHovered -> Color(0x2B93C5FD)
+                    else -> Color.Transparent
+                },
+                animationSpec = tween(durationMillis = 180, easing = FluidMotionKit.CinemaDecel),
+                label = "wp_header_pill_border"
+            )
 
-            // Compact borderless tonal Watch Party Join pill
+            // Compact Liquid Glass Watch Party Join pill anchored as the morph origin for the popover
             Surface(
                 shape = RoundedCornerShape(18.dp),
-                color = if (isJoinHovered) Color(0xFF1A2436) else ClotubeStudioTokens.ElevatedSurface,
+                color = joinPillFill,
+                border = BorderStroke(1.dp, joinPillBorder),
                 modifier = Modifier
+                    .onGloballyPositioned { coords ->
+                        onWatchPartyButtonBoundsChanged(coords.boundsInRoot())
+                    }
+                    .graphicsLayer {
+                        scaleX = joinPillScale
+                        scaleY = joinPillScale
+                    }
                     .clip(RoundedCornerShape(18.dp))
                     .clickable(
                         interactionSource = joinInteraction,
                         indication = null,
-                        onClick = onJoinWatchParty
+                        onClick = {
+                            joinBounceTrigger++
+                            onJoinWatchParty()
+                        }
                     )
                     .pointerHoverIcon(PointerIcon.Hand)
             ) {
@@ -3462,12 +4086,22 @@ private fun DesktopFigmaTopBar(
                     Icon(
                         imageVector = Icons.Rounded.Groups,
                         contentDescription = "Join Watch Party",
-                        tint = if (isJoinHovered) Color(0xFF38BDF8) else ClotubeStudioTokens.TextSecondary,
-                        modifier = Modifier.size(14.dp)
+                        tint = when {
+                            isWatchPartyPopupOpen -> ClotubeStudioTokens.SoftIce
+                            isJoinHovered -> Color(0xFF38BDF8)
+                            else -> ClotubeStudioTokens.TextSecondary
+                        },
+                        modifier = Modifier
+                            .size(14.dp)
+                            .symbolBounce(joinBounceTrigger, peakScale = 1.24f, durationMs = 300)
                     )
                     Text(
                         text = "Watch Party",
-                        color = if (isJoinHovered) Color(0xFF38BDF8) else Color(0xFFCBD5E1),
+                        color = when {
+                            isWatchPartyPopupOpen -> Color.White
+                            isJoinHovered -> Color(0xFF38BDF8)
+                            else -> Color(0xFFCBD5E1)
+                        },
                         fontSize = 12.sp,
                         fontWeight = FontWeight.Medium
                     )
@@ -5596,328 +6230,364 @@ fun MediaCardContextMenuBox(
         content()
 
         if (isPopupMounted) {
+            val density = LocalDensity.current
+            val haloPadding = 8.dp
+            val haloPaddingPx = with(density) { haloPadding.roundToPx() }
+            val glassDividerBrush = remember {
+                Brush.horizontalGradient(
+                    colors = listOf(Color.Transparent, Color(0x28FFFFFF), Color.Transparent)
+                )
+            }
+
+            LaunchedEffect(targetExpanded) {
+                if (!targetExpanded) {
+                    delay(240L)
+                    isPopupMounted = false
+                }
+            }
+
             Popup(
-                offset = menuOffset,
+                offset = IntOffset(menuOffset.x - haloPaddingPx, menuOffset.y - haloPaddingPx),
                 onDismissRequest = dismissMenu,
                 properties = PopupProperties(focusable = true)
             ) {
-                val scaleAnim = remember { Animatable(0.86f) }
-                val alphaAnim = remember { Animatable(0f) }
-                val offsetYAnim = remember { Animatable(-8f) }
+                Box(modifier = Modifier.padding(haloPadding)) {
+                    LiquidGlassMorphContainer(
+                        visible = targetExpanded,
+                        seedSize = 26.dp,
+                        targetCornerRadius = 16.dp,
+                        transformOrigin = TransformOrigin(0f, 0f),
+                        liftOffsetDp = 6f,
+                        animateOnMount = true,
+                        consumeClicksWhenVisible = true,
+                        modifier = Modifier.width(226.dp)
+                    ) {
+                        Column(modifier = Modifier.padding(vertical = 8.dp)) {
+                            Text(
+                                text = "SET WATCH STATUS",
+                                color = ClotubeStudioTokens.TextSecondary,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold,
+                                letterSpacing = 1.2.sp,
+                                modifier = Modifier.padding(start = 14.dp, end = 14.dp, top = 2.dp, bottom = 6.dp)
+                            )
 
-                LaunchedEffect(targetExpanded) {
-                    if (targetExpanded) {
-                        launch {
-                            alphaAnim.animateTo(
-                                targetValue = 1f,
-                                animationSpec = tween(
-                                    durationMillis = 160,
-                                    easing = FluidMotionKit.CinemaDecel
+                            WatchlistStatus.selectableStatuses.forEachIndexed { index, statusOption ->
+                                val isSelected = currentStatus == statusOption
+                                val rowInteraction = remember { MutableInteractionSource() }
+                                val rowHovered by rowInteraction.collectIsHoveredAsState()
+                                val rowPressed by rowInteraction.collectIsPressedAsState()
+
+                                val itemAlpha = remember { Animatable(0f) }
+                                val itemSlideX = remember { Animatable(-8f) }
+
+                                LaunchedEffect(targetExpanded) {
+                                    if (targetExpanded) {
+                                        itemAlpha.snapTo(0f)
+                                        itemSlideX.snapTo(-8f)
+                                        delay(index * 22L)
+                                        launch {
+                                            itemAlpha.animateTo(
+                                                targetValue = 1f,
+                                                animationSpec = tween(
+                                                    durationMillis = 160,
+                                                    easing = FluidMotionKit.CinemaDecel
+                                                )
+                                            )
+                                        }
+                                        itemSlideX.animateTo(
+                                            targetValue = 0f,
+                                            animationSpec = FluidMotionKit.SilkSpring
+                                        )
+                                    }
+                                }
+
+                                val rowScale by animateFloatAsState(
+                                    targetValue = if (rowPressed) 0.965f else 1f,
+                                    animationSpec = FluidMotionKit.TactilePress,
+                                    label = "context_row_scale"
                                 )
-                            )
-                        }
-                        launch {
-                            offsetYAnim.animateTo(
-                                targetValue = 0f,
-                                animationSpec = FluidMotionKit.LiquidHeightSpring
-                            )
-                        }
-                        scaleAnim.animateTo(
-                            targetValue = 1f,
-                            animationSpec = FluidMotionKit.LiquidWidthSpring
-                        )
-                    } else {
-                        launch {
-                            scaleAnim.animateTo(
-                                targetValue = 0.92f,
-                                animationSpec = tween(
-                                    durationMillis = 120,
-                                    easing = FastOutLinearInEasing
+                                val hoverNudgeX by animateFloatAsState(
+                                    targetValue = if (rowHovered) 2.5f else 0f,
+                                    animationSpec = FluidMotionKit.SilkSpring,
+                                    label = "context_row_hover_nudge"
                                 )
+
+                                val (iconVector, accentColor, selectedTextColor) = when (statusOption) {
+                                    WatchlistStatus.WATCHED -> Triple(
+                                        Icons.Rounded.CheckCircle,
+                                        Color(0xFF10B981),
+                                        Color(0xFF6EE7B7)
+                                    )
+                                    WatchlistStatus.WATCH_LATER -> Triple(
+                                        Icons.Rounded.BookmarkAdd,
+                                        ClotubeStudioTokens.CinemaCobalt,
+                                        ClotubeStudioTokens.SoftIce
+                                    )
+                                    WatchlistStatus.REWATCH -> Triple(
+                                        Icons.Rounded.Replay,
+                                        Color(0xFF3B82F6),
+                                        ClotubeStudioTokens.SoftIce
+                                    )
+                                    WatchlistStatus.UNWATCHED -> Triple(
+                                        Icons.Rounded.Check,
+                                        Color(0xFF94A3B8),
+                                        Color(0xFFCBD5E1)
+                                    )
+                                }
+
+                                val rowFill by animateColorAsState(
+                                    targetValue = when {
+                                        isSelected && rowHovered -> accentColor.copy(alpha = 0.22f)
+                                        isSelected -> accentColor.copy(alpha = 0.14f)
+                                        rowHovered -> Color(0x18FFFFFF)
+                                        else -> Color.Transparent
+                                    },
+                                    animationSpec = tween(durationMillis = 150, easing = FluidMotionKit.CinemaDecel),
+                                    label = "context_row_fill"
+                                )
+                                val rowBorder by animateColorAsState(
+                                    targetValue = when {
+                                        isSelected && rowHovered -> accentColor.copy(alpha = 0.56f)
+                                        isSelected -> accentColor.copy(alpha = 0.38f)
+                                        rowHovered -> Color(0x28FFFFFF)
+                                        else -> Color.Transparent
+                                    },
+                                    animationSpec = tween(durationMillis = 150, easing = FluidMotionKit.CinemaDecel),
+                                    label = "context_row_border"
+                                )
+
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 6.dp, vertical = 1.5.dp)
+                                        .graphicsLayer {
+                                            alpha = itemAlpha.value
+                                            translationX = itemSlideX.value + hoverNudgeX
+                                            scaleX = rowScale
+                                            scaleY = rowScale
+                                        }
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(rowFill)
+                                        .border(1.dp, rowBorder, RoundedCornerShape(10.dp))
+                                        .clickable(
+                                            interactionSource = rowInteraction,
+                                            indication = null
+                                        ) {
+                                            dismissMenu()
+                                            coroutineScope.launch {
+                                                DesktopWatchlistManager.upsertEntry(
+                                                    email = userEmail,
+                                                    title = item.title,
+                                                    mediaType = if (item.isSeries) WatchlistMediaType.SERIES else WatchlistMediaType.MOVIE,
+                                                    status = statusOption,
+                                                    driveId = item.id,
+                                                    posterUrl = item.thumbnailUrl,
+                                                    year = item.releaseYear
+                                                )
+                                                DesktopWatchlistSync.pushLocalWatchlist(userEmail, accessToken)
+                                            }
+                                        }
+                                        .pointerHoverIcon(PointerIcon.Hand)
+                                        .padding(horizontal = 9.dp, vertical = 7.dp)
+                                ) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween
+                                    ) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(9.dp)
+                                        ) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .size(24.dp)
+                                                    .clip(CircleShape)
+                                                    .background(accentColor.copy(alpha = if (isSelected) 0.22f else 0.12f))
+                                                    .border(
+                                                        0.75.dp,
+                                                        accentColor.copy(alpha = if (isSelected) 0.44f else 0.20f),
+                                                        CircleShape
+                                                    ),
+                                                contentAlignment = Alignment.Center
+                                            ) {
+                                                Icon(
+                                                    imageVector = iconVector,
+                                                    contentDescription = statusOption.label,
+                                                    tint = if (isSelected) selectedTextColor else accentColor,
+                                                    modifier = Modifier.size(13.5.dp)
+                                                )
+                                            }
+                                            Text(
+                                                text = statusOption.label,
+                                                color = if (isSelected) selectedTextColor else ClotubeStudioTokens.TextPrimary,
+                                                fontSize = 12.5.sp,
+                                                fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium
+                                            )
+                                        }
+
+                                        if (isSelected) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.Check,
+                                                contentDescription = "Active",
+                                                tint = selectedTextColor,
+                                                modifier = Modifier.size(14.dp)
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Edge-faded refracted glass hairline divider
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = 6.dp, horizontal = 12.dp)
+                                    .height(1.dp)
+                                    .background(glassDividerBrush)
                             )
-                        }
-                        alphaAnim.animateTo(
-                            targetValue = 0f,
-                            animationSpec = tween(
-                                durationMillis = 120,
-                                easing = FastOutLinearInEasing
-                            )
-                        )
-                        isPopupMounted = false
-                    }
-                }
 
-                Surface(
-                    shape = RoundedCornerShape(12.dp),
-                    color = Color(0xEC0C1019),
-                    border = BorderStroke(1.dp, Color(0x2BFFFFFF)),
-                    shadowElevation = 18.dp,
-                    modifier = Modifier
-                        .width(208.dp)
-                        .graphicsLayer {
-                            transformOrigin = TransformOrigin(0f, 0f)
-                            scaleX = scaleAnim.value
-                            scaleY = scaleAnim.value
-                            translationY = offsetYAnim.value
-                            alpha = alphaAnim.value
-                        }
-                ) {
-                    Column(modifier = Modifier.padding(vertical = 6.dp)) {
-                        Text(
-                            text = "SET WATCH STATUS",
-                            color = Color(0xFF64748B),
-                            fontSize = 10.sp,
-                            fontWeight = FontWeight.Bold,
-                            letterSpacing = 1.sp,
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp)
-                        )
-
-                        WatchlistStatus.selectableStatuses.forEachIndexed { index, statusOption ->
-                            val isSelected = currentStatus == statusOption
-                            var rowHovered by remember { mutableStateOf(false) }
-
-                            val itemAlpha = remember { Animatable(0f) }
-                            val itemSlideX = remember { Animatable(-6f) }
+                            // Remove from Watchlist Glass Pill Row
+                            val removeInteraction = remember { MutableInteractionSource() }
+                            val removeHovered by removeInteraction.collectIsHoveredAsState()
+                            val removePressed by removeInteraction.collectIsPressedAsState()
+                            val removeAlpha = remember { Animatable(0f) }
+                            val removeSlideX = remember { Animatable(-8f) }
 
                             LaunchedEffect(targetExpanded) {
                                 if (targetExpanded) {
-                                    delay(index * 18L)
+                                    removeAlpha.snapTo(0f)
+                                    removeSlideX.snapTo(-8f)
+                                    delay(WatchlistStatus.selectableStatuses.size * 22L)
                                     launch {
-                                        itemAlpha.animateTo(
+                                        removeAlpha.animateTo(
                                             targetValue = 1f,
                                             animationSpec = tween(
-                                                durationMillis = 140,
+                                                durationMillis = 160,
                                                 easing = FluidMotionKit.CinemaDecel
                                             )
                                         )
                                     }
-                                    itemSlideX.animateTo(
+                                    removeSlideX.animateTo(
                                         targetValue = 0f,
-                                        animationSpec = spring(
-                                            dampingRatio = 0.80f,
-                                            stiffness = 500f
-                                        )
+                                        animationSpec = FluidMotionKit.SilkSpring
                                     )
                                 }
                             }
 
-                            val hoverNudgeX by animateFloatAsState(
-                                targetValue = if (rowHovered) 3f else 0f,
-                                animationSpec = tween(durationMillis = 110),
-                                label = "context_row_hover_nudge"
+                            val removeScale by animateFloatAsState(
+                                targetValue = if (canRemoveFromWatchlist && removePressed) 0.965f else 1f,
+                                animationSpec = FluidMotionKit.TactilePress,
+                                label = "context_remove_scale"
+                            )
+                            val removeHoverNudgeX by animateFloatAsState(
+                                targetValue = if (canRemoveFromWatchlist && removeHovered) 2.5f else 0f,
+                                animationSpec = FluidMotionKit.SilkSpring,
+                                label = "context_remove_hover_nudge"
+                            )
+                            val removeFill by animateColorAsState(
+                                targetValue = if (canRemoveFromWatchlist && removeHovered) {
+                                    Color(0x24E11D48)
+                                } else {
+                                    Color.Transparent
+                                },
+                                animationSpec = tween(durationMillis = 150, easing = FluidMotionKit.CinemaDecel),
+                                label = "context_remove_fill"
+                            )
+                            val removeBorder by animateColorAsState(
+                                targetValue = if (canRemoveFromWatchlist && removeHovered) {
+                                    Color(0x4DFB7185)
+                                } else {
+                                    Color.Transparent
+                                },
+                                animationSpec = tween(durationMillis = 150, easing = FluidMotionKit.CinemaDecel),
+                                label = "context_remove_border"
                             )
 
-                            val (iconVector, accentColor, selectedTextColor) = when (statusOption) {
-                                WatchlistStatus.WATCHED -> Triple(
-                                    Icons.Rounded.CheckCircle,
-                                    Color(0xFF10B981),
-                                    Color(0xFF6EE7B7)
-                                )
-                                WatchlistStatus.WATCH_LATER -> Triple(
-                                    Icons.Rounded.BookmarkAdd,
-                                    Color(0xFF60A5FA),
-                                    Color(0xFF93C5FD)
-                                )
-                                WatchlistStatus.REWATCH -> Triple(
-                                    Icons.Rounded.Replay,
-                                    Color(0xFF3877EE),
-                                    Color(0xFF60A5FA)
-                                )
-                                WatchlistStatus.UNWATCHED -> Triple(
-                                    Icons.Rounded.Check,
-                                    Color(0xFF94A3B8),
-                                    Color(0xFFCBD5E1)
-                                )
-                            }
-
-                            Row(
+                            Box(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .background(
-                                        when {
-                                            isSelected -> accentColor.copy(alpha = 0.14f)
-                                            rowHovered -> Color(0xFF161D2C)
-                                            else -> Color.Transparent
-                                        }
-                                    )
-                                    .clickable {
+                                    .padding(horizontal = 6.dp, vertical = 1.dp)
+                                    .graphicsLayer {
+                                        alpha = removeAlpha.value
+                                        translationX = removeSlideX.value + removeHoverNudgeX
+                                        scaleX = removeScale
+                                        scaleY = removeScale
+                                    }
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(removeFill)
+                                    .border(1.dp, removeBorder, RoundedCornerShape(10.dp))
+                                    .clickable(
+                                        enabled = canRemoveFromWatchlist,
+                                        interactionSource = removeInteraction,
+                                        indication = null
+                                    ) {
                                         dismissMenu()
                                         coroutineScope.launch {
-                                            DesktopWatchlistManager.upsertEntry(
+                                            val removed = DesktopWatchlistManager.removeMediaFromWatchlist(
                                                 email = userEmail,
                                                 title = item.title,
-                                                mediaType = if (item.isSeries) WatchlistMediaType.SERIES else WatchlistMediaType.MOVIE,
-                                                status = statusOption,
-                                                driveId = item.id,
-                                                posterUrl = item.thumbnailUrl,
-                                                year = item.releaseYear
+                                                driveId = item.id
                                             )
-                                            DesktopWatchlistSync.pushLocalWatchlist(userEmail, accessToken)
-                                        }
-                                    }
-                                    .pointerHoverIcon(PointerIcon.Hand)
-                                    .pointerInput(Unit) {
-                                        awaitPointerEventScope {
-                                            while (true) {
-                                                val ev = awaitPointerEvent()
-                                                when (ev.type) {
-                                                    PointerEventType.Enter -> rowHovered = true
-                                                    PointerEventType.Exit -> rowHovered = false
+                                            if (removed) {
+                                                DesktopWatchlistSync.pushLocalWatchlist(userEmail, accessToken)
+                                                if (!item.isSeries) {
+                                                    DesktopWatchHistorySync.pushLocalHistory(userEmail, accessToken, force = true)
                                                 }
                                             }
                                         }
                                     }
-                                    .padding(horizontal = 12.dp, vertical = 8.dp)
-                                    .graphicsLayer {
-                                        alpha = itemAlpha.value
-                                        translationX = itemSlideX.value + hoverNudgeX
-                                    },
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween
+                                    .then(
+                                        if (canRemoveFromWatchlist) {
+                                            Modifier.pointerHoverIcon(PointerIcon.Hand)
+                                        } else {
+                                            Modifier
+                                        }
+                                    )
+                                    .padding(horizontal = 9.dp, vertical = 7.dp)
                             ) {
                                 Row(
                                     verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    horizontalArrangement = Arrangement.spacedBy(9.dp)
                                 ) {
-                                    Icon(
-                                        imageVector = iconVector,
-                                        contentDescription = statusOption.label,
-                                        tint = accentColor,
-                                        modifier = Modifier.size(15.dp)
-                                    )
+                                    Box(
+                                        modifier = Modifier
+                                            .size(24.dp)
+                                            .clip(CircleShape)
+                                            .background(
+                                                if (canRemoveFromWatchlist) Color(0x1CE11D48) else Color(0x0DFFFFFF)
+                                            )
+                                            .border(
+                                                0.75.dp,
+                                                if (canRemoveFromWatchlist) Color(0x38FB7185) else Color(0x16FFFFFF),
+                                                CircleShape
+                                            ),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.BookmarkRemove,
+                                            contentDescription = "Remove from Watchlist",
+                                            tint = when {
+                                                !canRemoveFromWatchlist -> Color(0xFF475569)
+                                                removeHovered -> Color(0xFFFDA4AF)
+                                                else -> Color(0xFFFB7185)
+                                            },
+                                            modifier = Modifier.size(13.5.dp)
+                                        )
+                                    }
                                     Text(
-                                        text = statusOption.label,
-                                        color = if (isSelected) selectedTextColor else Color(0xFFCBD5E1),
-                                        fontSize = 12.sp,
-                                        fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal
-                                    )
-                                }
-
-                                if (isSelected) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.Check,
-                                        contentDescription = "Active",
-                                        tint = accentColor,
-                                        modifier = Modifier.size(14.dp)
+                                        text = "Remove from Watchlist",
+                                        color = when {
+                                            !canRemoveFromWatchlist -> Color(0xFF475569)
+                                            removeHovered -> Color(0xFFFECDD3)
+                                            else -> Color(0xFFFCA5A5)
+                                        },
+                                        fontSize = 12.5.sp,
+                                        fontWeight = if (canRemoveFromWatchlist) FontWeight.Medium else FontWeight.Normal
                                     )
                                 }
                             }
-                        }
-
-                        // Divider separating status options from destructive removal action
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(vertical = 4.dp, horizontal = 10.dp)
-                                .height(1.dp)
-                                .background(Color(0xFF1E2638))
-                        )
-
-                        // Remove from Watchlist Row
-                        var removeHovered by remember { mutableStateOf(false) }
-                        val removeAlpha = remember { Animatable(0f) }
-                        val removeSlideX = remember { Animatable(-6f) }
-
-                        LaunchedEffect(targetExpanded) {
-                            if (targetExpanded) {
-                                delay(WatchlistStatus.selectableStatuses.size * 18L)
-                                launch {
-                                    removeAlpha.animateTo(
-                                        targetValue = 1f,
-                                        animationSpec = tween(
-                                            durationMillis = 140,
-                                            easing = FluidMotionKit.CinemaDecel
-                                        )
-                                    )
-                                }
-                                removeSlideX.animateTo(
-                                    targetValue = 0f,
-                                    animationSpec = spring(
-                                        dampingRatio = 0.80f,
-                                        stiffness = 500f
-                                    )
-                                )
-                            }
-                        }
-
-                        val removeHoverNudgeX by animateFloatAsState(
-                            targetValue = if (canRemoveFromWatchlist && removeHovered) 3f else 0f,
-                            animationSpec = tween(durationMillis = 110),
-                            label = "context_remove_hover_nudge"
-                        )
-
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .background(
-                                    if (canRemoveFromWatchlist && removeHovered) {
-                                        Color(0x1AE11D48)
-                                    } else {
-                                        Color.Transparent
-                                    }
-                                )
-                                .clickable(enabled = canRemoveFromWatchlist) {
-                                    dismissMenu()
-                                    coroutineScope.launch {
-                                        val removed = DesktopWatchlistManager.removeMediaFromWatchlist(
-                                            email = userEmail,
-                                            title = item.title,
-                                            driveId = item.id
-                                        )
-                                        if (removed) {
-                                            DesktopWatchlistSync.pushLocalWatchlist(userEmail, accessToken)
-                                            if (!item.isSeries) {
-                                                DesktopWatchHistorySync.pushLocalHistory(userEmail, accessToken, force = true)
-                                            }
-                                        }
-                                    }
-                                }
-                                .then(
-                                    if (canRemoveFromWatchlist) {
-                                        Modifier.pointerHoverIcon(PointerIcon.Hand)
-                                    } else {
-                                        Modifier
-                                    }
-                                )
-                                .pointerInput(canRemoveFromWatchlist) {
-                                    awaitPointerEventScope {
-                                        while (true) {
-                                            val ev = awaitPointerEvent()
-                                            when (ev.type) {
-                                                PointerEventType.Enter -> removeHovered = true
-                                                PointerEventType.Exit -> removeHovered = false
-                                            }
-                                        }
-                                    }
-                                }
-                                .padding(horizontal = 12.dp, vertical = 8.dp)
-                                .graphicsLayer {
-                                    alpha = removeAlpha.value
-                                    translationX = removeSlideX.value + removeHoverNudgeX
-                                },
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.BookmarkRemove,
-                                contentDescription = "Remove from Watchlist",
-                                tint = when {
-                                    !canRemoveFromWatchlist -> Color(0xFF475569)
-                                    removeHovered -> Color(0xFFFB7185)
-                                    else -> Color(0xFFFCA5A5)
-                                },
-                                modifier = Modifier.size(15.dp)
-                            )
-                            Text(
-                                text = "Remove from Watchlist",
-                                color = when {
-                                    !canRemoveFromWatchlist -> Color(0xFF475569)
-                                    removeHovered -> Color(0xFFFB7185)
-                                    else -> Color(0xFFFCA5A5)
-                                },
-                                fontSize = 12.sp,
-                                fontWeight = if (canRemoveFromWatchlist) FontWeight.Medium else FontWeight.Normal
-                            )
                         }
                     }
                 }

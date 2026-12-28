@@ -1,5 +1,6 @@
 package com.clotube.desktop.data
 
+import com.clotube.desktop.media.LocalStreamServer
 import com.clotube.desktop.model.DesktopMediaItem
 import com.clotube.desktop.ui.components.SubtitleCue
 import com.google.gson.Gson
@@ -17,14 +18,19 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import okhttp3.OkHttpClient
+import okhttp3.Request
 import java.io.File
+import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.URI
 import java.net.URL
 import java.net.URLEncoder
+import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
 import java.util.regex.Pattern
 
 data class BatchSeriesMetadata(
@@ -210,6 +216,7 @@ object DesktopOnlineMetadataResolver {
     private val showEpisodesCache = ConcurrentHashMap<Long, Map<Pair<Int, Int>, EpisodeOnlineMeta>>()
     private val bulletproofPosterCache = ConcurrentHashMap<String, PosterPair>()
     private val imdbPageDetailCache = ConcurrentHashMap<String, ImdbPageDetail>()
+    private val imdbPageDetailResolvedAtMs = ConcurrentHashMap<String, Long>()
     private val trailerCheckedCacheKeys = ConcurrentHashMap.newKeySet<String>()
     private val releaseDateCheckedCacheKeys = ConcurrentHashMap.newKeySet<String>()
     private val resolvedTrailerStreamCache = ConcurrentHashMap<String, String>()
@@ -231,10 +238,20 @@ object DesktopOnlineMetadataResolver {
     )
     private val gson = Gson()
 
-    // TMDB API Integration for Secondary Episode Stills & Movie Metadata
-    // (Replace with your own TMDB v3 API Key if desired, or keep this standard key)
-    private const val TMDB_API_KEY = "84148a68b492c79f33269f8323e0702e"
     private const val TMDB_IMAGE_BASE = "https://image.tmdb.org/t/p/w780"
+    private const val TMDB_CACHE_SCHEMA_VERSION = 2
+    private const val SPARSE_ENTRY_RETRY_TTL_MS = 7L * 60 * 1000L
+    private const val CAST_HEADSHOT_TIMEOUT_MS = 4_000L
+    private const val MAX_CAST_HEADSHOT_BACKFILL = 10
+    private const val WIKIMEDIA_USER_AGENT = "ClotubeDesktop/2.4 (Windows; personal media client)"
+
+    private val headshotHttpClient: OkHttpClient by lazy {
+        LocalStreamServer.sharedHttpClient().newBuilder()
+            .connectTimeout(CAST_HEADSHOT_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+            .readTimeout(CAST_HEADSHOT_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+            .callTimeout(CAST_HEADSHOT_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+            .build()
+    }
 
     // -------------------------------------------------------------------------
     // PERSISTENT TMDB & ONLINE METADATA DISK CACHE
@@ -263,6 +280,7 @@ object DesktopOnlineMetadataResolver {
         val resolvedAtMs: Long
     )
     private data class PersistentOnlineMetadataCache(
+        val schemaVersion: Int = 1,
         val movies: Map<String, TimedMovieMetadata> = emptyMap(),
         val series: Map<String, TimedSeriesMetadata> = emptyMap()
     )
@@ -273,39 +291,152 @@ object DesktopOnlineMetadataResolver {
     private val metadataFileWriteLock = Any()
     private var metadataPersistJob: Job? = null
 
+    private fun isSparseMovieMeta(meta: MovieMetadata): Boolean {
+        return meta.officialTitle.isBlank() ||
+            meta.posterUrl.isBlank() ||
+            isGenericGenre(meta.genre) ||
+            meta.imdbId.isBlank()
+    }
+
+    private fun isSparseSeriesMeta(meta: SeriesOnlineMeta): Boolean {
+        return meta.officialTitle.isBlank() ||
+            meta.posterUrl.isBlank() ||
+            meta.backdropUrl.isBlank() ||
+            meta.synopsis.isBlank() ||
+            meta.tvMazeId <= 0L
+    }
+
+    private fun isSparseImdbPageDetail(detail: ImdbPageDetail): Boolean {
+        if (detail.tmdbId <= 0L) return true
+        if (detail.overview.isBlank() || detail.genres.isEmpty() || detail.posterUrl.isBlank()) return true
+        if (detail.posterUrl == detail.backdropUrl) return true
+        if (detail.castCredits.isEmpty()) return true
+        if (detail.castCredits.take(MAX_CAST_HEADSHOT_BACKFILL).any { it.photoUrl.isBlank() }) return true
+        if (detail.relatedTitles.isEmpty()) return true
+        if (detail.trailer == null && detail.trailers.isEmpty()) return true
+        val isReleased = detail.year.toIntOrNull()?.let { it <= java.time.Year.now().value } ?: true
+        if (isReleased && detail.imdbRating.isBlank()) return true
+        return false
+    }
+
+    private fun isSparseRichDetails(details: MovieRichDetails): Boolean {
+        if (details.officialTitle.isBlank() || details.plotSummary.isBlank()) return true
+        if (details.plotSummary.equals("No plot summary available for this title.", ignoreCase = true)) return true
+        if (details.posterUrl.isBlank() || details.director.isBlank() || details.ratingValue.isBlank()) return true
+        if (details.cast.isEmpty()) return true
+        if (details.cast.take(MAX_CAST_HEADSHOT_BACKFILL).any { it.photoUrl.isBlank() }) return true
+        return false
+    }
+
+    private fun writeFileAtomically(targetFile: File, content: String) {
+        val parent = targetFile.parentFile
+        if (parent != null && !parent.exists()) {
+            parent.mkdirs()
+        }
+        val tmpFile = File(parent, "${targetFile.name}.tmp")
+        try {
+            val bytes = content.toByteArray(Charsets.UTF_8)
+            FileOutputStream(tmpFile).use { fos ->
+                fos.write(bytes)
+                fos.flush()
+                try {
+                    fos.fd.sync()
+                } catch (_: Exception) {
+                }
+            }
+            try {
+                Files.move(
+                    tmpFile.toPath(),
+                    targetFile.toPath(),
+                    StandardCopyOption.REPLACE_EXISTING,
+                    StandardCopyOption.ATOMIC_MOVE
+                )
+            } catch (_: AtomicMoveNotSupportedException) {
+                Files.move(
+                    tmpFile.toPath(),
+                    targetFile.toPath(),
+                    StandardCopyOption.REPLACE_EXISTING
+                )
+            } catch (_: Exception) {
+                try {
+                    Files.move(
+                        tmpFile.toPath(),
+                        targetFile.toPath(),
+                        StandardCopyOption.REPLACE_EXISTING
+                    )
+                } catch (_: Exception) {
+                    if (targetFile.exists()) {
+                        targetFile.delete()
+                    }
+                    if (!tmpFile.renameTo(targetFile)) {
+                        Files.copy(
+                            tmpFile.toPath(),
+                            targetFile.toPath(),
+                            StandardCopyOption.REPLACE_EXISTING
+                        )
+                        tmpFile.delete()
+                    }
+                }
+            }
+        } catch (_: Exception) {
+            try {
+                if (tmpFile.exists()) tmpFile.delete()
+            } catch (_: Exception) {
+            }
+        }
+    }
+
     init {
         try {
             if (onlineMetadataCacheFile.exists() && onlineMetadataCacheFile.length() > 0L) {
                 val json = onlineMetadataCacheFile.readText(Charsets.UTF_8)
                 val parsed = tmdbGson.fromJson(json, PersistentOnlineMetadataCache::class.java)
+                val isLegacySchema = (parsed?.schemaVersion ?: 1) < TMDB_CACHE_SCHEMA_VERSION
                 val now = System.currentTimeMillis()
                 parsed?.movies?.forEach { (key, entry) ->
                     val meta = entry?.meta
-                    if (key.isNotBlank() &&
-                        meta != null &&
-                        now - entry.resolvedAtMs <= METADATA_TTL_MS &&
-                        !isGenericGenre(meta.genre)
-                    ) {
-                        movieCache[key] = meta
-                        movieResolvedAtMs[key] = entry.resolvedAtMs
+                    if (key.isNotBlank() && meta != null && !isGenericGenre(meta.genre)) {
+                        val sparse = isSparseMovieMeta(meta)
+                        val ttl = if (sparse) SPARSE_ENTRY_RETRY_TTL_MS else METADATA_TTL_MS
+                        val ageMs = now - entry.resolvedAtMs
+                        val allowEntry = when {
+                            isLegacySchema && sparse -> false
+                            ageMs <= ttl -> true
+                            else -> false
+                        }
+                        if (allowEntry) {
+                            movieCache[key] = meta
+                            movieResolvedAtMs[key] = entry.resolvedAtMs
+                        }
                     }
                 }
                 parsed?.series?.forEach { (key, entry) ->
                     val meta = entry?.meta
-                    if (key.isNotBlank() &&
-                        meta != null &&
-                        now - entry.resolvedAtMs <= METADATA_TTL_MS
-                    ) {
-                        seriesCache[key] = meta
-                        seriesResolvedAtMs[key] = entry.resolvedAtMs
+                    if (key.isNotBlank() && meta != null) {
+                        val sparse = isSparseSeriesMeta(meta)
+                        val ttl = if (sparse) SPARSE_ENTRY_RETRY_TTL_MS else METADATA_TTL_MS
+                        val ageMs = now - entry.resolvedAtMs
+                        val allowEntry = when {
+                            isLegacySchema && sparse -> false
+                            ageMs <= ttl -> true
+                            else -> false
+                        }
+                        if (allowEntry) {
+                            seriesCache[key] = meta
+                            seriesResolvedAtMs[key] = entry.resolvedAtMs
+                        }
                     }
                 }
             }
         } catch (_: Exception) {
         }
+        DesktopTmdbKeyManager.registerCacheInvalidator {
+            invalidateTmdbBackedCaches(purgeDiskSparseEntries = true)
+        }
     }
 
     private data class TmdbPersistentCache(
+        val schemaVersion: Int = 1,
         val showIds: MutableMap<String, Long> = mutableMapOf(),
         val seasonStills: MutableMap<String, Map<Int, String>> = mutableMapOf()
     )
@@ -314,12 +445,21 @@ object DesktopOnlineMetadataResolver {
         try {
             if (tmdbCacheFile.exists() && tmdbCacheFile.length() > 0) {
                 val json = tmdbCacheFile.readText(Charsets.UTF_8)
-                tmdbGson.fromJson(json, TmdbPersistentCache::class.java) ?: TmdbPersistentCache()
+                val parsed = tmdbGson.fromJson(json, TmdbPersistentCache::class.java) ?: TmdbPersistentCache()
+                if (parsed.schemaVersion < TMDB_CACHE_SCHEMA_VERSION) {
+                    TmdbPersistentCache(
+                        schemaVersion = TMDB_CACHE_SCHEMA_VERSION,
+                        showIds = parsed.showIds.filterValues { it > 0L }.toMutableMap(),
+                        seasonStills = parsed.seasonStills.filterValues { it.isNotEmpty() }.toMutableMap()
+                    )
+                } else {
+                    parsed
+                }
             } else {
-                TmdbPersistentCache()
+                TmdbPersistentCache(schemaVersion = TMDB_CACHE_SCHEMA_VERSION)
             }
         } catch (_: Exception) {
-            TmdbPersistentCache()
+            TmdbPersistentCache(schemaVersion = TMDB_CACHE_SCHEMA_VERSION)
         }
     }
 
@@ -342,15 +482,19 @@ object DesktopOnlineMetadataResolver {
     private fun persistTmdbCacheAsync() {
         metadataIoScope.launch {
             try {
-                val export = TmdbPersistentCache(
-                    showIds = HashMap(tmdbShowIdCache),
-                    seasonStills = tmdbSeasonStillsCache.mapKeys { "${it.key.first}:${it.key.second}" }.toMutableMap()
-                )
-                if (!tmdbCacheFile.parentFile.exists()) {
-                    tmdbCacheFile.parentFile.mkdirs()
+                synchronized(metadataFileWriteLock) {
+                    val export = TmdbPersistentCache(
+                        schemaVersion = TMDB_CACHE_SCHEMA_VERSION,
+                        showIds = tmdbShowIdCache.filterValues { it > 0L }.toMutableMap(),
+                        seasonStills = tmdbSeasonStillsCache
+                            .filterValues { it.isNotEmpty() }
+                            .mapKeys { "${it.key.first}:${it.key.second}" }
+                            .toMutableMap()
+                    )
+                    writeFileAtomically(tmdbCacheFile, tmdbGson.toJson(export))
                 }
-                tmdbCacheFile.writeText(tmdbGson.toJson(export), Charsets.UTF_8)
-            } catch (_: Exception) {}
+            } catch (_: Exception) {
+            }
         }
     }
 
@@ -365,7 +509,8 @@ object DesktopOnlineMetadataResolver {
                         movieCache.forEach { (key, meta) ->
                             if (!isGenericGenre(meta.genre)) {
                                 val resolvedAt = movieResolvedAtMs[key] ?: now
-                                if (now - resolvedAt <= METADATA_TTL_MS) {
+                                val ttl = if (isSparseMovieMeta(meta)) SPARSE_ENTRY_RETRY_TTL_MS else METADATA_TTL_MS
+                                if (now - resolvedAt <= ttl) {
                                     put(key, TimedMovieMetadata(meta = meta, resolvedAtMs = resolvedAt))
                                 }
                             }
@@ -375,7 +520,8 @@ object DesktopOnlineMetadataResolver {
                         seriesCache.forEach { (key, meta) ->
                             if (meta.tvMazeId > 0L || meta.posterUrl.isNotBlank()) {
                                 val resolvedAt = seriesResolvedAtMs[key] ?: now
-                                if (now - resolvedAt <= METADATA_TTL_MS) {
+                                val ttl = if (isSparseSeriesMeta(meta)) SPARSE_ENTRY_RETRY_TTL_MS else METADATA_TTL_MS
+                                if (now - resolvedAt <= ttl) {
                                     put(key, TimedSeriesMetadata(meta = meta, resolvedAtMs = resolvedAt))
                                 }
                             }
@@ -383,30 +529,93 @@ object DesktopOnlineMetadataResolver {
                     }
 
                     synchronized(metadataFileWriteLock) {
-                        val targetFile = onlineMetadataCacheFile
-                        targetFile.parentFile?.mkdirs()
-                        val tmpFile = File(targetFile.parentFile, "${targetFile.name}.tmp")
                         val payload = PersistentOnlineMetadataCache(
+                            schemaVersion = TMDB_CACHE_SCHEMA_VERSION,
                             movies = moviesSnapshot,
                             series = seriesSnapshot
                         )
-                        tmpFile.writeText(tmdbGson.toJson(payload), Charsets.UTF_8)
-                        try {
-                            Files.move(
-                                tmpFile.toPath(),
-                                targetFile.toPath(),
-                                StandardCopyOption.REPLACE_EXISTING,
-                                StandardCopyOption.ATOMIC_MOVE
-                            )
-                        } catch (_: Throwable) {
-                            Files.move(
-                                tmpFile.toPath(),
-                                targetFile.toPath(),
-                                StandardCopyOption.REPLACE_EXISTING
-                            )
-                        }
+                        writeFileAtomically(onlineMetadataCacheFile, tmdbGson.toJson(payload))
                     }
                 } catch (_: Exception) {
+                }
+            }
+        }
+    }
+
+    /**
+     * Clears TMDB-backed in-memory caches (and negative/empty ID or still entries),
+     * and optionally purges sparse/legacy entries from `metadata.json` and
+     * `tmdb_metadata_cache.json` so re-opened titles heal immediately after a key change.
+     */
+    fun invalidateTmdbBackedCaches(purgeDiskSparseEntries: Boolean = true) {
+        movieCache.clear()
+        seriesCache.clear()
+        movieResolvedAtMs.clear()
+        seriesResolvedAtMs.clear()
+        episodeCache.clear()
+        showEpisodesCache.clear()
+        richDetailsCache.clear()
+        imdbPageDetailCache.clear()
+        imdbPageDetailResolvedAtMs.clear()
+        trailerCheckedCacheKeys.clear()
+        releaseDateCheckedCacheKeys.clear()
+        resolvedTrailerStreamCache.clear()
+        resolvedTrailerQualityCache.clear()
+        pauseMetadataCache.clear()
+
+        tmdbShowIdCache.entries.removeIf { it.value <= 0L }
+        tmdbSeasonStillsCache.entries.removeIf { it.value.isEmpty() }
+
+        if (purgeDiskSparseEntries) {
+            synchronized(metadataPersistLock) {
+                metadataPersistJob?.cancel()
+            }
+            metadataIoScope.launch {
+                synchronized(metadataFileWriteLock) {
+                    try {
+                        if (onlineMetadataCacheFile.exists() && onlineMetadataCacheFile.length() > 0L) {
+                            val parsed = tmdbGson.fromJson(
+                                onlineMetadataCacheFile.readText(Charsets.UTF_8),
+                                PersistentOnlineMetadataCache::class.java
+                            )
+                            val cleanMovies = parsed?.movies
+                                ?.filterValues { entry -> entry?.meta != null && !isSparseMovieMeta(entry.meta) }
+                                .orEmpty()
+                            val cleanSeries = parsed?.series
+                                ?.filterValues { entry -> entry?.meta != null && !isSparseSeriesMeta(entry.meta) }
+                                .orEmpty()
+                            val rewritten = PersistentOnlineMetadataCache(
+                                schemaVersion = TMDB_CACHE_SCHEMA_VERSION,
+                                movies = cleanMovies,
+                                series = cleanSeries
+                            )
+                            writeFileAtomically(onlineMetadataCacheFile, tmdbGson.toJson(rewritten))
+                        }
+                    } catch (_: Exception) {
+                    }
+                    try {
+                        if (tmdbCacheFile.exists() && tmdbCacheFile.length() > 0L) {
+                            val parsed = tmdbGson.fromJson(
+                                tmdbCacheFile.readText(Charsets.UTF_8),
+                                TmdbPersistentCache::class.java
+                            )
+                            val cleanShowIds = parsed?.showIds
+                                ?.filterValues { it > 0L }
+                                ?.toMutableMap()
+                                ?: mutableMapOf()
+                            val cleanStills = parsed?.seasonStills
+                                ?.filterValues { it.isNotEmpty() }
+                                ?.toMutableMap()
+                                ?: mutableMapOf()
+                            val rewritten = TmdbPersistentCache(
+                                schemaVersion = TMDB_CACHE_SCHEMA_VERSION,
+                                showIds = cleanShowIds,
+                                seasonStills = cleanStills
+                            )
+                            writeFileAtomically(tmdbCacheFile, tmdbGson.toJson(rewritten))
+                        }
+                    } catch (_: Exception) {
+                    }
                 }
             }
         }
@@ -662,6 +871,7 @@ object DesktopOnlineMetadataResolver {
         richDetailsCache.clear()
         bulletproofPosterCache.clear()
         imdbPageDetailCache.clear()
+        imdbPageDetailResolvedAtMs.clear()
         trailerCheckedCacheKeys.clear()
         releaseDateCheckedCacheKeys.clear()
         resolvedTrailerStreamCache.clear()
@@ -929,9 +1139,8 @@ object DesktopOnlineMetadataResolver {
     ): String? {
         return try {
             val encoded = URLEncoder.encode(cleanTitle, "UTF-8").replace("+", "%20")
-            val endpoint =
-                "https://api.themoviedb.org/3/search/multi?api_key=$TMDB_API_KEY&query=$encoded&include_adult=false&language=en-US&page=1"
-            val jsonText = executeBulletproofHttpGet(endpoint) ?: return null
+            val endpoint = "/3/search/multi?query=$encoded&include_adult=false&language=en-US&page=1"
+            val jsonText = DesktopTmdbKeyManager.executeTmdbGet(endpoint) ?: return null
             val root = JsonParser.parseString(jsonText).takeIf { it.isJsonObject }?.asJsonObject ?: return null
             val results = root.get("results")?.takeIf { it.isJsonArray }?.asJsonArray ?: return null
 
@@ -1417,11 +1626,11 @@ object DesktopOnlineMetadataResolver {
         val cachedAtMs: Long = System.currentTimeMillis()
     ) {
         fun isExpired(): Boolean {
-            val isComplete = details.plotSummary.isNotBlank() && details.officialTitle.isNotBlank()
+            val isComplete = !isSparseRichDetails(details)
             return if (isComplete) {
                 false
             } else {
-                System.currentTimeMillis() - cachedAtMs > 60_000L
+                System.currentTimeMillis() - cachedAtMs > SPARSE_ENTRY_RETRY_TTL_MS
             }
         }
     }
@@ -1958,85 +2167,56 @@ object DesktopOnlineMetadataResolver {
         if (shouldQueryTmdb) {
             try {
                 if (imdbId.startsWith("tt")) {
-                    var findConn: HttpURLConnection? = null
-                    try {
-                        val findUrl = "https://api.themoviedb.org/3/find/$imdbId?api_key=$TMDB_API_KEY&external_source=imdb_id"
-                        findConn = (URI(findUrl).toURL().openConnection() as HttpURLConnection).apply {
-                            requestMethod = "GET"
-                            connectTimeout = 4000
-                            readTimeout = 4000
+                    val text = DesktopTmdbKeyManager.executeTmdbGet(
+                        "/3/find/$imdbId?external_source=imdb_id",
+                        readTimeoutMs = 4000L
+                    )
+                    if (!text.isNullOrBlank()) {
+                        val root = JsonParser.parseString(text).asJsonObject
+                        val mResults = root.getAsJsonArray("movie_results")
+                        if (mResults != null && mResults.size() > 0) {
+                            tmdbMovieId = mResults.get(0).asJsonObject.get("id")?.asLong ?: -1L
                         }
-                        if (findConn.responseCode == 200) {
-                            val text = findConn.inputStream.bufferedReader().use { it.readText() }
-                            val root = JsonParser.parseString(text).asJsonObject
-                            val mResults = root.getAsJsonArray("movie_results")
-                            if (mResults != null && mResults.size() > 0) {
-                                tmdbMovieId = mResults.get(0).asJsonObject.get("id")?.asLong ?: -1L
-                            }
-                        }
-                    } finally {
-                        findConn?.disconnect()
                     }
                 }
 
                 if (tmdbMovieId <= 0L && targetYear.isNotBlank()) {
-                    var searchYearConn: HttpURLConnection? = null
-                    try {
-                        val sQuery = URLEncoder.encode(officialTitle.ifBlank { cleanQuery }, "UTF-8")
-                        val sUrl = "https://api.themoviedb.org/3/search/movie?api_key=$TMDB_API_KEY&query=$sQuery&primary_release_year=$targetYear"
-                        searchYearConn = (URI(sUrl).toURL().openConnection() as HttpURLConnection).apply {
-                            requestMethod = "GET"
-                            connectTimeout = 4000
-                            readTimeout = 4000
+                    val sQuery = URLEncoder.encode(officialTitle.ifBlank { cleanQuery }, "UTF-8")
+                    val text = DesktopTmdbKeyManager.executeTmdbGet(
+                        "/3/search/movie?query=$sQuery&primary_release_year=$targetYear",
+                        readTimeoutMs = 4000L
+                    )
+                    if (!text.isNullOrBlank()) {
+                        val root = JsonParser.parseString(text).asJsonObject
+                        val results = root.getAsJsonArray("results")
+                        if (results != null && results.size() > 0) {
+                            tmdbMovieId = results.get(0).asJsonObject.get("id")?.asLong ?: -1L
                         }
-                        if (searchYearConn.responseCode == 200) {
-                            val text = searchYearConn.inputStream.bufferedReader().use { it.readText() }
-                            val root = JsonParser.parseString(text).asJsonObject
-                            val results = root.getAsJsonArray("results")
-                            if (results != null && results.size() > 0) {
-                                tmdbMovieId = results.get(0).asJsonObject.get("id")?.asLong ?: -1L
-                            }
-                        }
-                    } finally {
-                        searchYearConn?.disconnect()
                     }
                 }
 
                 if (tmdbMovieId <= 0L) {
-                    var searchConn2: HttpURLConnection? = null
-                    try {
-                        val sQuery = URLEncoder.encode(officialTitle.ifBlank { cleanQuery }, "UTF-8")
-                        val sUrl = "https://api.themoviedb.org/3/search/movie?api_key=$TMDB_API_KEY&query=$sQuery"
-                        searchConn2 = (URI(sUrl).toURL().openConnection() as HttpURLConnection).apply {
-                            requestMethod = "GET"
-                            connectTimeout = 4000
-                            readTimeout = 4000
+                    val sQuery = URLEncoder.encode(officialTitle.ifBlank { cleanQuery }, "UTF-8")
+                    val text = DesktopTmdbKeyManager.executeTmdbGet(
+                        "/3/search/movie?query=$sQuery",
+                        readTimeoutMs = 4000L
+                    )
+                    if (!text.isNullOrBlank()) {
+                        val root = JsonParser.parseString(text).asJsonObject
+                        val results = root.getAsJsonArray("results")
+                        if (results != null && results.size() > 0) {
+                            tmdbMovieId = results.get(0).asJsonObject.get("id")?.asLong ?: -1L
                         }
-                        if (searchConn2.responseCode == 200) {
-                            val text = searchConn2.inputStream.bufferedReader().use { it.readText() }
-                            val root = JsonParser.parseString(text).asJsonObject
-                            val results = root.getAsJsonArray("results")
-                            if (results != null && results.size() > 0) {
-                                tmdbMovieId = results.get(0).asJsonObject.get("id")?.asLong ?: -1L
-                            }
-                        }
-                    } finally {
-                        searchConn2?.disconnect()
                     }
                 }
 
                 if (tmdbMovieId > 0L) {
-                    var detailsConn: HttpURLConnection? = null
-                    try {
-                        val detailsUrl = "https://api.themoviedb.org/3/movie/$tmdbMovieId?api_key=$TMDB_API_KEY&append_to_response=credits,external_ids"
-                        detailsConn = (URI(detailsUrl).toURL().openConnection() as HttpURLConnection).apply {
-                            requestMethod = "GET"
-                            connectTimeout = 5000
-                            readTimeout = 5000
-                        }
-                        if (detailsConn.responseCode == 200) {
-                            val text = detailsConn.inputStream.bufferedReader().use { it.readText() }
-                            val root = JsonParser.parseString(text).asJsonObject
+                    val text = DesktopTmdbKeyManager.executeTmdbGet(
+                        "/3/movie/$tmdbMovieId?append_to_response=credits,external_ids,release_dates,videos,images,recommendations",
+                        readTimeoutMs = 5000L
+                    )
+                    if (!text.isNullOrBlank()) {
+                        val root = JsonParser.parseString(text).asJsonObject
 
                             val overview = root.get("overview")?.takeIf { !it.isJsonNull }?.asString?.trim() ?: ""
                             if (plotSummary.isBlank() && overview.isNotBlank()) {
@@ -2133,13 +2313,10 @@ object DesktopOnlineMetadataResolver {
                                     }
                                 }
                             }
-                        }
-                    } finally {
-                        detailsConn?.disconnect()
                     }
                 }
             } catch (e: Exception) {
-                System.err.println("[TMDB Fallback] Failed for $officialTitle: ${e.message}")
+                System.err.println("[TMDB Fallback] Failed for $officialTitle: ${e.javaClass.simpleName}")
             }
         }
 
@@ -2196,6 +2373,30 @@ object DesktopOnlineMetadataResolver {
 
         if (plotSummary.isBlank()) {
             plotSummary = "No plot summary available for this title."
+        }
+
+        val missingRichPortraitIndices = castList
+            .take(MAX_CAST_HEADSHOT_BACKFILL)
+            .mapIndexedNotNull { idx, member ->
+                if (member.photoUrl.isBlank() && member.name.isNotBlank()) idx else null
+            }
+        if (missingRichPortraitIndices.isNotEmpty()) {
+            val backfilled = coroutineScope {
+                missingRichPortraitIndices.map { idx ->
+                    val member = castList[idx]
+                    async(Dispatchers.IO) {
+                        val photo = withTimeoutOrNull(CAST_HEADSHOT_TIMEOUT_MS) {
+                            fetchActorHeadshotWithFallback(member.name, member.id)
+                        }.orEmpty()
+                        idx to photo
+                    }
+                }.awaitAll()
+            }
+            for ((idx, photo) in backfilled) {
+                if (photo.isNotBlank()) {
+                    castList[idx] = castList[idx].copy(photoUrl = photo)
+                }
+            }
         }
 
         val result = MovieRichDetails(
@@ -2256,55 +2457,44 @@ object DesktopOnlineMetadataResolver {
      */
     fun fetchFromTmdbByImdbId(imdbId: String): MovieMetadata? {
         if (!imdbId.startsWith("tt")) return null
-        var connection: HttpURLConnection? = null
         try {
-            val endpoint = "https://api.themoviedb.org/3/find/$imdbId?api_key=$TMDB_API_KEY&external_source=imdb_id"
-            connection = (URI(endpoint).toURL().openConnection() as HttpURLConnection).apply {
-                requestMethod = "GET"
-                connectTimeout = 6000
-                readTimeout = 6000
-                setRequestProperty("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
-                setRequestProperty("Accept", "application/json")
-            }
+            val jsonText = DesktopTmdbKeyManager.executeTmdbGet(
+                "/3/find/$imdbId?external_source=imdb_id",
+                readTimeoutMs = 6000L
+            ) ?: return null
+            val root = JsonParser.parseString(jsonText).asJsonObject
+            val movieResults = root.getAsJsonArray("movie_results")
+            if (movieResults != null && movieResults.size() > 0) {
+                val match = movieResults.get(0).asJsonObject
+                val officialTitle = match.get("title")?.takeIf { !it.isJsonNull }?.asString?.trim()
+                    ?: match.get("original_title")?.takeIf { !it.isJsonNull }?.asString?.trim()
+                    ?: ""
+                val posterPath = match.get("poster_path")?.takeIf { !it.isJsonNull }?.asString ?: ""
+                val posterUrl = if (posterPath.isNotBlank()) "$TMDB_IMAGE_BASE$posterPath" else ""
+                val releaseYear = match.get("release_date")?.takeIf { !it.isJsonNull }?.asString?.take(4) ?: ""
+                val origLang = match.get("original_language")?.takeIf { !it.isJsonNull }?.asString ?: ""
+                val lang = mapTmdbLanguageCode(origLang)
 
-            if (connection.responseCode == HttpURLConnection.HTTP_OK) {
-                val jsonText = connection.inputStream.bufferedReader().use { it.readText() }
-                val root = JsonParser.parseString(jsonText).asJsonObject
-                val movieResults = root.getAsJsonArray("movie_results")
-                if (movieResults != null && movieResults.size() > 0) {
-                    val match = movieResults.get(0).asJsonObject
-                    val officialTitle = match.get("title")?.takeIf { !it.isJsonNull }?.asString?.trim()
-                        ?: match.get("original_title")?.takeIf { !it.isJsonNull }?.asString?.trim()
-                        ?: ""
-                    val posterPath = match.get("poster_path")?.takeIf { !it.isJsonNull }?.asString ?: ""
-                    val posterUrl = if (posterPath.isNotBlank()) "$TMDB_IMAGE_BASE$posterPath" else ""
-                    val releaseYear = match.get("release_date")?.takeIf { !it.isJsonNull }?.asString?.take(4) ?: ""
-                    val origLang = match.get("original_language")?.takeIf { !it.isJsonNull }?.asString ?: ""
-                    val lang = mapTmdbLanguageCode(origLang)
-
-                    val genreIds = match.getAsJsonArray("genre_ids")
-                    val genresList = mutableListOf<String>()
-                    genreIds?.forEach { idElement ->
-                        if (!idElement.isJsonNull) {
-                            TMDB_GENRE_MAP[idElement.asInt]?.let { genresList.add(it) }
-                        }
+                val genreIds = match.getAsJsonArray("genre_ids")
+                val genresList = mutableListOf<String>()
+                genreIds?.forEach { idElement ->
+                    if (!idElement.isJsonNull) {
+                        TMDB_GENRE_MAP[idElement.asInt]?.let { genresList.add(it) }
                     }
-                    val cleanGenre = if (genresList.isNotEmpty()) genresList.take(3).joinToString(" • ") else ""
-
-                    return MovieMetadata(
-                        officialTitle = officialTitle,
-                        posterUrl = posterUrl,
-                        releaseYear = releaseYear,
-                        genre = cleanGenre,
-                        language = lang,
-                        imdbId = imdbId
-                    )
                 }
+                val cleanGenre = if (genresList.isNotEmpty()) genresList.take(3).joinToString(" • ") else ""
+
+                return MovieMetadata(
+                    officialTitle = officialTitle,
+                    posterUrl = posterUrl,
+                    releaseYear = releaseYear,
+                    genre = cleanGenre,
+                    language = lang,
+                    imdbId = imdbId
+                )
             }
         } catch (e: Exception) {
-            System.err.println("[TMDB] Find by IMDb ID failed for $imdbId: ${e.message}")
-        } finally {
-            connection?.disconnect()
+            System.err.println("[TMDB] Find by IMDb ID failed for $imdbId (${e.javaClass.simpleName})")
         }
         return null
     }
@@ -2313,22 +2503,14 @@ object DesktopOnlineMetadataResolver {
      * Resolves movie title, high-res poster (w780), release year, genres, and original language from TMDB.
      */
     private fun fetchFromTmdbMovie(query: String, targetYear: String?): MovieMetadata? {
-        var connection: HttpURLConnection? = null
         try {
             val encoded = URLEncoder.encode(query, "UTF-8")
             val yearParam = if (!targetYear.isNullOrBlank()) "&primary_release_year=$targetYear" else ""
-            val endpoint = "https://api.themoviedb.org/3/search/movie?api_key=$TMDB_API_KEY&query=$encoded$yearParam"
-
-            connection = (URI(endpoint).toURL().openConnection() as HttpURLConnection).apply {
-                requestMethod = "GET"
-                connectTimeout = 6000
-                readTimeout = 6000
-                setRequestProperty("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
-                setRequestProperty("Accept", "application/json")
-            }
-
-            if (connection.responseCode == HttpURLConnection.HTTP_OK) {
-                val jsonText = connection.inputStream.bufferedReader().use { it.readText() }
+            val jsonText = DesktopTmdbKeyManager.executeTmdbGet(
+                "/3/search/movie?query=$encoded$yearParam",
+                readTimeoutMs = 6000L
+            ) ?: return null
+            run {
                 val root = JsonParser.parseString(jsonText).asJsonObject
                 val results = root.getAsJsonArray("results") ?: return null
 
@@ -2388,9 +2570,7 @@ object DesktopOnlineMetadataResolver {
                 }
             }
         } catch (e: Exception) {
-            System.err.println("[TMDB] Movie lookup failed for $query: ${e.message}")
-        } finally {
-            connection?.disconnect()
+            System.err.println("[TMDB] Movie lookup failed for $query (${e.javaClass.simpleName})")
         }
         return null
     }
@@ -3237,35 +3417,25 @@ object DesktopOnlineMetadataResolver {
      * Finds the TMDB Show ID via /search/tv.
      */
     fun fetchTmdbShowId(seriesTitle: String): Long {
-        var connection: HttpURLConnection? = null
         try {
             val encoded = URLEncoder.encode(seriesTitle, "UTF-8")
-            val endpoint = "https://api.themoviedb.org/3/search/tv?api_key=$TMDB_API_KEY&query=$encoded"
-            connection = (URI(endpoint).toURL().openConnection() as HttpURLConnection).apply {
-                requestMethod = "GET"
-                connectTimeout = 5000
-                readTimeout = 5000
-                setRequestProperty("User-Agent", "Mozilla/5.0")
-            }
-
-            if (connection.responseCode == HttpURLConnection.HTTP_OK) {
-                val jsonText = connection.inputStream.bufferedReader().use { it.readText() }
-                val root = JsonParser.parseString(jsonText).asJsonObject
-                val results = root.getAsJsonArray("results")
-                if (results != null && results.size() > 0) {
-                    for (i in 0 until results.size()) {
-                        val item = results.get(i).asJsonObject
-                        val name = item.get("name")?.asString ?: ""
-                        if (isTitleSimilar(seriesTitle, name)) {
-                            return item.get("id")?.asLong ?: -1L
-                        }
+            val jsonText = DesktopTmdbKeyManager.executeTmdbGet(
+                "/3/search/tv?query=$encoded",
+                readTimeoutMs = 5000L
+            ) ?: return -1L
+            val root = JsonParser.parseString(jsonText).asJsonObject
+            val results = root.getAsJsonArray("results")
+            if (results != null && results.size() > 0) {
+                for (i in 0 until results.size()) {
+                    val item = results.get(i).asJsonObject
+                    val name = item.get("name")?.asString ?: ""
+                    if (isTitleSimilar(seriesTitle, name)) {
+                        return item.get("id")?.asLong ?: -1L
                     }
-                    return results.get(0).asJsonObject.get("id")?.asLong ?: -1L
                 }
+                return results.get(0).asJsonObject.get("id")?.asLong ?: -1L
             }
         } catch (_: Exception) {
-        } finally {
-            connection?.disconnect()
         }
         return -1L
     }
@@ -3275,34 +3445,24 @@ object DesktopOnlineMetadataResolver {
      */
     fun fetchTmdbSeasonStills(showId: Long, seasonNumber: Int): Map<Int, String> {
         val resultMap = mutableMapOf<Int, String>()
-        var connection: HttpURLConnection? = null
         try {
-            val endpoint = "https://api.themoviedb.org/3/tv/$showId/season/$seasonNumber?api_key=$TMDB_API_KEY"
-            connection = (URI(endpoint).toURL().openConnection() as HttpURLConnection).apply {
-                requestMethod = "GET"
-                connectTimeout = 6000
-                readTimeout = 6000
-                setRequestProperty("User-Agent", "Mozilla/5.0")
-            }
+            val jsonText = DesktopTmdbKeyManager.executeTmdbGet(
+                "/3/tv/$showId/season/$seasonNumber",
+                readTimeoutMs = 6000L
+            ) ?: return emptyMap()
+            val root = JsonParser.parseString(jsonText).asJsonObject
+            val episodesArray = root.getAsJsonArray("episodes") ?: return emptyMap()
 
-            if (connection.responseCode == HttpURLConnection.HTTP_OK) {
-                val jsonText = connection.inputStream.bufferedReader().use { it.readText() }
-                val root = JsonParser.parseString(jsonText).asJsonObject
-                val episodesArray = root.getAsJsonArray("episodes") ?: return emptyMap()
+            for (i in 0 until episodesArray.size()) {
+                val epObj = episodesArray.get(i).asJsonObject
+                val epNum = epObj.get("episode_number")?.asInt ?: -1
+                val stillPath = epObj.get("still_path")?.takeIf { !it.isJsonNull }?.asString ?: ""
 
-                for (i in 0 until episodesArray.size()) {
-                    val epObj = episodesArray.get(i).asJsonObject
-                    val epNum = epObj.get("episode_number")?.asInt ?: -1
-                    val stillPath = epObj.get("still_path")?.takeIf { !it.isJsonNull }?.asString ?: ""
-
-                    if (epNum > 0 && stillPath.isNotBlank()) {
-                        resultMap[epNum] = "$TMDB_IMAGE_BASE$stillPath"
-                    }
+                if (epNum > 0 && stillPath.isNotBlank()) {
+                    resultMap[epNum] = "$TMDB_IMAGE_BASE$stillPath"
                 }
             }
         } catch (_: Exception) {
-        } finally {
-            connection?.disconnect()
         }
         return resultMap
     }
@@ -3450,7 +3610,11 @@ object DesktopOnlineMetadataResolver {
         val cacheKey = "${title.lowercase().trim()}|$cleanYear|$isSeries|$cleanKnownImdbId|$tmdbKeyPart"
 
         imdbPageDetailCache[cacheKey]?.let { cached ->
-            if (cached.overview.isNotBlank() &&
+            val resolvedAt = imdbPageDetailResolvedAtMs[cacheKey] ?: 0L
+            val sparse = isSparseImdbPageDetail(cached)
+            val sparseExpired = sparse && (System.currentTimeMillis() - resolvedAt > SPARSE_ENTRY_RETRY_TTL_MS)
+            if (!sparseExpired &&
+                cached.overview.isNotBlank() &&
                 cached.genres.isNotEmpty() &&
                 cached.castCredits.isNotEmpty() &&
                 cached.posterUrl.isNotBlank() &&
@@ -3512,9 +3676,7 @@ object DesktopOnlineMetadataResolver {
         // Step A — Resolve Canonical IDs: prefer knownTmdbId external_ids over title-only IMDb Suggestion
         if (imdbId.isBlank() && tmdbId > 0L) {
             val extType = if (isSeries) "tv" else "movie"
-            val extJson = executeBulletproofHttpGet(
-                "https://api.themoviedb.org/3/$extType/$tmdbId/external_ids?api_key=$TMDB_API_KEY"
-            )
+            val extJson = DesktopTmdbKeyManager.executeTmdbGet("/3/$extType/$tmdbId/external_ids")
             if (!extJson.isNullOrBlank()) {
                 runCatching {
                     val resolvedImdb = JsonParser.parseString(extJson).asJsonObject
@@ -3798,7 +3960,8 @@ object DesktopOnlineMetadataResolver {
         }
 
         // Step C — TMDb v3 Full Details + Credits + Release Dates / Content Ratings
-        val needsTmdb = overview.isBlank() ||
+        val needsTmdb = tmdbId <= 0L ||
+            overview.isBlank() ||
             backdropUrl.isBlank() ||
             runtimeFormatted.isBlank() ||
             certification.isBlank() ||
@@ -3808,13 +3971,14 @@ object DesktopOnlineMetadataResolver {
             stars.isEmpty() ||
             genres.isEmpty() ||
             castCredits.isEmpty() ||
+            castCredits.take(MAX_CAST_HEADSHOT_BACKFILL).any { it.photoUrl.isBlank() } ||
             relatedTitles.isEmpty() ||
             trailerYoutubeKey.isBlank()
 
         if (needsTmdb) {
             if (tmdbId <= 0L && imdbId.startsWith("tt")) {
-                val findJson = executeBulletproofHttpGet(
-                    "https://api.themoviedb.org/3/find/$imdbId?api_key=$TMDB_API_KEY&external_source=imdb_id"
+                val findJson = DesktopTmdbKeyManager.executeTmdbGet(
+                    "/3/find/$imdbId?external_source=imdb_id"
                 )
                 if (!findJson.isNullOrBlank()) {
                     runCatching {
@@ -3836,13 +4000,13 @@ object DesktopOnlineMetadataResolver {
                 } else ""
                 val searchUrls = buildList {
                     if (yearParam.isNotBlank()) {
-                        add("https://api.themoviedb.org/3/search/$searchType?api_key=$TMDB_API_KEY&query=$encodedTitle$yearParam")
+                        add("/3/search/$searchType?query=$encodedTitle$yearParam")
                     }
-                    add("https://api.themoviedb.org/3/search/$searchType?api_key=$TMDB_API_KEY&query=$encodedTitle")
+                    add("/3/search/$searchType?query=$encodedTitle")
                 }
                 for (searchUrl in searchUrls) {
                     if (tmdbId > 0L) break
-                    val searchJson = executeBulletproofHttpGet(searchUrl) ?: continue
+                    val searchJson = DesktopTmdbKeyManager.executeTmdbGet(searchUrl) ?: continue
                     runCatching {
                         val results = JsonParser.parseString(searchJson).asJsonObject.getAsJsonArray("results")
                         if (results != null && results.size() > 0) {
@@ -3854,11 +4018,11 @@ object DesktopOnlineMetadataResolver {
 
             if (tmdbId > 0L) {
                 val tmdbUrl = if (isSeries) {
-                    "https://api.themoviedb.org/3/tv/$tmdbId?api_key=$TMDB_API_KEY&append_to_response=credits,content_ratings,videos"
+                    "/3/tv/$tmdbId?append_to_response=credits,content_ratings,videos,images,recommendations,external_ids"
                 } else {
-                    "https://api.themoviedb.org/3/movie/$tmdbId?api_key=$TMDB_API_KEY&append_to_response=credits,release_dates,videos"
+                    "/3/movie/$tmdbId?append_to_response=credits,release_dates,videos,images,recommendations,external_ids"
                 }
-                val tmdbJson = executeBulletproofHttpGet(tmdbUrl)
+                val tmdbJson = DesktopTmdbKeyManager.executeTmdbGet(tmdbUrl)
                 var pendingTmdbStudios: List<String> = emptyList()
                 var pendingTmdbVideosArr: JsonArray? = null
                 if (!tmdbJson.isNullOrBlank()) {
@@ -3874,9 +4038,10 @@ object DesktopOnlineMetadataResolver {
                         if (resolvedYear.isBlank() && dateStr.isNotBlank()) resolvedYear = dateStr
 
                         if (imdbId.isBlank()) {
-                            obj.get("imdb_id")?.takeIf { !it.isJsonNull }?.asString?.takeIf { it.startsWith("tt") }?.let {
-                                imdbId = it
-                            }
+                            val topLevelImdb = obj.get("imdb_id")?.takeIf { !it.isJsonNull }?.asString?.takeIf { it.startsWith("tt") }
+                            val extImdb = obj.getAsJsonObject("external_ids")
+                                ?.get("imdb_id")?.takeIf { !it.isJsonNull }?.asString?.takeIf { it.startsWith("tt") }
+                            (topLevelImdb ?: extImdb)?.let { imdbId = it }
                         }
 
                         val tmdbOverview = obj.get("overview")?.takeIf { !it.isJsonNull }?.asString?.trim().orEmpty()
@@ -4138,20 +4303,22 @@ object DesktopOnlineMetadataResolver {
             }
         }
 
-        // Parallel Cast Headshot Backfill (when < 4 cast or any top cast member has blank photoUrl) & Related Titles
-        val needsHeadshotBackfill = castCredits.isNotEmpty() &&
-            (castCredits.size < 4 || castCredits.any { it.photoUrl.isBlank() })
+        // Concurrent Cast Headshot Backfill (up to 10 missing portraits) & Related Titles
+        val missingHeadshotIndices = castCredits
+            .take(MAX_CAST_HEADSHOT_BACKFILL)
+            .mapIndexedNotNull { idx, member ->
+                if (member.photoUrl.isBlank() && member.name.isNotBlank()) idx else null
+            }
 
         coroutineScope {
-            val castBackfillJob = if (needsHeadshotBackfill) {
-                castCredits.mapIndexed { idx, member ->
+            val castBackfillJob = if (missingHeadshotIndices.isNotEmpty()) {
+                missingHeadshotIndices.map { idx ->
+                    val member = castCredits[idx]
                     async(Dispatchers.IO) {
-                        if (member.photoUrl.isNotBlank()) {
-                            idx to member
-                        } else {
-                            val headshot = fetchImdbActorHeadshot(member.name).orEmpty()
-                            idx to member.copy(photoUrl = headshot)
-                        }
+                        val headshot = withTimeoutOrNull(CAST_HEADSHOT_TIMEOUT_MS) {
+                            fetchActorHeadshotWithFallback(member.name)
+                        }.orEmpty()
+                        idx to headshot
                     }
                 }
             } else {
@@ -4167,8 +4334,11 @@ object DesktopOnlineMetadataResolver {
             }
 
             if (castBackfillJob.isNotEmpty()) {
-                val updatedCast = castBackfillJob.awaitAll().sortedBy { it.first }.map { it.second }
-                castCredits = updatedCast.toMutableList()
+                for ((idx, headshot) in castBackfillJob.awaitAll()) {
+                    if (headshot.isNotBlank()) {
+                        castCredits[idx] = castCredits[idx].copy(photoUrl = headshot)
+                    }
+                }
             }
             if (relatedJob != null) {
                 relatedTitles = relatedJob.await()
@@ -4257,6 +4427,7 @@ object DesktopOnlineMetadataResolver {
         )
         trailerCheckedCacheKeys.add(cacheKey)
         releaseDateCheckedCacheKeys.add(cacheKey)
+        imdbPageDetailResolvedAtMs[cacheKey] = System.currentTimeMillis()
         imdbPageDetailCache[cacheKey] = result
         result
     }
@@ -6229,13 +6400,45 @@ object DesktopOnlineMetadataResolver {
         return lower.contains("/w780/") || lower.contains("/w1280/") || lower.contains("/original/")
     }
 
-    private fun fetchImdbActorHeadshot(actorName: String): String? {
+    private fun executeHeadshotGet(
+        url: String,
+        userAgent: String = "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"
+    ): String? {
+        return try {
+            val request = Request.Builder()
+                .url(url)
+                .header("User-Agent", userAgent)
+                .header("Accept", "application/json")
+                .get()
+                .build()
+            headshotHttpClient.newCall(request).execute().use { response ->
+                if (response.code == 200) response.body?.string() else null
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun upgradeImdbHeadshotUrl(rawUrl: String): String {
+        return if (rawUrl.contains("._V1_", ignoreCase = true)) {
+            rawUrl.replace(Regex("\\._V1_.*(\\.[a-zA-Z0-9]+)$", RegexOption.IGNORE_CASE), "._V1_SX300.jpg")
+        } else {
+            rawUrl
+        }
+    }
+
+    private fun fetchImdbActorHeadshot(actorName: String, imdbPersonId: String = ""): String? {
         val actorSlug = actorName.lowercase().replace(Regex("[^a-z0-9]+"), "_").trim('_')
         if (actorSlug.isBlank()) return null
         val firstChar = actorSlug.first().let { ch -> if (ch in 'a'..'z' || ch in '0'..'9') ch else 'x' }
-        val jsonText = executeBulletproofHttpGet("https://v3.sg.media-imdb.com/suggestion/$firstChar/$actorSlug.json")
+        val jsonText = executeHeadshotGet("https://v3.sg.media-imdb.com/suggestion/$firstChar/$actorSlug.json")
             ?: return null
         val results = parseImdbSuggestionArray(jsonText) ?: return null
+        val targetNmId = imdbPersonId.trim().takeIf { it.startsWith("nm", ignoreCase = true) }
+        val targetNormName = actorName.lowercase().replace(Regex("[^a-z0-9]+"), " ").trim()
+
+        var bestUrl: String? = null
+        var bestScore = Int.MIN_VALUE
         for (i in 0 until results.size()) {
             val item = results.get(i)?.takeIf { it.isJsonObject }?.asJsonObject ?: continue
             val id = item.get("id")?.takeIf { !it.isJsonNull }?.asString?.trim().orEmpty()
@@ -6243,22 +6446,59 @@ object DesktopOnlineMetadataResolver {
             val imgObj = item.get("i")?.takeIf { it.isJsonObject }?.asJsonObject ?: continue
             val rawUrl = imgObj.get("imageUrl")?.takeIf { !it.isJsonNull && it.isJsonPrimitive }?.asString?.trim().orEmpty()
             if (rawUrl.isBlank()) continue
-            return if (rawUrl.contains("._V1_", ignoreCase = true)) {
-                rawUrl.replace(Regex("\\._V1_.*(\\.[a-zA-Z0-9]+)$", RegexOption.IGNORE_CASE), "._V1_UX240_.jpg")
-            } else {
-                rawUrl
+
+            val label = item.get("l")?.takeIf { !it.isJsonNull }?.asString?.trim().orEmpty()
+            val normLabel = label.lowercase().replace(Regex("[^a-z0-9]+"), " ").trim()
+            val score = when {
+                targetNmId != null && id.equals(targetNmId, ignoreCase = true) -> 1000
+                normLabel == targetNormName -> 500
+                normLabel.contains(targetNormName) || targetNormName.contains(normLabel) -> 200
+                else -> 50
+            } - i
+            if (score > bestScore) {
+                bestScore = score
+                bestUrl = rawUrl
             }
         }
-        return null
+        return bestUrl?.let { upgradeImdbHeadshotUrl(it) }
+    }
+
+    private fun fetchWikipediaActorHeadshot(actorName: String): String? {
+        val cleanName = actorName.trim()
+        if (cleanName.isBlank()) return null
+        val encodedTitle = URLEncoder.encode(cleanName.replace(' ', '_'), "UTF-8")
+        val jsonText = executeHeadshotGet(
+            url = "https://en.wikipedia.org/api/rest_v1/page/summary/$encodedTitle",
+            userAgent = WIKIMEDIA_USER_AGENT
+        ) ?: return null
+        return runCatching {
+            val root = JsonParser.parseString(jsonText).takeIf { it.isJsonObject }?.asJsonObject ?: return null
+            val pageType = root.get("type")?.takeIf { !it.isJsonNull }?.asString.orEmpty()
+            if (pageType.equals("disambiguation", ignoreCase = true)) return null
+            val thumb = root.getAsJsonObject("thumbnail")
+                ?.get("source")?.takeIf { !it.isJsonNull }?.asString?.trim().orEmpty()
+            if (thumb.isNotBlank()) return thumb
+            root.getAsJsonObject("originalimage")
+                ?.get("source")?.takeIf { !it.isJsonNull }?.asString?.trim()
+                ?.takeIf { it.isNotBlank() }
+        }.getOrNull()
+    }
+
+    private fun fetchActorHeadshotWithFallback(actorName: String, imdbPersonId: String = ""): String? {
+        val cleanName = actorName.trim()
+        if (cleanName.isBlank()) return null
+        val imdbHeadshot = fetchImdbActorHeadshot(cleanName, imdbPersonId)
+        if (!imdbHeadshot.isNullOrBlank()) return imdbHeadshot
+        return fetchWikipediaActorHeadshot(cleanName)
     }
 
     private fun fetchTmdbRelatedTitles(tmdbId: Long, isSeries: Boolean): List<ImdbRelatedTitle> {
         val typeSegment = if (isSeries) "tv" else "movie"
-        val recUrl = "https://api.themoviedb.org/3/$typeSegment/$tmdbId/recommendations?api_key=$TMDB_API_KEY&language=en-US&page=1"
-        val simUrl = "https://api.themoviedb.org/3/$typeSegment/$tmdbId/similar?api_key=$TMDB_API_KEY&language=en-US&page=1"
+        val recUrl = "/3/$typeSegment/$tmdbId/recommendations?language=en-US&page=1"
+        val simUrl = "/3/$typeSegment/$tmdbId/similar?language=en-US&page=1"
 
         fun parseRelatedFromEndpoint(endpoint: String): List<ImdbRelatedTitle> {
-            val json = executeBulletproofHttpGet(endpoint) ?: return emptyList()
+            val json = DesktopTmdbKeyManager.executeTmdbGet(endpoint) ?: return emptyList()
             return runCatching {
                 val results = JsonParser.parseString(json).asJsonObject.getAsJsonArray("results") ?: return emptyList()
                 val items = mutableListOf<ImdbRelatedTitle>()
@@ -6371,6 +6611,13 @@ object DesktopOnlineMetadataResolver {
             }
         }
 
+    private suspend fun fetchPauseTmdbWithTimeout(pathAndQuery: String): String? =
+        withContext(Dispatchers.IO) {
+            withTimeoutOrNull(4500L) {
+                DesktopTmdbKeyManager.executeTmdbGet(pathAndQuery, readTimeoutMs = 4500L)
+            }
+        }
+
     private fun extractFourDigitYear(raw: String?): String {
         if (raw.isNullOrBlank()) return ""
         return Regex("\\b(19\\d{2}|20\\d{2})\\b").find(raw)?.groupValues?.getOrNull(1).orEmpty()
@@ -6442,8 +6689,8 @@ object DesktopOnlineMetadataResolver {
             }
 
             if (imdbId.startsWith("tt")) {
-                val findJson = fetchPauseJsonWithTimeout(
-                    "https://api.themoviedb.org/3/find/$imdbId?api_key=$TMDB_API_KEY&external_source=imdb_id"
+                val findJson = fetchPauseTmdbWithTimeout(
+                    "/3/find/$imdbId?external_source=imdb_id"
                 )
                 if (!findJson.isNullOrBlank()) {
                     runCatching {
@@ -6465,13 +6712,13 @@ object DesktopOnlineMetadataResolver {
                 } else ""
                 val searchUrls = buildList {
                     if (yearParam.isNotBlank()) {
-                        add("https://api.themoviedb.org/3/search/$searchType?api_key=$TMDB_API_KEY&query=$encodedTitle$yearParam")
+                        add("/3/search/$searchType?query=$encodedTitle$yearParam")
                     }
-                    add("https://api.themoviedb.org/3/search/$searchType?api_key=$TMDB_API_KEY&query=$encodedTitle")
+                    add("/3/search/$searchType?query=$encodedTitle")
                 }
                 for (searchUrl in searchUrls) {
                     if (tmdbId > 0L) break
-                    val searchJson = fetchPauseJsonWithTimeout(searchUrl) ?: continue
+                    val searchJson = fetchPauseTmdbWithTimeout(searchUrl) ?: continue
                     runCatching {
                         val results = JsonParser.parseString(searchJson).asJsonObject.getAsJsonArray("results")
                         if (results != null && results.size() > 0) {
@@ -6483,8 +6730,8 @@ object DesktopOnlineMetadataResolver {
 
             if (tmdbId > 0L && imdbId.isBlank()) {
                 val extType = if (isSeries) "tv" else "movie"
-                val extJson = fetchPauseJsonWithTimeout(
-                    "https://api.themoviedb.org/3/$extType/$tmdbId/external_ids?api_key=$TMDB_API_KEY"
+                val extJson = fetchPauseTmdbWithTimeout(
+                    "/3/$extType/$tmdbId/external_ids"
                 )
                 if (!extJson.isNullOrBlank()) {
                     runCatching {
@@ -6525,8 +6772,8 @@ object DesktopOnlineMetadataResolver {
                 val tmdbDetailsDeferred = async {
                     if (tmdbId > 0L) {
                         val append = if (isSeries) "content_ratings" else "release_dates"
-                        fetchPauseJsonWithTimeout(
-                            "https://api.themoviedb.org/3/$tmdbType/$tmdbId?api_key=$TMDB_API_KEY&append_to_response=$append"
+                        fetchPauseTmdbWithTimeout(
+                            "/3/$tmdbType/$tmdbId?append_to_response=$append"
                         )
                     } else {
                         null
@@ -6534,8 +6781,8 @@ object DesktopOnlineMetadataResolver {
                 }
                 val tmdbImagesDeferred = async {
                     if (tmdbId > 0L) {
-                        fetchPauseJsonWithTimeout(
-                            "https://api.themoviedb.org/3/$tmdbType/$tmdbId/images?api_key=$TMDB_API_KEY&include_image_language=en,null"
+                        fetchPauseTmdbWithTimeout(
+                            "/3/$tmdbType/$tmdbId/images?include_image_language=en,null"
                         )
                     } else {
                         null
@@ -6691,8 +6938,8 @@ object DesktopOnlineMetadataResolver {
             if (isSeries && tmdbId > 0L && seasonNumber >= 0 && episodeNumber > 0 &&
                 (resolvedEpisodeTitle.isBlank() || resolvedEpisodeSynopsis.isBlank())
             ) {
-                val seasonJson = fetchPauseJsonWithTimeout(
-                    "https://api.themoviedb.org/3/tv/$tmdbId/season/$seasonNumber?api_key=$TMDB_API_KEY"
+                val seasonJson = fetchPauseTmdbWithTimeout(
+                    "/3/tv/$tmdbId/season/$seasonNumber"
                 )
                 if (!seasonJson.isNullOrBlank()) {
                     runCatching {

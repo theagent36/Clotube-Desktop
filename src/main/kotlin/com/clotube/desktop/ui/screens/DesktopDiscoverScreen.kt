@@ -78,6 +78,8 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.clotube.desktop.data.DesktopDriveCatalogMatcher
+import com.clotube.desktop.data.DesktopTmdbKeyManager
+import com.clotube.desktop.ui.components.DesktopTmdbKeyHintBanner
 import com.clotube.desktop.data.DesktopGlobalSearchEngine
 import com.clotube.desktop.data.DesktopWatchHistoryManager
 import com.clotube.desktop.data.DesktopWatchlistManager
@@ -129,6 +131,7 @@ fun DesktopDiscoverScreen(
     onOpenDetail: ((GlobalSearchResult) -> Unit)? = null,
     onCloseDetail: (() -> Unit)? = null,
     onNavigateToWatchlist: (WatchlistScrollTarget) -> Unit = {},
+    onOpenTmdbSettings: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val cleanQuery = searchQuery.trim()
@@ -137,6 +140,11 @@ fun DesktopDiscoverScreen(
     val watchlistRevision = DesktopWatchlistManager.watchlistRevision.intValue
     val historyRevision = DesktopWatchHistoryManager.historyRevision.intValue
     val isOnline by DesktopNetworkMonitor.isOnline.collectAsState()
+    val savedTmdbCred by DesktopTmdbKeyManager.credentialState.collectAsState()
+    val tmdbAuthError by DesktopTmdbKeyManager.authErrorState.collectAsState()
+    val tmdbCredentialRevision by DesktopTmdbKeyManager.credentialRevision.collectAsState()
+    val needsTmdbKey = savedTmdbCred.isBlank() || tmdbAuthError != null
+    var tmdbBannerDismissed by remember(tmdbAuthError) { mutableStateOf(false) }
 
     var selectedGenre by remember { mutableStateOf("All") }
     var activeSubPage by remember(userEmail) { mutableStateOf<DiscoverSubPage?>(null) }
@@ -214,14 +222,19 @@ fun DesktopDiscoverScreen(
         mutableStateOf(DesktopGlobalSearchEngine.DiscoverBrowseFeeds(emptyList(), emptyList()))
     }
     var isFetchingFeeds by remember { mutableStateOf(false) }
+    var lastLoadedFeedsRevision by remember { mutableIntStateOf(tmdbCredentialRevision) }
 
-    LaunchedEffect(selectedGenre, isOnline) {
+    LaunchedEffect(selectedGenre, isOnline, tmdbCredentialRevision) {
         if (!isOnline) {
             discoverFeeds = DesktopGlobalSearchEngine.DiscoverBrowseFeeds(emptyList(), emptyList())
             isFetchingFeeds = false
             return@LaunchedEffect
         }
 
+        if (tmdbCredentialRevision != lastLoadedFeedsRevision) {
+            discoverFeeds = DesktopGlobalSearchEngine.DiscoverBrowseFeeds(emptyList(), emptyList())
+            lastLoadedFeedsRevision = tmdbCredentialRevision
+        }
         isFetchingFeeds = true
         try {
             discoverFeeds = DesktopGlobalSearchEngine.fetchDiscoverFeeds(selectedGenre)
@@ -341,6 +354,7 @@ fun DesktopDiscoverScreen(
                 onOpenDriveSeries = onOpenDriveSeries,
                 onSelectResultForDetail = { item -> openDetail(item) },
                 onDismiss = onClearSearch,
+                onOpenTmdbSettings = onOpenTmdbSettings,
                 modifier = Modifier.fillMaxSize()
             )
         } else if (activeSubPage != null) {
@@ -355,6 +369,12 @@ fun DesktopDiscoverScreen(
                     DiscoverSubPage.POPULAR_SERIES -> driveSeriesFallback
                 },
                 isOnline = isOnline,
+                tmdbCredentialRevision = tmdbCredentialRevision,
+                needsTmdbKey = needsTmdbKey,
+                tmdbAuthError = tmdbAuthError,
+                tmdbBannerDismissed = tmdbBannerDismissed,
+                onDismissTmdbBanner = { tmdbBannerDismissed = true },
+                onOpenTmdbSettings = onOpenTmdbSettings,
                 userEmail = userEmail,
                 accessToken = accessToken,
                 watchlistRevision = watchlistRevision,
@@ -448,22 +468,35 @@ fun DesktopDiscoverScreen(
                         }
                     }
 
-                    // Genre Filter Capsule Strip
+                    // Genre Filter Capsule Strip + inline TMDB key hint banner
                     item(key = "discover_genre_strip") {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .horizontalScroll(rememberScrollState()),
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                            verticalAlignment = Alignment.CenterVertically
+                        Column(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalArrangement = Arrangement.spacedBy(12.dp)
                         ) {
-                            DiscoverGenres.forEach { genre ->
-                                DiscoverGenreCapsule(
-                                    label = genre,
-                                    selected = selectedGenre == genre,
-                                    onClick = { selectedGenre = genre }
-                                )
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                DiscoverGenres.forEach { genre ->
+                                    DiscoverGenreCapsule(
+                                        label = genre,
+                                        selected = selectedGenre == genre,
+                                        onClick = { selectedGenre = genre }
+                                    )
+                                }
                             }
+
+                            DesktopTmdbKeyHintBanner(
+                                visible = needsTmdbKey && !tmdbBannerDismissed,
+                                message = tmdbAuthError ?: "Add a free TMDB key for full catalog & genre feeds",
+                                isAuthError = tmdbAuthError != null,
+                                onActionClick = onOpenTmdbSettings,
+                                onDismiss = { tmdbBannerDismissed = true }
+                            )
                         }
                     }
 
@@ -621,7 +654,8 @@ fun DesktopDiscoverScreen(
                             )
                         },
                         onTrailerFullscreenChanged = { isTrailerFullscreen = it },
-                        onNavigateToWatchlist = onNavigateToWatchlist
+                        onNavigateToWatchlist = onNavigateToWatchlist,
+                        onOpenTmdbSettings = onOpenTmdbSettings
                     )
                 }
             }
@@ -688,6 +722,12 @@ private fun DiscoverExpandedSubPageView(
     allDriveBrowseItems: List<GlobalSearchResult>,
     driveFallbackItems: List<GlobalSearchResult>,
     isOnline: Boolean,
+    tmdbCredentialRevision: Int,
+    needsTmdbKey: Boolean,
+    tmdbAuthError: String?,
+    tmdbBannerDismissed: Boolean,
+    onDismissTmdbBanner: () -> Unit,
+    onOpenTmdbSettings: () -> Unit,
     userEmail: String,
     accessToken: String,
     watchlistRevision: Int,
@@ -695,16 +735,16 @@ private fun DiscoverExpandedSubPageView(
     onBackToDiscover: () -> Unit,
     onCardClick: (GlobalSearchResult) -> Unit
 ) {
-    var accumulatedRawItems by remember(subPage, selectedGenre) {
+    var accumulatedRawItems by remember(subPage, selectedGenre, tmdbCredentialRevision) {
         mutableStateOf<List<GlobalSearchResult>>(emptyList())
     }
-    var currentPage by remember(subPage, selectedGenre) { mutableIntStateOf(1) }
-    var lastLoadedPage by remember(subPage, selectedGenre) { mutableIntStateOf(0) }
-    var isLoadingPage by remember(subPage, selectedGenre) { mutableStateOf(isOnline) }
-    var hasMorePages by remember(subPage, selectedGenre) { mutableStateOf(isOnline) }
-    val gridState = key(subPage, selectedGenre) { rememberLazyGridState() }
+    var currentPage by remember(subPage, selectedGenre, tmdbCredentialRevision) { mutableIntStateOf(1) }
+    var lastLoadedPage by remember(subPage, selectedGenre, tmdbCredentialRevision) { mutableIntStateOf(0) }
+    var isLoadingPage by remember(subPage, selectedGenre, tmdbCredentialRevision) { mutableStateOf(isOnline) }
+    var hasMorePages by remember(subPage, selectedGenre, tmdbCredentialRevision) { mutableStateOf(isOnline) }
+    val gridState = key(subPage, selectedGenre, tmdbCredentialRevision) { rememberLazyGridState() }
 
-    LaunchedEffect(subPage, selectedGenre, currentPage, isOnline) {
+    LaunchedEffect(subPage, selectedGenre, currentPage, isOnline, tmdbCredentialRevision) {
         if (!isOnline) {
             isLoadingPage = false
             hasMorePages = false
@@ -930,6 +970,15 @@ private fun DiscoverExpandedSubPageView(
                 )
             }
         }
+
+        DesktopTmdbKeyHintBanner(
+            visible = needsTmdbKey && !tmdbBannerDismissed,
+            message = tmdbAuthError ?: "Add a free TMDB key for full catalog & genre feeds",
+            isAuthError = tmdbAuthError != null,
+            onActionClick = onOpenTmdbSettings,
+            onDismiss = onDismissTmdbBanner,
+            modifier = Modifier.padding(top = 12.dp)
+        )
 
         Spacer(modifier = Modifier.height(8.dp))
 
