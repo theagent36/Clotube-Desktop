@@ -595,6 +595,7 @@ fun DesktopMoviePlayerScreen(
     var isScrubbing by remember { mutableStateOf(false) }
     val latestPlayerForSync by rememberUpdatedState(player)
     val latestIsScrubbing by rememberUpdatedState(isScrubbing)
+    val latestWatchPartySyncController by rememberUpdatedState(watchPartySyncController)
     val latestRichDetailsForHost by rememberUpdatedState(richDetails)
     val latestPauseMetadataForHost by rememberUpdatedState(pauseMetadata)
     val latestMovieForHost by rememberUpdatedState(currentPlayingMovie)
@@ -672,7 +673,7 @@ fun DesktopMoviePlayerScreen(
         val rawPlaying = p?.intendedPlayingState ?: (p?.isPlaying == true)
         WatchPartySyncController.PlaybackSnapshot(
             posMs = (p?.currentTimeMs ?: resolvedInitialSeekMs).coerceAtLeast(0L),
-            isPlaying = watchPartySyncController?.currentCanonicalIsPlaying(rawPlaying) ?: rawPlaying,
+            isPlaying = latestWatchPartySyncController?.currentCanonicalIsPlaying(rawPlaying) ?: rawPlaying,
             isBuffering = p?.isBuffering == true,
             isScrubbing = latestIsScrubbing,
             isFrameReady = p?.isTargetFrameReady == true,
@@ -999,9 +1000,10 @@ fun DesktopMoviePlayerScreen(
         guestCallbackBridge,
         guestMeta,
         richDetails,
-        pauseMetadata.logoUrl
+        pauseMetadata.logoUrl,
+        player
     ) {
-        if (watchPartySyncController != null || isWatchPartyHostActive || isGuestMode) {
+        if (latestWatchPartySyncController != null || isWatchPartyHostActive || isGuestMode) {
             latestOnWatchPartyStateForPip?.invoke(buildCurrentWatchPartyPipSnapshot())
         }
     }
@@ -1577,7 +1579,7 @@ fun DesktopMoviePlayerScreen(
                             if (p.isFirstFrameRendered && totalMs > 0L) {
                                 val newTime = (p.currentTimeMs - seekStepMs).coerceIn(0L, totalMs)
                                 p.seekToTime(newTime)
-                                watchPartySyncController?.sendSeek(newTime, isFinal = true)
+                                latestWatchPartySyncController?.sendSeek(newTime, isFinal = true)
                                 seekFeedbackDirection = SeekFeedbackDirection.REWIND
                                 seekFeedbackTrigger++
                             }
@@ -1588,7 +1590,7 @@ fun DesktopMoviePlayerScreen(
                             if (p.isFirstFrameRendered && totalMs > 0L) {
                                 val newTime = (p.currentTimeMs + seekStepMs).coerceIn(0L, totalMs)
                                 p.seekToTime(newTime)
-                                watchPartySyncController?.sendSeek(newTime, isFinal = true)
+                                latestWatchPartySyncController?.sendSeek(newTime, isFinal = true)
                                 seekFeedbackDirection = SeekFeedbackDirection.FORWARD
                                 seekFeedbackTrigger++
                             }
@@ -1597,7 +1599,7 @@ fun DesktopMoviePlayerScreen(
                         KeyEvent.VK_SPACE -> {
                             val curPos = p.currentTimeMs
                             val targetPlay = p.togglePlayPauseAndReturnTarget(notifyCallback = false)
-                            watchPartySyncController?.sendLocalPlayState(isPlaying = targetPlay, posMs = curPos)
+                            latestWatchPartySyncController?.sendLocalPlayState(isPlaying = targetPlay, posMs = curPos)
                             true
                         }
                         KeyEvent.VK_F -> {
@@ -1737,7 +1739,7 @@ fun DesktopMoviePlayerScreen(
                                         if (p != null && isVideoFrameReady) {
                                             val curPos = p.currentTimeMs
                                             val targetPlay = p.togglePlayPauseAndReturnTarget(notifyCallback = false)
-                                            watchPartySyncController?.sendLocalPlayState(isPlaying = targetPlay, posMs = curPos)
+                                            latestWatchPartySyncController?.sendLocalPlayState(isPlaying = targetPlay, posMs = curPos)
                                             controlsVisible = true
                                         } else {
                                             controlsVisible = !controlsVisible
@@ -1925,7 +1927,7 @@ fun DesktopMoviePlayerScreen(
                                         resolvedInitialDurationMs = liveDur
                                     }
                                     activePlayer?.seekToTime(targetMs, isUserScrub = true, exact = false)
-                                    watchPartySyncController?.sendSeek(targetMs, isFinal = true)
+                                    latestWatchPartySyncController?.sendSeek(targetMs, isFinal = true)
                                     val effDur = if (liveDur > 0L) liveDur else lastKnownDurationMs
                                     if (!isGuestMode && userEmail.isNotBlank()) {
                                         DesktopWatchHistoryManager.recordPlaybackProgress(
@@ -1942,11 +1944,11 @@ fun DesktopMoviePlayerScreen(
                                 },
                                 isWatchPartyGuest = isGuestMode,
                                 onSyncPlayPause = { targetIsPlaying, posMs ->
-                                    watchPartySyncController?.sendLocalPlayState(isPlaying = targetIsPlaying, posMs = posMs)
+                                    latestWatchPartySyncController?.sendLocalPlayState(isPlaying = targetIsPlaying, posMs = posMs)
                                 },
                                 onResync = if (isGuestMode) {
                                     {
-                                        watchPartySyncController?.requestResyncFromHost()
+                                        latestWatchPartySyncController?.requestResyncFromHost()
                                         resyncConfirmTrigger++
                                     }
                                 } else null,
@@ -2315,7 +2317,7 @@ fun DesktopMoviePlayerScreen(
                                                                 if (p != null && isVideoFrameReady) {
                                                                     val curPos = p.currentTimeMs
                                                                     val targetPlay = p.togglePlayPauseAndReturnTarget(notifyCallback = false)
-                                                                    watchPartySyncController?.sendLocalPlayState(isPlaying = targetPlay, posMs = curPos)
+                                                                    latestWatchPartySyncController?.sendLocalPlayState(isPlaying = targetPlay, posMs = curPos)
                                                                     controlsVisible = true
                                                                 }
                                                             }
@@ -2464,7 +2466,7 @@ fun DesktopMoviePlayerScreen(
                                                         resolvedInitialDurationMs = liveDur
                                                     }
                                                     activePlayer?.seekToTime(targetMs, isUserScrub = true, exact = false)
-                                                    watchPartySyncController?.sendSeek(targetMs, isFinal = true)
+                                                    latestWatchPartySyncController?.sendSeek(targetMs, isFinal = true)
                                                     val effDur = if (liveDur > 0L) liveDur else lastKnownDurationMs
                                                     if (!isGuestMode && userEmail.isNotBlank()) {
                                                         DesktopWatchHistoryManager.recordPlaybackProgress(
@@ -2481,11 +2483,11 @@ fun DesktopMoviePlayerScreen(
                                                 },
                                                 isWatchPartyGuest = isGuestMode,
                                                 onSyncPlayPause = { targetIsPlaying, posMs ->
-                                                    watchPartySyncController?.sendLocalPlayState(isPlaying = targetIsPlaying, posMs = posMs)
+                                                    latestWatchPartySyncController?.sendLocalPlayState(isPlaying = targetIsPlaying, posMs = posMs)
                                                 },
                                                 onResync = if (isGuestMode) {
                                                     {
-                                                        watchPartySyncController?.requestResyncFromHost()
+                                                        latestWatchPartySyncController?.requestResyncFromHost()
                                                         resyncConfirmTrigger++
                                                     }
                                                 } else null,

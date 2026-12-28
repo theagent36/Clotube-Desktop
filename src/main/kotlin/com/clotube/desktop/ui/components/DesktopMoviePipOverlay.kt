@@ -223,6 +223,31 @@ data class MoviePipSession(
         }
 }
 
+internal fun performPipTogglePlayPause(session: MoviePipSession) {
+    val activePlayer = session.player
+    val controller = session.watchPartySyncController
+    if (controller != null) {
+        val curPos = activePlayer.currentTimeMs
+        val targetPlay = activePlayer.togglePlayPauseAndReturnTarget(notifyCallback = false)
+        controller.sendLocalPlayState(isPlaying = targetPlay, posMs = curPos)
+    } else {
+        activePlayer.togglePlayPause()
+    }
+}
+
+internal fun performPipSeek(session: MoviePipSession, fraction: Float) {
+    val activePlayer = session.player
+    val safeFraction = fraction.coerceIn(0f, 1f)
+    val totalMs = activePlayer.totalDurationMs
+    if (totalMs > 0L && activePlayer.isFirstFrameRendered) {
+        val targetMs = (safeFraction * totalMs).toLong().coerceIn(0L, totalMs)
+        activePlayer.seekToTime(targetMs, isUserScrub = true)
+        session.watchPartySyncController?.sendSeek(targetMs, isFinal = true)
+    } else {
+        activePlayer.seekToFraction(safeFraction, isUserScrub = true)
+    }
+}
+
 @Composable
 fun DesktopMoviePipOverlay(
     session: MoviePipSession,
@@ -238,6 +263,7 @@ fun DesktopMoviePipOverlay(
     useScreenSpaceDrag: Boolean = false,
     modifier: Modifier = Modifier
 ) {
+    val currentSession by rememberUpdatedState(session)
     val player = session.player
     val pipShape = RoundedCornerShape(14.dp)
     val interactionSource = remember { MutableInteractionSource() }
@@ -484,7 +510,7 @@ fun DesktopMoviePipOverlay(
                             .clickable(
                                 interactionSource = remember { MutableInteractionSource() },
                                 indication = null,
-                                onClick = { player.togglePlayPause() }
+                                onClick = { performPipTogglePlayPause(currentSession) }
                             ),
                         contentAlignment = Alignment.Center
                     ) {
@@ -547,10 +573,10 @@ fun DesktopMoviePipOverlay(
                                 },
                                 onScrubEnd = { fraction ->
                                     isScrubbing = false
-                                    player.seekToFraction(fraction, isUserScrub = true)
+                                    performPipSeek(currentSession, fraction)
                                 },
                                 onTapSeek = { fraction ->
-                                    player.seekToFraction(fraction, isUserScrub = true)
+                                    performPipSeek(currentSession, fraction)
                                 },
                                 modifier = Modifier.weight(1f)
                             )
@@ -770,6 +796,10 @@ private fun PipProgressBar(
     modifier: Modifier = Modifier
 ) {
     var barWidthPx by remember { mutableIntStateOf(1) }
+    val currentOnScrubStart by rememberUpdatedState(onScrubStart)
+    val currentOnScrubChange by rememberUpdatedState(onScrubChange)
+    val currentOnScrubEnd by rememberUpdatedState(onScrubEnd)
+    val currentOnTapSeek by rememberUpdatedState(onTapSeek)
 
     Box(
         modifier = modifier
@@ -779,7 +809,7 @@ private fun PipProgressBar(
             .pointerInput(Unit) {
                 detectTapGestures { offset ->
                     val fraction = (offset.x / barWidthPx.toFloat()).coerceIn(0f, 1f)
-                    onTapSeek(fraction)
+                    currentOnTapSeek(fraction)
                 }
             }
             .pointerInput(Unit) {
@@ -787,18 +817,18 @@ private fun PipProgressBar(
                 detectHorizontalDragGestures(
                     onDragStart = { offset ->
                         latestFraction = (offset.x / barWidthPx.toFloat()).coerceIn(0f, 1f)
-                        onScrubStart(latestFraction)
+                        currentOnScrubStart(latestFraction)
                     },
                     onHorizontalDrag = { change, _ ->
                         change.consume()
                         latestFraction = (change.position.x / barWidthPx.toFloat()).coerceIn(0f, 1f)
-                        onScrubChange(latestFraction)
+                        currentOnScrubChange(latestFraction)
                     },
                     onDragEnd = {
-                        onScrubEnd(latestFraction)
+                        currentOnScrubEnd(latestFraction)
                     },
                     onDragCancel = {
-                        onScrubEnd(latestFraction)
+                        currentOnScrubEnd(latestFraction)
                     }
                 )
             },

@@ -822,29 +822,30 @@ class WatchPartySyncController(
         val type = if (isPlaying) MessageType.PLAY else MessageType.PAUSE
         when (role) {
             Role.HOST -> {
+                resetReadyGate()
+                val actorName = sanitizeViewerName(hostViewerName, fallback = DEFAULT_HOST_NAME)
+                val actorAccount = sanitizeViewerName(hostAccountUsername, fallback = actorName)
                 val pSeq: Long
+                val seq: Long
                 synchronized(playStateLock) {
                     canonicalIsPlaying = isPlaying
                     canonicalPlayStateSeq += 1L
                     pSeq = canonicalPlayStateSeq
-                }
-                val seq = authoritativeSeq.incrementAndGet()
-                resetReadyGate()
-                val actorName = sanitizeViewerName(hostViewerName, fallback = DEFAULT_HOST_NAME)
-                val actorAccount = sanitizeViewerName(hostAccountUsername, fallback = actorName)
-                println("[WatchPartySync] send ${type.name} user=$actorAccount display=$actorName seq=$pSeq pos=${safePos}ms")
-                broadcastToGuestsAsync(
-                    SyncMessage(
-                        type = type,
-                        posMs = safePos,
-                        seq = seq,
-                        origin = ORIGIN_HOST,
-                        isPlaying = isPlaying,
-                        playStateSeq = pSeq,
-                        viewerName = actorName,
-                        peerId = ORIGIN_HOST
+                    seq = authoritativeSeq.incrementAndGet()
+                    println("[WatchPartySync] send ${type.name} user=$actorAccount display=$actorName seq=$pSeq pos=${safePos}ms")
+                    broadcastToGuestsAsync(
+                        SyncMessage(
+                            type = type,
+                            posMs = safePos,
+                            seq = seq,
+                            origin = ORIGIN_HOST,
+                            isPlaying = isPlaying,
+                            playStateSeq = pSeq,
+                            viewerName = actorName,
+                            peerId = ORIGIN_HOST
+                        )
                     )
-                )
+                }
                 listener.onViewerAction(actorName, type.name, safePos, ORIGIN_HOST)
             }
             Role.GUEST -> {
@@ -1683,30 +1684,32 @@ class WatchPartySyncController(
             MessageType.PLAY,
             MessageType.PAUSE -> {
                 val requestedPlaying = (msg.type == MessageType.PLAY)
+                resetReadyGate()
+                val livePos = resolveAuthoritativeHostPosMs(stateProvider().posMs)
+                val authoritativePos = maxOf(0L, if (livePos > 0L) livePos else safePos)
+                val viewerName = sanitizeViewerName(peer.viewerName)
                 val pSeq: Long
+                val canonicalSeq: Long
                 synchronized(playStateLock) {
                     canonicalIsPlaying = requestedPlaying
                     canonicalPlayStateSeq += 1L
                     pSeq = canonicalPlayStateSeq
+                    canonicalSeq = authoritativeSeq.incrementAndGet()
+                    val canonical = SyncMessage(
+                        type = msg.type,
+                        posMs = authoritativePos,
+                        seq = canonicalSeq,
+                        origin = ORIGIN_GUEST,
+                        isPlaying = requestedPlaying,
+                        playStateSeq = pSeq,
+                        viewerName = viewerName,
+                        peerId = peer.id
+                    )
+                    println("[WatchPartySync] recv ${msg.type.name} user=${peer.accountUsername} display=$viewerName seq=$pSeq -> applied")
+                    // Broadcast authoritative state back to ALL connected Guests (including sender) to clear pending latch.
+                    broadcastToGuestsAsync(canonical)
                 }
-                val canonicalSeq = authoritativeSeq.incrementAndGet()
-                resetReadyGate()
-                val livePos = resolveAuthoritativeHostPosMs(stateProvider().posMs)
-                val authoritativePos = maxOf(0L, if (livePos > 0L) livePos else safePos)
-                val canonical = SyncMessage(
-                    type = msg.type,
-                    posMs = authoritativePos,
-                    seq = canonicalSeq,
-                    origin = ORIGIN_GUEST,
-                    isPlaying = requestedPlaying,
-                    playStateSeq = pSeq,
-                    viewerName = sanitizeViewerName(peer.viewerName),
-                    peerId = peer.id
-                )
-                println("[WatchPartySync] recv ${msg.type.name} user=${peer.accountUsername} display=${canonical.viewerName} seq=$pSeq -> applied")
-                // Broadcast authoritative state back to ALL connected Guests (including sender) to clear pending latch.
-                broadcastToGuestsAsync(canonical)
-                listener.onViewerAction(canonical.viewerName, msg.type.name, authoritativePos, peer.id)
+                listener.onViewerAction(viewerName, msg.type.name, authoritativePos, peer.id)
                 armRemotePlayPauseSuppression()
                 runApplyingRemoteAction {
                     if (requestedPlaying) listener.onRemotePlay(authoritativePos, canonicalSeq, ORIGIN_GUEST)
@@ -1755,6 +1758,9 @@ class WatchPartySyncController(
                     val authPlaying: Boolean
                     val authPlaySeq: Long
                     synchronized(playStateLock) {
+                        if (canonicalPlayStateSeq == 0L) {
+                            canonicalIsPlaying = snap.isPlaying
+                        }
                         authPlaying = canonicalIsPlaying
                         authPlaySeq = canonicalPlayStateSeq
                     }
@@ -1780,6 +1786,9 @@ class WatchPartySyncController(
                 val authPlaying: Boolean
                 val authPlaySeq: Long
                 synchronized(playStateLock) {
+                    if (canonicalPlayStateSeq == 0L) {
+                        canonicalIsPlaying = snap.isPlaying
+                    }
                     authPlaying = canonicalIsPlaying
                     authPlaySeq = canonicalPlayStateSeq
                 }
@@ -2386,6 +2395,9 @@ class WatchPartySyncController(
         val authPlaying: Boolean
         val authPlaySeq: Long
         synchronized(playStateLock) {
+            if (canonicalPlayStateSeq == 0L) {
+                canonicalIsPlaying = snap.isPlaying
+            }
             authPlaying = canonicalIsPlaying
             authPlaySeq = canonicalPlayStateSeq
         }

@@ -780,6 +780,7 @@ private fun DesktopSeriesPlayerContent(
     }
 
     val latestOnProgressUpdate by rememberUpdatedState(onProgressUpdate)
+    val latestOnWatchPartySeek by rememberUpdatedState(onWatchPartySeek)
 
     DisposableEffect(player, areControlsReady, isFullscreen, showSettingsMenu, hasNextEpisode, hasPreviousEpisode, seekStepMs) {
         val dispatcher = KeyEventDispatcher { e ->
@@ -809,7 +810,7 @@ private fun DesktopSeriesPlayerContent(
                                 val newTime = (p.currentTimeMs - seekStepMs).coerceIn(0L, totalMs)
                                 p.seekToTime(newTime, isUserScrub = true)
                                 optimisticSeekMs = newTime
-                                onWatchPartySeek?.invoke(newTime)
+                                latestOnWatchPartySeek?.invoke(newTime)
                                 seekFeedbackDirection = SeriesSeekFeedbackDirection.REWIND
                                 seekFeedbackTrigger++
                                 latestOnProgressUpdate?.invoke(newTime)
@@ -822,7 +823,7 @@ private fun DesktopSeriesPlayerContent(
                                 val newTime = (p.currentTimeMs + seekStepMs).coerceIn(0L, totalMs)
                                 p.seekToTime(newTime, isUserScrub = true)
                                 optimisticSeekMs = newTime
-                                onWatchPartySeek?.invoke(newTime)
+                                latestOnWatchPartySeek?.invoke(newTime)
                                 seekFeedbackDirection = SeriesSeekFeedbackDirection.FORWARD
                                 seekFeedbackTrigger++
                                 latestOnProgressUpdate?.invoke(newTime)

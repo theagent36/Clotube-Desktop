@@ -456,8 +456,22 @@ fun DesktopHomeScreen(
         if (existingPip != null && existingPip.player !== active.player) {
             closeAndReleasePip()
         }
-        pipOwnerHolder.player = active.player
-        pipSession = active
+        val sessionForPip = if (!active.isGuestWatchParty && WatchPartyHostManager.isActive) {
+            active.copy(
+                watchPartySyncController = WatchPartyHostManager.controller,
+                isWatchPartyHost = true,
+                watchPartyHostShareUrl = WatchPartyHostManager.shareUrl,
+                watchPartyHostSyncUrl = WatchPartyHostManager.syncUrl,
+                watchPartyHostToken = WatchPartyHostManager.sessionToken,
+                watchPartyHostGuestCount = WatchPartyHostManager.guestCount,
+                watchPartyFanOutBuffer = WatchPartyHostManager.fanOutBuffer,
+                watchPartyCallbackBridge = WatchPartyHostManager.callbackBridge
+            )
+        } else {
+            active
+        }
+        pipOwnerHolder.player = sessionForPip.player
+        pipSession = sessionForPip
         expandedPlayerSession = null
         activeMoviePlayerHolder.session = null
         return true
@@ -629,9 +643,10 @@ fun DesktopHomeScreen(
         if (!session.isGuestWatchParty && !session.isWatchPartyHost) return@LaunchedEffect
         val pipPlayer = session.player
         bridge.stateProvider = {
+            val rawPlaying = pipPlayer.intendedPlayingState ?: pipPlayer.isPlaying
             WatchPartySyncController.PlaybackSnapshot(
                 posMs = pipPlayer.currentTimeMs.coerceAtLeast(0L),
-                isPlaying = pipPlayer.isPlaying,
+                isPlaying = session.watchPartySyncController?.currentCanonicalIsPlaying(rawPlaying) ?: rawPlaying,
                 isBuffering = pipPlayer.isBuffering,
                 isScrubbing = false,
                 isFrameReady = pipPlayer.isTargetFrameReady,
@@ -661,9 +676,9 @@ fun DesktopHomeScreen(
                         if (posMs >= 1000L && abs(pipPlayer.currentTimeMs - posMs) > 1500L) {
                             pipPlayer.seekToTime(posMs)
                         }
-                        if (isPlaying && !pipPlayer.isPlaying) {
+                        if (isPlaying) {
                             pipPlayer.play()
-                        } else if (!isPlaying && pipPlayer.isPlaying) {
+                        } else {
                             pipPlayer.pause()
                         }
                     }
@@ -674,17 +689,13 @@ fun DesktopHomeScreen(
                         if (posMs > 0L && abs(pipPlayer.currentTimeMs - posMs) > 1500L) {
                             pipPlayer.seekToTime(posMs)
                         }
-                        if (!pipPlayer.isPlaying) {
-                            pipPlayer.play()
-                        }
+                        pipPlayer.play()
                     }
                 }
 
                 override fun onRemotePause(posMs: Long, seq: Long, origin: String) {
                     coroutineScope.launch(Dispatchers.Main) {
-                        if (pipPlayer.isPlaying) {
-                            pipPlayer.pause()
-                        }
+                        pipPlayer.pause()
                         if (posMs > 0L && abs(pipPlayer.currentTimeMs - posMs) > 1500L) {
                             pipPlayer.seekToTime(posMs)
                         }
@@ -707,9 +718,9 @@ fun DesktopHomeScreen(
                     coroutineScope.launch(Dispatchers.Main) {
                         pipPlayer.applyTemporarySyncRate(pipPlayer.playbackSpeed)
                         pipPlayer.seekToTime(targetPosMs.coerceAtLeast(0L))
-                        if (hostIsPlaying && !pipPlayer.isPlaying) {
+                        if (hostIsPlaying) {
                             pipPlayer.play()
-                        } else if (!hostIsPlaying && pipPlayer.isPlaying) {
+                        } else {
                             pipPlayer.pause()
                         }
                     }
@@ -730,17 +741,13 @@ fun DesktopHomeScreen(
                         if (posMs > 0L && abs(pipPlayer.currentTimeMs - posMs) > 1500L) {
                             pipPlayer.seekToTime(posMs)
                         }
-                        if (!pipPlayer.isPlaying) {
-                            pipPlayer.play()
-                        }
+                        pipPlayer.play()
                     }
                 }
 
                 override fun onRemotePause(posMs: Long, seq: Long, origin: String) {
                     coroutineScope.launch(Dispatchers.Main) {
-                        if (pipPlayer.isPlaying) {
-                            pipPlayer.pause()
-                        }
+                        pipPlayer.pause()
                         if (posMs > 0L && abs(pipPlayer.currentTimeMs - posMs) > 1500L) {
                             pipPlayer.seekToTime(posMs)
                         }
@@ -754,9 +761,10 @@ fun DesktopHomeScreen(
                 }
             }
             val pipStateProvider = {
+                val rawPlaying = pipPlayer.intendedPlayingState ?: pipPlayer.isPlaying
                 WatchPartySyncController.PlaybackSnapshot(
                     posMs = pipPlayer.currentTimeMs.coerceAtLeast(0L),
-                    isPlaying = pipPlayer.isPlaying,
+                    isPlaying = WatchPartyHostManager.controller?.currentCanonicalIsPlaying(rawPlaying) ?: rawPlaying,
                     isBuffering = pipPlayer.isBuffering,
                     isScrubbing = false,
                     isFrameReady = pipPlayer.isTargetFrameReady,
@@ -1493,7 +1501,10 @@ fun DesktopHomeScreen(
                                 },
                                 onActivePlayerChanged = { movie, player ->
                                     if (player != null) {
-                                        val prev = activeMoviePlayerHolder.session?.takeIf { it.player === player }
+                                        val prev = activeMoviePlayerHolder.session?.takeIf {
+                                            it.isGuestWatchParty &&
+                                                (it.guestWatchPartySession as? GuestWatchPartySession)?.sessionToken == guest.sessionToken
+                                        }
                                         activeMoviePlayerHolder.session = MoviePipSession(
                                             movie = movie,
                                             player = player,
@@ -1581,7 +1592,15 @@ fun DesktopHomeScreen(
                                         activeMoviePlayerHolder.session = MoviePipSession(
                                             movie = currentSeries,
                                             player = player,
-                                            seriesMeta = meta
+                                            seriesMeta = meta,
+                                            watchPartySyncController = if (WatchPartyHostManager.isActive) WatchPartyHostManager.controller else null,
+                                            isWatchPartyHost = WatchPartyHostManager.isActive,
+                                            watchPartyHostShareUrl = if (WatchPartyHostManager.isActive) WatchPartyHostManager.shareUrl else "",
+                                            watchPartyHostSyncUrl = if (WatchPartyHostManager.isActive) WatchPartyHostManager.syncUrl else "",
+                                            watchPartyHostToken = if (WatchPartyHostManager.isActive) WatchPartyHostManager.sessionToken else "",
+                                            watchPartyHostGuestCount = if (WatchPartyHostManager.isActive) WatchPartyHostManager.guestCount else 0,
+                                            watchPartyFanOutBuffer = if (WatchPartyHostManager.isActive) WatchPartyHostManager.fanOutBuffer else null,
+                                            watchPartyCallbackBridge = if (WatchPartyHostManager.isActive) WatchPartyHostManager.callbackBridge else null
                                         )
                                     } else if (activeMoviePlayerHolder.session?.mediaId == meta.episodeId) {
                                         activeMoviePlayerHolder.session = null
@@ -1674,19 +1693,20 @@ fun DesktopHomeScreen(
                                 },
                                 onActivePlayerChanged = { movie, player ->
                                     if (player != null) {
-                                        val prev = activeMoviePlayerHolder.session?.takeIf { it.player === player }
+                                        val prev = activeMoviePlayerHolder.session?.takeIf { !it.isGuestWatchParty && it.movie.id == movie.id }
+                                        val hostActive = WatchPartyHostManager.isActive
                                         activeMoviePlayerHolder.session = MoviePipSession(
                                             movie = movie,
                                             player = player,
-                                            watchPartySyncController = prev?.watchPartySyncController,
+                                            watchPartySyncController = if (hostActive) WatchPartyHostManager.controller else prev?.watchPartySyncController,
                                             watchPartyMetadata = prev?.watchPartyMetadata,
-                                            isWatchPartyHost = prev?.isWatchPartyHost == true,
-                                            watchPartyHostShareUrl = prev?.watchPartyHostShareUrl.orEmpty(),
-                                            watchPartyHostSyncUrl = prev?.watchPartyHostSyncUrl.orEmpty(),
-                                            watchPartyHostToken = prev?.watchPartyHostToken.orEmpty(),
-                                            watchPartyHostGuestCount = prev?.watchPartyHostGuestCount ?: 0,
-                                            watchPartyFanOutBuffer = prev?.watchPartyFanOutBuffer,
-                                            watchPartyCallbackBridge = prev?.watchPartyCallbackBridge
+                                            isWatchPartyHost = hostActive || prev?.isWatchPartyHost == true,
+                                            watchPartyHostShareUrl = if (hostActive) WatchPartyHostManager.shareUrl else prev?.watchPartyHostShareUrl.orEmpty(),
+                                            watchPartyHostSyncUrl = if (hostActive) WatchPartyHostManager.syncUrl else prev?.watchPartyHostSyncUrl.orEmpty(),
+                                            watchPartyHostToken = if (hostActive) WatchPartyHostManager.sessionToken else prev?.watchPartyHostToken.orEmpty(),
+                                            watchPartyHostGuestCount = if (hostActive) WatchPartyHostManager.guestCount else (prev?.watchPartyHostGuestCount ?: 0),
+                                            watchPartyFanOutBuffer = if (hostActive) WatchPartyHostManager.fanOutBuffer else prev?.watchPartyFanOutBuffer,
+                                            watchPartyCallbackBridge = if (hostActive) WatchPartyHostManager.callbackBridge else prev?.watchPartyCallbackBridge
                                         )
                                     } else if (activeMoviePlayerHolder.session?.movie?.id == movie.id) {
                                         activeMoviePlayerHolder.session = null

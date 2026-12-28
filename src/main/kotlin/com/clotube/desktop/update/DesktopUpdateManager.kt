@@ -25,7 +25,7 @@ object DesktopUpdateManager {
         "https://api.github.com/repos/theagent36/Clotube-Desktop/releases/latest"
 
     // Fallback version used only when running via `.\gradlew.bat run` (where jpackage.app-version is null)
-    private const val DEV_FALLBACK_VERSION = "2.4.7"
+    private const val DEV_FALLBACK_VERSION = "2.4.8"
 
     private const val MAX_DOWNLOAD_ATTEMPTS = 5
     private const val CONNECT_TIMEOUT_SEC = 30L
@@ -72,30 +72,23 @@ object DesktopUpdateManager {
     }
 
     private fun getEmbeddedLatestRelease(version: String): CachedReleaseNoteEntry {
-        val targetVersion = if (version.isBlank() || version in listOf("2.0.9", "2.1.1", "2.1.2", "2.1.3", "2.1.4", "2.1.5", "2.1.6", "2.1.7", "2.1.8", "2.2.0", "2.2.1", "2.2.2", "2.2.3", "2.3.0", "2.3.1", "2.4.0", "2.4.1", "2.4.2", "2.4.3", "2.4.4", "2.4.5", "2.4.6", "2.4.7")) "2.4.7" else version
-        val title = if (targetVersion == "2.4.7") {
-            "Watch Party Seek Fixes, Subtitle Size & Silent libmpv Track Switches"
+        val targetVersion = if (version.isBlank() || version in listOf("2.0.9", "2.1.1", "2.1.2", "2.1.3", "2.1.4", "2.1.5", "2.1.6", "2.1.7", "2.1.8", "2.2.0", "2.2.1", "2.2.2", "2.2.3", "2.3.0", "2.3.1", "2.4.0", "2.4.1", "2.4.2", "2.4.3", "2.4.4", "2.4.5", "2.4.6", "2.4.7", "2.4.8")) "2.4.8" else version
+        val title = if (targetVersion == "2.4.8") {
+            "Watch Party Play/Pause & Miniplayer Sync Hotfix"
         } else {
             "What's New in Clotube v$targetVersion"
         }
 
         val body = """
-### New Features
-- **In-Player Subtitle Size Chooser:** Added a live **Subtitle Size** selector inside **Settings → Captions** with `−` / `+` (`10%` steps, `25%–300%`) and quick preset pills (`75%`, `100%`, `125%`, `150%`), synced across movies, series, external subtitles, and `Ctrl + Scroll`.
-- **Global Always-On-Top Miniplayer:** Clicking the miniplayer button now floats the video above other Windows apps even while Clotube is minimized, with native rounded corners, screen-space dragging, and 4-corner aspect-locked resizing — controlled by a live toggle under **Settings → Display & Performance**.
-- **Watch Party Participants List & Nicknames:** Added a collapsible **People in Watch Party** list showing **`Host`** and **`Viewer`** badges, plus optional Watch Party nicknames (only the nickname displays publicly while the canonical account username stays recorded in logs and reserved for future chat archives).
-- **Persistent Watch Party, Action Killfeed & Viewport Click Controls:** Watch Parties persist across movie/episode switches and idle lobby browsing until explicitly ended; top-right killfeed shows live `played`, `paused`, and `seeked` actions alongside join/leave events; single-click pauses/plays and double-click toggles fullscreen.
-
-### Fixes & Stability
-- **Fixed Automatic Forward Jump After Seeking Back:** Added direction-aware, keyframe-smart pending-seek filtering in `DirectMemoryVideoPlayer` (LibVLC) and `WatchPartySyncController` so queued pre-seek timestamps can never overwrite backward seeks or leak into `HEARTBEAT` / `PLAY` / `PAUSE` / `REQUEST_SYNC` broadcasts.
-- **Fixed 2–3s Snap-Back After Seeking Back:** Assigned each Guest its `peerId` in `JOIN_STATE` so echoed self-seeks never double-seek the sender's player, unlocked host seek anchors immediately on keyframe-aligned 4K HEVC landings, suppressed drift correction during `3.5s` post-seek holdoff, dropped stale `HEARTBEAT` sequence frames, and stopped arming the dead 8-second ready-gate timeout on seamless seeks.
-- **Removed Spurious Spinner on libmpv Audio/Subtitle Switches:** Suppressed `MPV_EVENT_SEEK` buffering spinner flashes triggered by internal `libmpv` `aid`/`sid` resync seeks; genuine `paused-for-cache` stalls and explicit user seeks still display the spinner honestly.
-- **Liquid Glass Contrast Polish:** Refined frosted glass base opacity, sheen balance, and hairline dividers across overlays and popovers.
+### Hotfix Summary
+- **Fixed Intermittent Host Play/Pause Sync Failures:** Resolved stale `WatchPartySyncController` captures in movie player video tap (`pointerInput`) and keyboard (`Space` / arrow key) handlers (`DesktopMoviePlayerScreen`), plus snapshot provider and series seek key handlers, so starting or reconfiguring a Watch Party mid-playback always broadcasts `PLAY`, `PAUSE`, `SEEK`, and live `"<user> paused"` / `"<user> played"` notifications.
+- **Hardened Watch Party Play-State Ordering & Heartbeats:** Enqueued `PLAY`/`PAUSE` broadcasts inside `playStateLock` to strictly preserve monotonic `playStateSeq` ordering, and refreshed `canonicalIsPlaying` from the live player on `HEARTBEAT`, echo replies, and `REQUEST_SYNC` before the first explicit toggle.
+- **Synced Miniplayer Controls with Watch Party:** Wired both the in-app and global always-on-top miniplayer (`DesktopMoviePipOverlay`) to send Watch Party `PLAY`, `PAUSE`, and `SEEK` updates for both Viewers and Hosts (with `rememberUpdatedState` guards on `PipProgressBar` gestures), preserved Watch Party session bindings across `MEDIA_SWITCH` and auto-PiP (including Host Series and post-start Watch Parties), and enforced unconditional `play()`/`pause()` updates when remote actions arrive while minimized.
         """.trimIndent()
 
         return CachedReleaseNoteEntry(
             version = targetVersion,
-            tagName = if (targetVersion == "2.4.7") "v2.4.7" else "v$targetVersion",
+            tagName = if (targetVersion == "2.4.8") "v2.4.8" else "v$targetVersion",
             title = title,
             body = body
         )

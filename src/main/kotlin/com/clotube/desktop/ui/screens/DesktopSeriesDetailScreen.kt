@@ -517,6 +517,7 @@ fun DesktopSeriesDetailScreen(
     var lastRemoteControlAtMs by remember(seriesItem.id) { mutableLongStateOf(0L) }
     val latestSeriesPlayer by rememberUpdatedState(player)
     val latestActiveEpisodeForHost by rememberUpdatedState(activeEpisode)
+    val latestWatchPartySyncController by rememberUpdatedState(watchPartySyncController)
 
     // Explicit Stop Sharing (invoked ONLY from the user's "Stop Sharing" button).
     val stopSeriesWatchPartyWithReason: (Boolean, String) -> Unit = { _, reason ->
@@ -703,7 +704,7 @@ fun DesktopSeriesDetailScreen(
         val rawPlaying = p?.intendedPlayingState ?: (p?.isPlaying == true)
         WatchPartySyncController.PlaybackSnapshot(
             posMs = (p?.currentTimeMs ?: resolvedInitialSeekMs).coerceAtLeast(0L),
-            isPlaying = watchPartySyncController?.currentCanonicalIsPlaying(rawPlaying) ?: rawPlaying,
+            isPlaying = latestWatchPartySyncController?.currentCanonicalIsPlaying(rawPlaying) ?: rawPlaying,
             isBuffering = p?.isBuffering == true,
             isScrubbing = false,
             isFrameReady = p?.isTargetFrameReady == true,
