@@ -46,8 +46,10 @@ compose.desktop {
         // Production-bounded G1GC & Direct3D 11 hardware presentation flags
         jvmArgs += listOf(
             "-XX:+UseG1GC",
-            "-Xms256m",
-            "-Xmx960m",                           // Hard ceiling preventing 2 GB RAM sawtooth spikes
+            "-Xms96m",
+            "-Xmx768m",                           // Headroom for 4K frames while capping runaway heap growth
+            "-XX:MinHeapFreeRatio=15",
+            "-XX:MaxHeapFreeRatio=30",            // Aggressively return idle heap regions back to Windows OS
             "-XX:MaxGCPauseMillis=15",
             "-XX:InitiatingHeapOccupancyPercent=40",
             "-XX:G1ReservePercent=15",
@@ -65,7 +67,7 @@ compose.desktop {
                 org.jetbrains.compose.desktop.application.dsl.TargetFormat.Msi
             )
             packageName = "Clotube"
-            packageVersion = "2.4.0"
+            packageVersion = "2.4.2"
             description = "Clotube OTT Cloud Media Client for Google Drive"
             copyright = "© 2026 Clotube. All rights reserved."
             vendor = "Clotube"
@@ -106,5 +108,77 @@ tasks.withType<Test>().configureEach {
     doFirst {
         dir.deleteRecursively()
         dir.mkdirs()
+    }
+}
+
+// Strip msidbDialogAttributesMinimize (0x2) from MSI wizard dialogs to prevent the
+// Windows Installer minimize/restore off-screen positioning glitch.
+tasks.matching { it.name == "packageMsi" }.configureEach {
+    doLast {
+        if (!System.getProperty("os.name").startsWith("Windows", ignoreCase = true)) return@doLast
+        val msiDir = layout.buildDirectory.dir("compose/binaries/main/msi").get().asFile
+        val msiFile = msiDir.listFiles()
+            ?.filter { it.isFile && it.name.equals("Clotube-${compose.desktop.application.nativeDistributions.packageVersion}.msi", ignoreCase = true) }
+            ?.maxByOrNull { it.lastModified() }
+            ?: return@doLast
+
+        val tempScript = layout.buildDirectory.file("tmp/patch-msi-nominimize.ps1").get().asFile
+        tempScript.parentFile.mkdirs()
+        tempScript.writeText(
+            """
+            param([Parameter(Mandatory=${'$'}true)][string]${'$'}MsiPath)
+            ${'$'}ErrorActionPreference = 'Stop'
+            ${'$'}wi = New-Object -ComObject WindowsInstaller.Installer
+            ${'$'}db = ${'$'}wi.OpenDatabase(${'$'}MsiPath, 1)
+            ${'$'}sel = ${'$'}db.OpenView("SELECT Dialog, Attributes FROM Dialog")
+            ${'$'}sel.Execute()
+            ${'$'}updates = @()
+            while (${'$'}rec = ${'$'}sel.Fetch()) {
+                ${'$'}name = ${'$'}rec.StringData(1)
+                ${'$'}attrs = ${'$'}rec.IntegerData(2)
+                if ((${'$'}attrs -band 2) -ne 0) {
+                    ${'$'}updates += [PSCustomObject]@{ Name = ${'$'}name; NewAttrs = (${'$'}attrs -band (-bnot 2)) }
+                }
+                [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject(${'$'}rec)
+            }
+            ${'$'}sel.Close()
+            [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject(${'$'}sel)
+            foreach (${'$'}u in ${'$'}updates) {
+                ${'$'}safeName = ${'$'}u.Name.Replace("'", "''")
+                ${'$'}upd = ${'$'}db.OpenView("UPDATE Dialog SET Attributes = ${'$'}(${'$'}u.NewAttrs) WHERE Dialog = '${'$'}safeName'")
+                ${'$'}upd.Execute()
+                ${'$'}upd.Close()
+                [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject(${'$'}upd)
+            }
+            ${'$'}db.Commit()
+            [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject(${'$'}db)
+            [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject(${'$'}wi)
+            [GC]::Collect()
+            [GC]::WaitForPendingFinalizers()
+            Write-Output "Patched NoMinimize on ${'$'}(${'$'}updates.Count) MSI dialog(s): ${'$'}MsiPath"
+            """.trimIndent(),
+            Charsets.UTF_8
+        )
+
+        try {
+            val proc = ProcessBuilder(
+                "powershell.exe",
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy", "Bypass",
+                "-File", tempScript.absolutePath,
+                "-MsiPath", msiFile.absolutePath
+            )
+                .redirectErrorStream(true)
+                .start()
+            val output = proc.inputStream.bufferedReader().use { it.readText() }
+            val exitCode = proc.waitFor()
+            logger.lifecycle(output.trim())
+            if (exitCode != 0) {
+                throw GradleException("Failed to strip Minimize flag from MSI Dialog table (exit=$exitCode):\n$output")
+            }
+        } finally {
+            tempScript.delete()
+        }
     }
 }

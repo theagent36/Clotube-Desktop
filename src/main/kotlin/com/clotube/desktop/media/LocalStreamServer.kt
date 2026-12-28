@@ -62,6 +62,12 @@ object LocalStreamServer {
             .build()
     }
 
+    /**
+     * Exposes the shared OkHttpClient so auxiliary metadata/probe callers can derive
+     * timeout-customized clients via `newBuilder()` while sharing one ConnectionPool and Dispatcher.
+     */
+    fun sharedHttpClient(): OkHttpClient = driveHttpClient
+
     private var server: HttpServer? = null
     private var workerExecutor: java.util.concurrent.ExecutorService? = null
     private val shutdownHookRegistered = AtomicBoolean(false)

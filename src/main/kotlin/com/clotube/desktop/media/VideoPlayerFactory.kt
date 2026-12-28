@@ -12,13 +12,13 @@ object VideoPlayerFactory {
             val bean = ManagementFactory.getOperatingSystemMXBean()
             val totalBytes = if (bean is OperatingSystemMXBean) bean.totalMemorySize else -1L
             when {
-                totalBytes <= 0L -> 128
-                totalBytes <= 8L * GIB -> 64
-                totalBytes <= 16L * GIB -> 192
-                else -> 256
+                totalBytes <= 0L -> 64
+                totalBytes <= 8L * GIB -> 48
+                totalBytes <= 16L * GIB -> 96
+                else -> 128
             }
         } catch (_: Throwable) {
-            128
+            64
         }
     }
 

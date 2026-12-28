@@ -22,20 +22,69 @@ import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.min
 
 enum class ThumbnailSize(val maxDimension: Int, val jpegQuality: Int) {
-    CARD(maxDimension = 900, jpegQuality = 85),
-    HERO(maxDimension = 1920, jpegQuality = 90)
+    CARD(maxDimension = 560, jpegQuality = 85),
+    HERO(maxDimension = 1280, jpegQuality = 90)
 }
 
-// Bounded LRU in-memory cache (Capacity: 200 decoded textures)
-private const val MAX_MEMORY_THUMBNAILS = 200
-private val thumbnailMemoryCache: MutableMap<String, ImageBitmap> =
-    Collections.synchronizedMap(
-        object : LinkedHashMap<String, ImageBitmap>(256, 0.75f, true) {
-            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, ImageBitmap>?): Boolean {
-                return size > MAX_MEMORY_THUMBNAILS
-            }
+// Byte-budgeted LRU in-memory cache (Capacity: 32 MiB of decoded textures)
+private const val MAX_MEMORY_THUMBNAIL_BYTES = 32L * 1024L * 1024L
+private data class CachedThumbnail(val bitmap: ImageBitmap, val bytes: Long)
+private val thumbnailCacheLock = Any()
+private var currentThumbnailCacheBytes: Long = 0L
+private val thumbnailMemoryCache = LinkedHashMap<String, CachedThumbnail>(64, 0.75f, true)
+
+private fun estimateThumbnailBytes(bitmap: ImageBitmap): Long {
+    return (bitmap.width.toLong() * bitmap.height.toLong() * 4L).coerceAtLeast(1L)
+}
+
+private fun getCachedThumbnail(key: String): ImageBitmap? {
+    synchronized(thumbnailCacheLock) {
+        return thumbnailMemoryCache[key]?.bitmap
+    }
+}
+
+private fun putCachedThumbnail(key: String, bitmap: ImageBitmap) {
+    val bytes = estimateThumbnailBytes(bitmap)
+    synchronized(thumbnailCacheLock) {
+        val prev = thumbnailMemoryCache.remove(key)
+        if (prev != null) {
+            currentThumbnailCacheBytes = (currentThumbnailCacheBytes - prev.bytes).coerceAtLeast(0L)
         }
-    )
+        thumbnailMemoryCache[key] = CachedThumbnail(bitmap, bytes)
+        currentThumbnailCacheBytes += bytes
+        evictThumbnailsLocked(MAX_MEMORY_THUMBNAIL_BYTES, protectedKey = key)
+    }
+}
+
+private fun removeCachedThumbnail(key: String) {
+    synchronized(thumbnailCacheLock) {
+        val removed = thumbnailMemoryCache.remove(key)
+        if (removed != null) {
+            currentThumbnailCacheBytes = (currentThumbnailCacheBytes - removed.bytes).coerceAtLeast(0L)
+        }
+    }
+}
+
+private fun evictThumbnailsLocked(maxBytes: Long, protectedKey: String?) {
+    if (currentThumbnailCacheBytes <= maxBytes) return
+    val iter = thumbnailMemoryCache.entries.iterator()
+    while (currentThumbnailCacheBytes > maxBytes && iter.hasNext()) {
+        val entry = iter.next()
+        if (entry.key == protectedKey) continue
+        currentThumbnailCacheBytes = (currentThumbnailCacheBytes - entry.value.bytes).coerceAtLeast(0L)
+        iter.remove()
+    }
+}
+
+/**
+ * Evicts least-recently-used decoded thumbnails down to [maxBytes].
+ */
+fun trimThumbnailMemoryCacheToBytes(maxBytes: Long) {
+    val target = maxBytes.coerceAtLeast(0L)
+    synchronized(thumbnailCacheLock) {
+        evictThumbnailsLocked(target, protectedKey = null)
+    }
+}
 
 private val cacheRootDir: File by lazy {
     File(DesktopProfileManager.appDataRoot, "cache").apply {
@@ -72,7 +121,10 @@ private val isEvictionScheduled = AtomicBoolean(false)
  * Completely purges decoded image bitmaps from memory on sign-out/account switch.
  */
 fun clearThumbnailMemoryCache() {
-    thumbnailMemoryCache.clear()
+    synchronized(thumbnailCacheLock) {
+        thumbnailMemoryCache.clear()
+        currentThumbnailCacheBytes = 0L
+    }
     failedUrlCache.clear()
     urlHashCache.clear()
     println("[DesktopThumbnailLoader] In-memory thumbnail cache purged.")
@@ -84,11 +136,11 @@ fun clearThumbnailMemoryCache() {
 fun invalidateFailedUrl(url: String?) {
     if (url.isNullOrBlank()) return
     failedUrlCache.remove(url)
-    thumbnailMemoryCache.remove(url)
+    removeCachedThumbnail(url)
     ThumbnailSize.entries.forEach { size ->
         val sizedKey = "${url}_${size.name}"
         failedUrlCache.remove(sizedKey)
-        thumbnailMemoryCache.remove(sizedKey)
+        removeCachedThumbnail(sizedKey)
     }
 }
 
@@ -100,9 +152,14 @@ fun invalidateThumbnailCache(url: String?) {
     invalidateFailedUrl(url)
     ThumbnailSize.entries.forEach { size ->
         val sizedSuffix = "_${url}_${size.name}"
-        synchronized(thumbnailMemoryCache) {
+        synchronized(thumbnailCacheLock) {
             val keysToRemove = thumbnailMemoryCache.keys.filter { it.endsWith(sizedSuffix) }
-            keysToRemove.forEach { thumbnailMemoryCache.remove(it) }
+            keysToRemove.forEach { key ->
+                val removed = thumbnailMemoryCache.remove(key)
+                if (removed != null) {
+                    currentThumbnailCacheBytes = (currentThumbnailCacheBytes - removed.bytes).coerceAtLeast(0L)
+                }
+            }
         }
         failedUrlCache.removeAll { it.endsWith(sizedSuffix) }
         runCatching {
@@ -224,12 +281,12 @@ fun rememberThumbnailBitmap(
 
     // FRAME 1 SYNCHRONOUS RESOLUTION: Check memory, then check disk before rendering
     val initialBitmap = remember(effectiveKey) {
-        thumbnailMemoryCache[effectiveKey] ?: run {
+        getCachedThumbnail(effectiveKey) ?: run {
             val diskHit = loadFromDiskCache(primaryUrl, size) 
                 ?: (if (!fallbackUrl.isNullOrBlank() && fallbackUrl != primaryUrl) loadFromDiskCache(fallbackUrl, size) else null)
             
             if (diskHit != null) {
-                thumbnailMemoryCache[effectiveKey] = diskHit
+                putCachedThumbnail(effectiveKey, diskHit)
                 diskHit
             } else {
                 null
@@ -278,7 +335,7 @@ fun rememberThumbnailBitmap(
         }
 
         if (loaded != null) {
-            thumbnailMemoryCache[effectiveKey] = loaded
+            putCachedThumbnail(effectiveKey, loaded)
             bitmapState = loaded
         }
     }
@@ -291,6 +348,9 @@ private fun markUrlFailed(key: String) {
 }
 
 private fun getDiskCacheFile(url: String, size: ThumbnailSize): File {
+    if (urlHashCache.size > 2000) {
+        urlHashCache.clear()
+    }
     val hash = urlHashCache.computeIfAbsent(url) { raw ->
         val md = MessageDigest.getInstance("MD5")
         val digest = md.digest(raw.toByteArray(Charsets.UTF_8))
@@ -305,8 +365,27 @@ private fun loadFromDiskCache(url: String?, size: ThumbnailSize): ImageBitmap? {
         val file = getDiskCacheFile(url, size)
         if (file.exists() && file.length() > 0) {
             val bytes = file.readBytes()
+            val maxDim = size.maxDimension
             Image.makeFromEncoded(bytes).use { skiaImage ->
-                skiaImage.toComposeImageBitmap()
+                val origW = skiaImage.width
+                val origH = skiaImage.height
+                if (origW > maxDim || origH > maxDim) {
+                    val scale = min(maxDim.toFloat() / origW, maxDim.toFloat() / origH)
+                    val targetW = (origW * scale).toInt().coerceAtLeast(1)
+                    val targetH = (origH * scale).toInt().coerceAtLeast(1)
+                    Surface.makeRasterN32Premul(targetW, targetH).use { surface ->
+                        surface.canvas.drawImageRect(
+                            skiaImage,
+                            Rect.makeWH(origW.toFloat(), origH.toFloat()),
+                            Rect.makeWH(targetW.toFloat(), targetH.toFloat())
+                        )
+                        surface.makeImageSnapshot().use { resized ->
+                            resized.toComposeImageBitmap()
+                        }
+                    }
+                } else {
+                    skiaImage.toComposeImageBitmap()
+                }
             }
         } else {
             null

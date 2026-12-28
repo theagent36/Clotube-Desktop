@@ -269,12 +269,15 @@ object ConnectionSpeedTracker {
  * Never logs OAuth tokens or Drive file IDs.
  */
 object DriveFileNameResolver {
+    private const val MAX_CACHE_ENTRIES = 200
     private val cache = ConcurrentHashMap<String, DriveFileMetadata>()
 
     private val httpClient: OkHttpClient by lazy {
-        OkHttpClient.Builder()
+        LocalStreamServer.sharedHttpClient().newBuilder()
             .connectTimeout(6, TimeUnit.SECONDS)
             .readTimeout(8, TimeUnit.SECONDS)
+            .followRedirects(true)
+            .followSslRedirects(true)
             .retryOnConnectionFailure(true)
             .build()
     }
@@ -322,7 +325,12 @@ object DriveFileNameResolver {
                     videoWidth = width,
                     videoHeight = height,
                     durationMs = durationMs
-                ).also { cache[fileId] = it }
+                ).also {
+                    if (cache.size >= MAX_CACHE_ENTRIES) {
+                        cache.keys.firstOrNull()?.let { cache.remove(it) }
+                    }
+                    cache[fileId] = it
+                }
             }
         } catch (_: Throwable) {
             null
@@ -345,12 +353,15 @@ object ContainerHdrProbe {
     private const val TAIL_PROBE_BYTES = 512L * 1024L
     private const val MAX_READ_BYTES = 512 * 1024
 
+    private const val MAX_CACHE_ENTRIES = 200
     private val cache = ConcurrentHashMap<String, ProbeResult>()
 
     private val httpClient: OkHttpClient by lazy {
-        OkHttpClient.Builder()
+        LocalStreamServer.sharedHttpClient().newBuilder()
             .connectTimeout(6, TimeUnit.SECONDS)
             .readTimeout(8, TimeUnit.SECONDS)
+            .followRedirects(true)
+            .followSslRedirects(true)
             .retryOnConnectionFailure(false)
             .build()
     }
@@ -411,6 +422,9 @@ object ContainerHdrProbe {
         }
 
         if (result.hdrInfo.state != HdrDetectionState.UNKNOWN || result.bitDepth > 0) {
+            if (cache.size >= MAX_CACHE_ENTRIES) {
+                cache.keys.firstOrNull()?.let { cache.remove(it) }
+            }
             cache[cacheKey] = result
         }
         return result

@@ -46,9 +46,15 @@ data class CanonicalArtworkEntry(
  *   can NEVER overwrite official catalog posters or backdrops.
  */
 object DesktopCanonicalImageCache {
-    private const val MAX_MEMORY_ENTRIES = 320
+    private const val MAX_MEMORY_BYTES = 64L * 1024L * 1024L
+    private const val MAX_METADATA_ENTRIES = 1000
+    private const val HERO_MAX_DIMENSION = 1280
+    private const val POSTER_MAX_DIMENSION = 560
 
     private val entries = ConcurrentHashMap<String, CanonicalArtworkEntry>()
+    private val bitmapLock = Any()
+    private val bitmapLru = LinkedHashMap<String, Long>(64, 0.75f, true)
+    private var currentMemoryBytes: Long = 0L
     private val inFlightMutexes = ConcurrentHashMap<String, Mutex>()
 
     fun heroKey(mediaId: String): String = "cw_hero_${mediaId.trim()}"
@@ -69,7 +75,9 @@ object DesktopCanonicalImageCache {
     }
 
     fun getCachedBitmap(canonicalKey: String): ImageBitmap? {
-        return entries[canonicalKey]?.bitmap
+        val bmp = entries[canonicalKey]?.bitmap ?: return null
+        touchBitmap(canonicalKey, bmp)
+        return bmp
     }
 
     internal fun getCachedEntry(canonicalKey: String): CanonicalArtworkEntry? {
@@ -124,7 +132,7 @@ object DesktopCanonicalImageCache {
             return null
         }
 
-        val maxDim = if (canonicalKey.startsWith("cw_hero_")) 1920 else 900
+        val maxDim = if (canonicalKey.startsWith("cw_hero_")) HERO_MAX_DIMENSION else POSTER_MAX_DIMENSION
         val decoded = decodeBytesSafely(runCatching { diskFile.readBytes() }.getOrNull(), maxDim) ?: return null
         val existing = entries[canonicalKey]
         val finalUrl = existing?.sourceUrl?.takeIf { it.isNotBlank() } ?: candidateUrl
@@ -174,6 +182,9 @@ object DesktopCanonicalImageCache {
                 provenance = prov,
                 bitmap = preserveBitmap
             )
+            if (preserveBitmap == null) {
+                removeBitmapTracking(canonicalKey)
+            }
         }
 
         if (!linkedMediaId.isNullOrBlank()) {
@@ -186,6 +197,7 @@ object DesktopCanonicalImageCache {
                     provenance = prov,
                     bitmap = null
                 )
+                removeBitmapTracking(heroK)
             }
         }
     }
@@ -235,7 +247,7 @@ object DesktopCanonicalImageCache {
             }
 
             withContext(Dispatchers.IO) {
-                val maxDim = if (canonicalKey.startsWith("cw_hero_")) 1920 else 900
+                val maxDim = if (canonicalKey.startsWith("cw_hero_")) HERO_MAX_DIMENSION else POSTER_MAX_DIMENSION
                 val diskFile = getDiskCacheFile(canonicalKey)
                 val diskMetaFile = getDiskMetaFile(canonicalKey)
                 val diskProv = readDiskProvenance(diskMetaFile)
@@ -342,7 +354,22 @@ object DesktopCanonicalImageCache {
     }
 
     fun clearMemory() {
+        synchronized(bitmapLock) {
+            bitmapLru.clear()
+            currentMemoryBytes = 0L
+        }
         entries.clear()
+    }
+
+    /**
+     * Evicts least-recently-used decoded bitmaps down to [maxBytes] while preserving
+     * canonical URL and upgrade-only provenance metadata in [entries].
+     */
+    fun trimMemoryToBytes(maxBytes: Long) {
+        val target = maxBytes.coerceAtLeast(0L)
+        synchronized(bitmapLock) {
+            evictToBudgetLocked(target, protectedKey = null)
+        }
     }
 
     fun calculateDiskCacheBytes(): Long {
@@ -356,7 +383,7 @@ object DesktopCanonicalImageCache {
     }
 
     fun clearDiskCache() {
-        entries.clear()
+        clearMemory()
         try {
             val dir = getCacheDir()
             if (dir.exists()) {
@@ -367,14 +394,71 @@ object DesktopCanonicalImageCache {
         }
     }
 
-    private fun putBounded(entry: CanonicalArtworkEntry) {
-        if (entries.size >= MAX_MEMORY_ENTRIES && !entries.containsKey(entry.canonicalKey)) {
-            val evictCandidate = entries.keys.firstOrNull { !it.startsWith("cw_hero_") }
-            if (evictCandidate != null) {
-                entries.remove(evictCandidate)
+    private fun estimateBitmapBytes(bitmap: ImageBitmap): Long {
+        return (bitmap.width.toLong() * bitmap.height.toLong() * 4L).coerceAtLeast(1L)
+    }
+
+    private fun touchBitmap(canonicalKey: String, bitmap: ImageBitmap) {
+        synchronized(bitmapLock) {
+            if (bitmapLru.get(canonicalKey) == null) {
+                if (entries[canonicalKey]?.bitmap !== bitmap) return
+                val bytes = estimateBitmapBytes(bitmap)
+                bitmapLru[canonicalKey] = bytes
+                currentMemoryBytes += bytes
+                evictToBudgetLocked(MAX_MEMORY_BYTES, protectedKey = canonicalKey)
             }
         }
+    }
+
+    private fun removeBitmapTracking(canonicalKey: String) {
+        synchronized(bitmapLock) {
+            val removed = bitmapLru.remove(canonicalKey)
+            if (removed != null) {
+                currentMemoryBytes = (currentMemoryBytes - removed).coerceAtLeast(0L)
+            }
+        }
+    }
+
+    private fun evictToBudgetLocked(maxBytes: Long, protectedKey: String?) {
+        if (currentMemoryBytes <= maxBytes) return
+        val iter = bitmapLru.entries.iterator()
+        while (currentMemoryBytes > maxBytes && iter.hasNext()) {
+            val eldest = iter.next()
+            if (eldest.key == protectedKey) continue
+            val evictedKey = eldest.key
+            val evictedBytes = eldest.value
+            iter.remove()
+            currentMemoryBytes = (currentMemoryBytes - evictedBytes).coerceAtLeast(0L)
+            // Retain URL and provenance metadata so upgrade-only locks remain intact
+            entries.computeIfPresent(evictedKey) { _, existing ->
+                if (existing.bitmap != null) existing.copy(bitmap = null) else existing
+            }
+        }
+    }
+
+    private fun putBounded(entry: CanonicalArtworkEntry) {
         entries[entry.canonicalKey] = entry
+        val bmp = entry.bitmap
+        synchronized(bitmapLock) {
+            val prevBytes = bitmapLru.remove(entry.canonicalKey)
+            if (prevBytes != null) {
+                currentMemoryBytes = (currentMemoryBytes - prevBytes).coerceAtLeast(0L)
+            }
+            if (bmp != null) {
+                val bytes = estimateBitmapBytes(bmp)
+                bitmapLru[entry.canonicalKey] = bytes
+                currentMemoryBytes += bytes
+                evictToBudgetLocked(MAX_MEMORY_BYTES, protectedKey = entry.canonicalKey)
+            }
+        }
+        if (entries.size > MAX_METADATA_ENTRIES) {
+            val dropCandidate = entries.entries.firstOrNull { (k, v) ->
+                v.bitmap == null && !k.startsWith("cw_hero_")
+            }?.key
+            if (dropCandidate != null) {
+                entries.remove(dropCandidate)
+            }
+        }
     }
 
     private fun getCacheDir(): File {

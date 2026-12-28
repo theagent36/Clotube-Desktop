@@ -197,6 +197,7 @@ class WglOffscreenContext private constructor(
             glApi.opengl32.glViewport(0, 0, width, height)
 
             val byteSize = width.toLong() * height.toLong() * 4L
+            var pboActive = false
             if (isUsingPbo && glApi.pboAvailable) {
                 Memory(8L).use { pboMem ->
                     pboMem.setInt(0L, 0)
@@ -213,13 +214,15 @@ class WglOffscreenContext private constructor(
                         )
                     }
                     glApi.glBindBuffer!!.invokeVoid(arrayOf<Any>(GL_PIXEL_PACK_BUFFER, 0))
+                    pboActive = true
                 } else {
                     deletePbos()
                 }
             }
 
+            // Defer allocating the synchronous readback buffer when PBO DMA is active (~33 MB saved at 4K)
             readFallbackMem?.close()
-            readFallbackMem = Memory(byteSize)
+            readFallbackMem = if (pboActive) null else Memory(byteSize)
             targetWidth = width
             targetHeight = height
             pboIndex = 0
@@ -254,8 +257,9 @@ class WglOffscreenContext private constructor(
             val readIdx = 1 - pboIndex
 
             if (!pboPrimed) {
-                // Frame 0: return immediately via synchronous read AND prime PBO[writeIdx] for pipelining
-                val syncOk = readSyncLocked(width, height, dst, byteCount)
+                // Frame 0: return immediately via synchronous read AND prime PBO[writeIdx] for pipelining,
+                // releasing the temporary sync buffer immediately so PBO mode keeps zero extra 4K staging RAM.
+                val syncOk = readSyncLocked(width, height, dst, byteCount, retainBuffer = false)
                 bindPboArgs[1] = pboIds[writeIdx]
                 glApi.glBindBuffer!!.invokeVoid(bindPboArgs)
                 glApi.opengl32.glReadPixels(0, 0, width, height, GL_BGRA, GL_UNSIGNED_BYTE, Pointer.NULL)
@@ -306,14 +310,40 @@ class WglOffscreenContext private constructor(
         return readSyncLocked(width, height, dst, byteCount)
     }
 
-    private fun readSyncLocked(width: Int, height: Int, dst: ByteArray, byteCount: Int): Boolean {
-        val mem = readFallbackMem?.takeIf { it.size() >= byteCount.toLong() } ?: return false
+    private fun readSyncLocked(
+        width: Int,
+        height: Int,
+        dst: ByteArray,
+        byteCount: Int,
+        retainBuffer: Boolean = true
+    ): Boolean {
+        val neededSize = byteCount.toLong()
+        val existing = readFallbackMem
+        val reusable = existing != null && existing.size() >= neededSize
+        val mem = if (reusable) {
+            existing!!
+        } else {
+            if (retainBuffer) {
+                try { existing?.close() } catch (_: Throwable) {}
+            }
+            try {
+                Memory(neededSize).also {
+                    if (retainBuffer) readFallbackMem = it
+                }
+            } catch (_: Throwable) {
+                return false
+            }
+        }
         return try {
             glApi.opengl32.glReadPixels(0, 0, width, height, GL_BGRA, GL_UNSIGNED_BYTE, mem)
             mem.read(0L, dst, 0, byteCount)
             true
         } catch (_: Throwable) {
             false
+        } finally {
+            if (!retainBuffer && !reusable) {
+                try { mem.close() } catch (_: Throwable) {}
+            }
         }
     }
 

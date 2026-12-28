@@ -37,7 +37,9 @@ object AppLifecycleManager {
         window.addWindowStateListener(object : WindowStateListener {
             override fun windowStateChanged(e: WindowEvent?) {
                 val state = e?.newState ?: 0
-                isWindowMinimized = (state and Frame.ICONIFIED) != 0
+                val minimized = (state and Frame.ICONIFIED) != 0
+                isWindowMinimized = minimized
+                MemoryTrimManager.onWindowMinimizedChanged(minimized)
             }
         })
     }

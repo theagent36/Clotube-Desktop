@@ -9,6 +9,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asComposeImageBitmap
 import com.clotube.desktop.data.DesktopAppSettings
+import com.clotube.desktop.lifecycle.MemoryTrimManager
 import com.sun.jna.NativeLibrary
 import com.sun.jna.Pointer
 import com.sun.jna.PointerType
@@ -590,6 +591,7 @@ class DirectMemoryVideoPlayer(
             audioSlaveUrl = audioStreamUrl
         )
         mediaPlayer.media().play(mediaUrl, *options)
+        MemoryTrimManager.onPlayerCreated(this)
     }
 
     private fun buildMediaOptions(
@@ -1047,15 +1049,22 @@ class DirectMemoryVideoPlayer(
                 } catch (_: Throwable) {}
             }
 
+            val oldBmpA: Bitmap?
+            val oldBmpB: Bitmap?
             synchronized(frameLock) {
                 currentFrame = null
                 composeBitmapA = null
                 composeBitmapB = null
+                oldBmpA = skiaBitmapA
+                oldBmpB = skiaBitmapB
                 skiaBitmapA = null
                 skiaBitmapB = null
                 pixelBufferA = null
                 pixelBufferB = null
             }
+            try { oldBmpA?.close() } catch (_: Throwable) {}
+            try { oldBmpB?.close() } catch (_: Throwable) {}
+            MemoryTrimManager.onPlayerReleased(this)
         }, "Clotube-VLC-Release").apply {
             isDaemon = true
             start()

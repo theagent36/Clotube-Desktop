@@ -9,6 +9,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asComposeImageBitmap
 import com.clotube.desktop.data.DesktopAppSettings
+import com.clotube.desktop.lifecycle.MemoryTrimManager
 import com.clotube.desktop.ui.components.SubtitleCue
 import com.sun.jna.Memory
 import com.sun.jna.Native
@@ -350,9 +351,10 @@ class LibMpvVideoPlayer(
         val ctx = lib.mpv_create()
             ?: throw IllegalStateException("mpv_create() returned null")
         mpvCtx = ctx
+        MemoryTrimManager.onPlayerCreated(this)
 
         try {
-            val safeBackBufferMb = config.backBufferMb.coerceIn(32, 512)
+            val safeBackBufferMb = config.backBufferMb.coerceIn(32, 256)
             val hwdec = if (settings.hardwareAcceleration) "d3d11va-copy" else "no"
             val initialScale = currentSubtitleScalePercent / 100.0
             val initialSpeed = playbackSpeed.toDouble()
@@ -374,7 +376,7 @@ class LibMpvVideoPlayer(
             setOption(ctx, "cache", "yes")
             setOption(ctx, "cache-on-disk", "no")
             setOption(ctx, "demuxer-max-back-bytes", "${safeBackBufferMb}MiB")
-            setOption(ctx, "demuxer-max-bytes", "96MiB")
+            setOption(ctx, "demuxer-max-bytes", "48MiB")
             setOption(ctx, "stream-lavf-o", "reconnect=1,reconnect_streamed=1,reconnect_delay_max=5")
             setOption(ctx, "audio-pitch-correction", "yes")
             setOption(ctx, "sub-scale", formatDouble(initialScale))
@@ -510,6 +512,7 @@ class LibMpvVideoPlayer(
             try { oldBmpA?.close() } catch (_: Throwable) {}
             try { oldBmpB?.close() } catch (_: Throwable) {}
             closeNativeMemories()
+            MemoryTrimManager.onPlayerReleased(this)
         }
 
         if (blockBrieflyOnCaller) {

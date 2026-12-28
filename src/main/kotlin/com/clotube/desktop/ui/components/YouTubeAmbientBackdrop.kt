@@ -23,9 +23,9 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.Paint as ComposePaint
+import androidx.compose.ui.graphics.asComposeImageBitmap
 import androidx.compose.ui.graphics.asSkiaBitmap
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.graphics.toComposeImageBitmap
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
@@ -73,19 +73,27 @@ private const val PIXEL_COUNT = SAMPLE_W * SAMPLE_H
 private const val BLUR_W = 160
 private const val BLUR_H = 110
 private const val FRAME_SAMPLE_INTERVAL_MS = 400L
-private const val EMA_TICK_MS = 42L
-private const val EMA_STEP_ALPHA = 0.045f
+private const val EMA_TICK_MS = 66L
+private const val EMA_STEP_ALPHA = 0.07f
 private const val NOISE_DEADBAND = 0.015f
 
 private val SampleDstRect = SkiaRect.makeWH(SAMPLE_W.toFloat(), SAMPLE_H.toFloat())
 private val FullBlurRect = SkiaRect.makeWH(BLUR_W.toFloat(), BLUR_H.toFloat())
 private val EmaPixelInfo = ImageInfo(SAMPLE_W, SAMPLE_H, ColorType.BGRA_8888, ColorAlphaType.PREMUL)
+private val BlurPixelInfo = ImageInfo(BLUR_W, BLUR_H, ColorType.BGRA_8888, ColorAlphaType.PREMUL)
 
 private class MonotonicEmaAmbientResources {
     val sampleSurface: Surface = Surface.makeRasterN32Premul(SAMPLE_W, SAMPLE_H)
     val blurSurface: Surface = Surface.makeRasterN32Premul(BLUR_W, BLUR_H)
     val sampleReadBitmap: Bitmap = Bitmap().apply { allocPixels(EmaPixelInfo) }
     val emaBitmap: Bitmap = Bitmap().apply { allocPixels(EmaPixelInfo) }
+    // Double-buffered output bitmaps eliminate per-tick Image/ImageBitmap snapshot allocations.
+    // Intentionally left for Skiko Cleaner on dispose so 380ms overlay fade-out never draws a closed bitmap.
+    private val blurBitmapA: Bitmap = Bitmap().apply { allocPixels(BlurPixelInfo) }
+    private val blurBitmapB: Bitmap = Bitmap().apply { allocPixels(BlurPixelInfo) }
+    private val composeBlurA: ImageBitmap = blurBitmapA.asComposeImageBitmap()
+    private val composeBlurB: ImageBitmap = blurBitmapB.asComposeImageBitmap()
+    private var useBlurA: Boolean = true
     val emaBytes: ByteArray = ByteArray(PIXEL_COUNT * 4)
     val targetRgb: FloatArray = FloatArray(PIXEL_COUNT * 3)
     val emaStage1: FloatArray = FloatArray(PIXEL_COUNT * 3)
@@ -94,6 +102,18 @@ private class MonotonicEmaAmbientResources {
     val blurPaint: SkiaPaint = SkiaPaint().apply {
         isAntiAlias = true
         imageFilter = ImageFilter.makeBlur(28f, 28f, FilterTileMode.CLAMP)
+    }
+
+    fun readNextBlurFrame(surface: Surface): ImageBitmap? {
+        val targetBmp = if (useBlurA) blurBitmapA else blurBitmapB
+        val targetCompose = if (useBlurA) composeBlurA else composeBlurB
+        return if (surface.readPixels(targetBmp, 0, 0)) {
+            targetBmp.notifyPixelsChanged()
+            useBlurA = !useBlurA
+            targetCompose
+        } else {
+            null
+        }
     }
 
     fun close() {
@@ -282,8 +302,8 @@ fun LiveVideoAmbientProducer(
                         )
                     }
 
-                    LiveAmbientBackdropState.currentBitmap = blurSurface.makeImageSnapshot().use { snapshot ->
-                        snapshot.toComposeImageBitmap()
+                    resources.readNextBlurFrame(blurSurface)?.let { frameBmp ->
+                        LiveAmbientBackdropState.currentBitmap = frameBmp
                     }
                 } catch (_: Throwable) {
                 }

@@ -25,7 +25,7 @@ object DesktopUpdateManager {
         "https://api.github.com/repos/theagent36/Clotube-Desktop/releases/latest"
 
     // Fallback version used only when running via `.\gradlew.bat run` (where jpackage.app-version is null)
-    private const val DEV_FALLBACK_VERSION = "2.4.0"
+    private const val DEV_FALLBACK_VERSION = "2.4.2"
 
     private const val MAX_DOWNLOAD_ATTEMPTS = 5
     private const val CONNECT_TIMEOUT_SEC = 30L
@@ -72,24 +72,25 @@ object DesktopUpdateManager {
     }
 
     private fun getEmbeddedLatestRelease(version: String): CachedReleaseNoteEntry {
-        val targetVersion = if (version.isBlank() || version in listOf("2.0.9", "2.1.1", "2.1.2", "2.1.3", "2.1.4", "2.1.5", "2.1.6", "2.1.7", "2.1.8", "2.2.0", "2.2.1", "2.2.2", "2.2.3", "2.3.0", "2.3.1", "2.4.0")) "2.4.0" else version
-        val title = if (targetVersion == "2.4.0") {
-            "libmpv Preview, GPU HDR10, Liquid Glass & Watch History V3"
+        val targetVersion = if (version.isBlank() || version in listOf("2.0.9", "2.1.1", "2.1.2", "2.1.3", "2.1.4", "2.1.5", "2.1.6", "2.1.7", "2.1.8", "2.2.0", "2.2.1", "2.2.2", "2.2.3", "2.3.0", "2.3.1", "2.4.0", "2.4.1", "2.4.2")) "2.4.2" else version
+        val title = if (targetVersion == "2.4.2") {
+            "Memory Bug Fixes & Installer Stability"
         } else {
             "What's New in Clotube v$targetVersion"
         }
 
         val body = """
-### Highlights
-- **New `libmpv` Playback Engine (Preview):** Selectable Video Engine toggle under **Settings → Playback Engine** with GPU HDR10 tone-mapping (`bt.2390`), fast in-RAM rewinds, and automatic fallback to LibVLC.
-- **Unified Player Menu & Playback Stats:** Consolidated player gear menu, hover-reveal volume control, and frosted live playback stats panel.
-- **Liquid Glass Motion System:** App-wide smooth droplet morph transitions, spring animations, and ambient glass styling.
-- **Watch History V3 (`lww_v3`):** Single gzipped conflict-free cloud ledger with automatic lossless migration from V2.
+### Fixes & Memory Improvements
+- **Lower Idle & Playback RAM Usage:** Fixed memory bugs causing high idle usage (~500–600 MB), large playback spikes (up to ~1.8 GB), and memory staying elevated after closing a movie.
+- **Byte-Budgeted Image Caches:** Replaced entry-counted image caches with byte-budgeted LRU caches and optimized poster/hero decode caps while preserving artwork provenance locks.
+- **LibVLC & `libmpv` Memory Cleanup:** Explicitly closes native Skia frame bitmaps on LibVLC release, skips eager WGL fallback buffer allocation when PBOs are active, and right-sizes `libmpv` demuxer buffers.
+- **Faster Heap Return & Lower Churn:** Tuned G1GC heap shrinking, added safe post-playback/minimize trimming, shared one `OkHttpClient` pool, and double-buffered the ambient backdrop texture.
+- **MSI Installer Stability:** Disabled the Minimize button on MSI setup dialogs to help prevent the Windows Installer minimize/restore off-screen clipping bug.
         """.trimIndent()
 
         return CachedReleaseNoteEntry(
             version = targetVersion,
-            tagName = if (targetVersion == "2.4.0") "v2.4.0" else "v$targetVersion",
+            tagName = if (targetVersion == "2.4.2") "v2.4.2" else "v$targetVersion",
             title = title,
             body = body
         )
