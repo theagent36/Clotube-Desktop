@@ -1137,7 +1137,7 @@ private fun SearchFilterAndSortHeader(
                                 }
 
                                 HorizontalDivider(
-                                    color = ClotubeStudioTokens.HairlineDivider,
+                                    color = Color(0x18FFFFFF),
                                     thickness = 1.dp
                                 )
 

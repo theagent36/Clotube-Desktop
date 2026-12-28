@@ -18,9 +18,11 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Window
 import androidx.compose.ui.window.WindowPlacement
+import androidx.compose.ui.window.WindowPosition
 import androidx.compose.ui.window.application
 import androidx.compose.ui.window.rememberWindowState
 import com.clotube.desktop.auth.DesktopAuthManager
@@ -29,8 +31,12 @@ import com.clotube.desktop.data.DesktopWatchHistoryManager
 import com.clotube.desktop.data.DesktopWatchHistorySync
 import com.clotube.desktop.lifecycle.AppLifecycleManager
 import com.clotube.desktop.media.LocalStreamServer
+import com.clotube.desktop.media.WatchPartyHostManager
+import com.clotube.desktop.ui.components.DesktopMoviePipOverlay
 import com.clotube.desktop.ui.components.DesktopReleaseNotesOverlay
 import com.clotube.desktop.ui.components.DesktopUpdateOverlay
+import com.clotube.desktop.ui.components.GlobalPipWindowManager
+import com.clotube.desktop.ui.components.PipResizeCorner
 import com.clotube.desktop.ui.screens.DesktopBootScreen
 import com.clotube.desktop.ui.state.HeroSlotStateMachine
 import com.clotube.desktop.update.DesktopUpdateManager
@@ -313,6 +319,7 @@ fun main() {
     Runtime.getRuntime().addShutdownHook(Thread({
         try {
             DesktopWatchHistorySync.flushBlockingOnWindowClose(isProcessExit = true)
+            WatchPartyHostManager.stopHostSession("host_closed")
             LocalStreamServer.stop()
         } catch (_: Throwable) {}
     }, "Clotube-ShutdownHook"))
@@ -408,6 +415,12 @@ fun main() {
                     try {
                         val flushFuture = exitExecutor.submit {
                             try {
+                                GlobalPipWindowManager.clear()
+                            } catch (_: Throwable) {}
+                            try {
+                                WatchPartyHostManager.stopHostSession("host_closed")
+                            } catch (_: Throwable) {}
+                            try {
                                 LocalStreamServer.stop()
                             } catch (_: Throwable) {}
                             try {
@@ -450,6 +463,19 @@ fun main() {
                 awtWindowRef = window
                 AppLifecycleManager.attachToWindow(window)
                 applyWin32ImmersiveDarkMode(window)
+                GlobalPipWindowManager.requestRestoreMainWindow = {
+                    SwingUtilities.invokeLater {
+                        try {
+                            val frame = awtWindowRef as? java.awt.Frame
+                            if (frame != null) {
+                                frame.extendedState = frame.extendedState and java.awt.Frame.ICONIFIED.inv()
+                            }
+                            awtWindowRef?.isVisible = true
+                            awtWindowRef?.toFront()
+                            awtWindowRef?.requestFocus()
+                        } catch (_: Throwable) {}
+                    }
+                }
             }
 
             LaunchedEffect(Unit) {
@@ -569,6 +595,108 @@ fun main() {
 
                 DesktopUpdateOverlay()
                 DesktopReleaseNotesOverlay()
+            }
+        }
+
+        // Global Always-On-Top Floating Miniplayer Window (only when manually entered & enabled in Settings)
+        val globalPipSession = GlobalPipWindowManager.activeSession
+        if (GlobalPipWindowManager.isGlobalWindowShowing && globalPipSession != null) {
+            GlobalPipWindowManager.ensureDefaultPosition()
+            val initWidthDp = GlobalPipWindowManager.windowWidthDp
+            val initHeightDp = initWidthDp / GlobalPipWindowManager.ASPECT_RATIO
+            val initX = GlobalPipWindowManager.windowX ?: 100
+            val initY = GlobalPipWindowManager.windowY ?: 100
+            val pipWindowState = rememberWindowState(
+                position = WindowPosition.Absolute(initX.dp, initY.dp),
+                size = DpSize(initWidthDp.dp, initHeightDp.dp)
+            )
+            var resizeStartAnchor by remember {
+                mutableStateOf<Pair<PipResizeCorner, java.awt.Rectangle>?>(null)
+            }
+
+            Window(
+                onCloseRequest = { GlobalPipWindowManager.triggerClose() },
+                state = pipWindowState,
+                title = "Clotube Miniplayer",
+                icon = painterResource("ic_clotube.png"),
+                undecorated = true,
+                transparent = false,
+                resizable = false,
+                alwaysOnTop = true
+            ) {
+                LaunchedEffect(window) {
+                    try {
+                        window.type = java.awt.Window.Type.UTILITY
+                        window.isAlwaysOnTop = true
+                    } catch (_: Throwable) {}
+                    GlobalPipWindowManager.applyNativeRoundedCorners(window)
+                }
+                LaunchedEffect(pipWindowState.size) {
+                    GlobalPipWindowManager.applyNativeRoundedCorners(window)
+                }
+
+                val curW = pipWindowState.size.width
+                val curH = pipWindowState.size.height
+
+                DesktopMoviePipOverlay(
+                    session = globalPipSession,
+                    pipWidth = curW,
+                    pipHeight = curH,
+                    useScreenSpaceDrag = true,
+                    onExpand = { GlobalPipWindowManager.triggerExpand() },
+                    onClose = { GlobalPipWindowManager.triggerClose() },
+                    onDragDelta = { delta ->
+                        val curPos = pipWindowState.position
+                        val curX = (curPos.x.value).toInt()
+                        val curY = (curPos.y.value).toInt()
+                        val nextX = curX + delta.x.toInt()
+                        val nextY = curY + delta.y.toInt()
+                        pipWindowState.position = WindowPosition.Absolute(nextX.dp, nextY.dp)
+                        GlobalPipWindowManager.setWindowPosition(nextX, nextY)
+                    },
+                    onResizeStart = { corner ->
+                        val x = pipWindowState.position.x.value.toInt()
+                        val y = pipWindowState.position.y.value.toInt()
+                        val w = pipWindowState.size.width.value.toInt()
+                        val h = pipWindowState.size.height.value.toInt()
+                        resizeStartAnchor = corner to java.awt.Rectangle(x, y, w, h)
+                    },
+                    onResizeBy = { corner, totalDelta ->
+                        val anchor = resizeStartAnchor ?: return@DesktopMoviePipOverlay
+                        if (anchor.first != corner) return@DesktopMoviePipOverlay
+                        val r = anchor.second
+                        val right = r.x + r.width
+                        val bottom = r.y + r.height
+                        val dx = totalDelta.x
+                        val dy = totalDelta.y
+                        val rawW: Float
+                        val rawH: Float
+                        when (corner) {
+                            PipResizeCorner.BOTTOM_END -> { rawW = r.width + dx; rawH = r.height + dy }
+                            PipResizeCorner.TOP_END -> { rawW = r.width + dx; rawH = r.height - dy }
+                            PipResizeCorner.BOTTOM_START -> { rawW = r.width - dx; rawH = r.height + dy }
+                            PipResizeCorner.TOP_START -> { rawW = r.width - dx; rawH = r.height - dy }
+                        }
+                        val dw = rawW - r.width
+                        val dhAsW = (rawH * GlobalPipWindowManager.ASPECT_RATIO) - r.width
+                        val desiredW = if (kotlin.math.abs(dw) >= kotlin.math.abs(dhAsW)) rawW else rawH * GlobalPipWindowManager.ASPECT_RATIO
+                        val newW = desiredW.coerceIn(GlobalPipWindowManager.MIN_WIDTH_DP, GlobalPipWindowManager.MAX_WIDTH_DP)
+                        val newH = newW / GlobalPipWindowManager.ASPECT_RATIO
+                        val newX = when (corner) {
+                            PipResizeCorner.BOTTOM_END, PipResizeCorner.TOP_END -> r.x
+                            PipResizeCorner.BOTTOM_START, PipResizeCorner.TOP_START -> (right - newW).toInt()
+                        }
+                        val newY = when (corner) {
+                            PipResizeCorner.BOTTOM_END, PipResizeCorner.BOTTOM_START -> r.y
+                            PipResizeCorner.TOP_END, PipResizeCorner.TOP_START -> (bottom - newH).toInt()
+                        }
+                        pipWindowState.size = DpSize(newW.dp, newH.dp)
+                        pipWindowState.position = WindowPosition.Absolute(newX.dp, newY.dp)
+                        GlobalPipWindowManager.setWindowBounds(newX, newY, newW)
+                    },
+                    onResizeEnd = { resizeStartAnchor = null },
+                    modifier = Modifier.fillMaxSize()
+                )
             }
         }
     }

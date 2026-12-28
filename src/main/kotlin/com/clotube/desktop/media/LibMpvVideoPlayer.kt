@@ -591,7 +591,16 @@ class LibMpvVideoPlayer(
                 MpvConst.MPV_EVENT_FILE_LOADED -> handleFileLoaded(ctx)
                 MpvConst.MPV_EVENT_END_FILE -> handleEndFile(event.data)
                 MpvConst.MPV_EVENT_SEEK -> {
-                    isBuffering = true
+                    val elapsedSinceTrackSwitch = if (lastTrackSwitchEpochMs > 0L) {
+                        System.currentTimeMillis() - lastTrackSwitchEpochMs
+                    } else {
+                        Long.MAX_VALUE
+                    }
+                    isBuffering = shouldShowBufferingOnMpvSeek(
+                        pendingSeekTargetMs = pendingSeekTargetMs,
+                        elapsedSinceTrackSwitchMs = elapsedSinceTrackSwitch,
+                        pausedForCache = pausedForCacheFlag
+                    )
                     isSeekInFlight = true
                 }
                 MpvConst.MPV_EVENT_PLAYBACK_RESTART -> {
@@ -2151,4 +2160,20 @@ class LibMpvVideoPlayer(
     }
 
     private fun formatError(code: Int): String = lib.mpv_error_string(code) ?: "code=$code"
+}
+
+internal const val MPV_TRACK_SWITCH_SPINNER_SUPPRESS_MS = 2_500L
+
+internal fun shouldShowBufferingOnMpvSeek(
+    pendingSeekTargetMs: Long,
+    elapsedSinceTrackSwitchMs: Long,
+    pausedForCache: Boolean
+): Boolean {
+    if (pausedForCache) return true
+    // Explicit user/resume seek (seekToTime/seekToFraction) keeps the normal buffering spinner.
+    if (pendingSeekTargetMs >= 0L) return true
+    // Internal libmpv resync seek triggered by aid/sid track switching stays silent unless
+    // paused-for-cache genuinely fires on a network stall.
+    if (elapsedSinceTrackSwitchMs in 0L..MPV_TRACK_SWITCH_SPINNER_SUPPRESS_MS) return false
+    return true
 }

@@ -7,6 +7,8 @@ import com.clotube.desktop.ui.components.WatchPartyViewerNotification
 import com.clotube.desktop.ui.components.computeContrastRatio
 import com.clotube.desktop.ui.components.computeRelativeLuminance
 import com.clotube.desktop.ui.components.computeRenderedVideoRect
+import com.clotube.desktop.ui.components.formatWatchPartyActionLabel
+import com.clotube.desktop.ui.components.formatWatchPartyActionTime
 import com.clotube.desktop.ui.components.pickBestContrastTextColor
 import com.clotube.desktop.ui.components.shouldUseDarkText
 import com.clotube.desktop.ui.theme.ClotubeStudioTokens
@@ -70,6 +72,85 @@ class WatchPartyViewerNotificationTest {
     fun notificationDisplayTextMatchesJoinAndLeaveFormat() {
         assertEquals("Alice joined", WatchPartyViewerNotification(1L, "Alice", isJoin = true).displayText)
         assertEquals("Alice left", WatchPartyViewerNotification(2L, "Alice", isJoin = false).displayText)
+        assertEquals("Alice paused", WatchPartyViewerNotification(3L, "Alice", actionText = "paused").displayText)
+        assertEquals("Alice played", WatchPartyViewerNotification(4L, "Alice", actionText = "played").displayText)
+        assertEquals(
+            "Alice seeked to 02:05",
+            WatchPartyViewerNotification(5L, "Alice", actionText = formatWatchPartyActionLabel("SEEK", 125_000L)!!).displayText
+        )
+        assertEquals("1:02:05", formatWatchPartyActionTime(3_725_000L))
+        assertEquals(null, formatWatchPartyActionLabel("VOLUME", 50L))
+        assertEquals(null, formatWatchPartyActionLabel("SUBTITLE", 1L))
+        assertEquals(null, formatWatchPartyActionLabel("AUDIO", 2L))
+    }
+
+    @Test
+    fun hostAndGuestPlayPauseSeekEmitAuthoritativeActionNotificationsWithoutDuplicates() {
+        val hostActions = CopyOnWriteArrayList<String>()
+        val guest1Actions = CopyOnWriteArrayList<String>()
+        val guest2Actions = CopyOnWriteArrayList<String>()
+        val hostLatch = CountDownLatch(3) // host pause, guest1 seek, guest2 play
+        val g1Latch = CountDownLatch(3)
+        val g2Latch = CountDownLatch(3)
+
+        val host = WatchPartySyncController(
+            listener = object : WatchPartySyncController.Listener {
+                override fun onViewerAction(viewerName: String, action: String, posMs: Long, peerId: String) {
+                    hostActions.add("$viewerName:$action:$posMs")
+                    hostLatch.countDown()
+                }
+            },
+            stateProvider = { WatchPartySyncController.PlaybackSnapshot(posMs = 30_000L, isPlaying = true, isFrameReady = true) }
+        )
+        val g1 = WatchPartySyncController(
+            listener = object : WatchPartySyncController.Listener {
+                override fun onViewerAction(viewerName: String, action: String, posMs: Long, peerId: String) {
+                    guest1Actions.add("$viewerName:$action:$posMs")
+                    g1Latch.countDown()
+                }
+            },
+            stateProvider = { WatchPartySyncController.PlaybackSnapshot(posMs = 30_000L, isPlaying = true, isFrameReady = true) }
+        )
+        val g2 = WatchPartySyncController(
+            listener = object : WatchPartySyncController.Listener {
+                override fun onViewerAction(viewerName: String, action: String, posMs: Long, peerId: String) {
+                    guest2Actions.add("$viewerName:$action:$posMs")
+                    g2Latch.countDown()
+                }
+            },
+            stateProvider = { WatchPartySyncController.PlaybackSnapshot(posMs = 30_000L, isPlaying = true, isFrameReady = true) }
+        )
+
+        val endpoint = host.startHost("127.0.0.1", "tok-actions-test", hostViewerName = "Angshu")
+        assertNotNull(endpoint)
+        try {
+            assertTrue(g1.connectGuest("127.0.0.1", endpoint.port, "tok-actions-test", viewerName = "Riya"))
+            assertTrue(g2.connectGuest("127.0.0.1", endpoint.port, "tok-actions-test", viewerName = "Dev"))
+            Thread.sleep(150L)
+
+            host.sendLocalPlayState(isPlaying = false, posMs = 45_000L)
+            g1.sendSeek(posMs = 120_000L, isFinal = true)
+            g2.sendLocalPlayState(isPlaying = true, posMs = 120_000L)
+
+            assertTrue(hostLatch.await(3, TimeUnit.SECONDS))
+            assertTrue(g1Latch.await(3, TimeUnit.SECONDS))
+            assertTrue(g2Latch.await(3, TimeUnit.SECONDS))
+
+            val expectedHost = "Angshu:PAUSE:45000"
+            val expectedSeek = "Riya:SEEK:120000"
+            // Uses the newly anchored seek target (120000), never the stale pre-seek 30000.
+            val expectedPlay = "Dev:PLAY:120000"
+            assertEquals(setOf(expectedHost, expectedSeek, expectedPlay), hostActions.toSet())
+            assertEquals(setOf(expectedHost, expectedSeek, expectedPlay), guest1Actions.toSet())
+            assertEquals(setOf(expectedHost, expectedSeek, expectedPlay), guest2Actions.toSet())
+            assertEquals(3, hostActions.size)
+            assertEquals(3, guest1Actions.size)
+            assertEquals(3, guest2Actions.size)
+        } finally {
+            g1.stop(broadcastEnd = false)
+            g2.stop(broadcastEnd = false)
+            host.stop(broadcastEnd = false)
+        }
     }
 
     @Test

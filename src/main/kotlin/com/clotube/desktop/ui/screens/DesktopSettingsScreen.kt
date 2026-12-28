@@ -627,6 +627,19 @@ fun DesktopSettingsScreen(
                             )
                             HorizontalDivider(color = ClotubeStudioTokens.HairlineDivider, modifier = Modifier.padding(vertical = 12.dp))
                             SettingsToggleRow(
+                                title = "Global Always-On-Top Miniplayer",
+                                subtitle = "When you click the miniplayer button, keep the video floating above other windows even while Clotube is minimized.",
+                                checked = settings.globalMiniplayerEnabled,
+                                onCheckedChange = {
+                                    DesktopAppSettings.update { copy(globalMiniplayerEnabled = it) }
+                                    showToast(
+                                        if (it) "Global miniplayer enabled"
+                                        else "Global miniplayer disabled (in-app only)"
+                                    )
+                                }
+                            )
+                            HorizontalDivider(color = ClotubeStudioTokens.HairlineDivider, modifier = Modifier.padding(vertical = 12.dp))
+                            SettingsToggleRow(
                                 title = "Battery Saver (Cap at 60 FPS)",
                                 subtitle = "Restrict Compose UI frame pacing to 60 FPS on high refresh displays (120Hz-165Hz+).",
                                 checked = settings.batterySaver60Fps,

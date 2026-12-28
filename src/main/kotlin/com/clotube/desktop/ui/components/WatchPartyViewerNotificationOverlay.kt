@@ -57,10 +57,17 @@ import kotlin.math.pow
 data class WatchPartyViewerNotification(
     val id: Long,
     val viewerName: String,
-    val isJoin: Boolean
+    val isJoin: Boolean = true,
+    val actionText: String = ""
 ) {
     val displayText: String
-        get() = if (isJoin) "$viewerName joined" else "$viewerName left"
+        get() = if (actionText.isNotBlank()) {
+            "$viewerName $actionText"
+        } else if (isJoin) {
+            "$viewerName joined"
+        } else {
+            "$viewerName left"
+        }
 }
 
 internal sealed interface KillfeedAction {
@@ -267,6 +274,19 @@ class WatchPartyViewerNotificationState {
         wakeSignal.trySend(Unit)
     }
 
+    fun enqueueAction(viewerName: String, action: String, posMs: Long = -1L) {
+        val cleanName = WatchPartySyncController.sanitizeViewerName(viewerName)
+        val label = formatWatchPartyActionLabel(action, posMs) ?: return
+        scheduler.enqueue(
+            WatchPartyViewerNotification(
+                id = nextId++,
+                viewerName = cleanName,
+                actionText = label
+            )
+        )
+        wakeSignal.trySend(Unit)
+    }
+
     fun clear() {
         scheduler.clear()
         activeEntries.clear()
@@ -288,6 +308,27 @@ class WatchPartyViewerNotificationState {
         const val REMOVE_AFTER_EXIT_MS = 340L
         const val LUMINANCE_RESAMPLE_INTERVAL_MS = 250L
         const val ROW_GAP_DP = 6f
+    }
+}
+
+internal fun formatWatchPartyActionLabel(action: String, posMs: Long = -1L): String? {
+    return when (action.trim().uppercase()) {
+        "PLAY" -> "played"
+        "PAUSE" -> "paused"
+        "SEEK" -> if (posMs >= 0L) "seeked to ${formatWatchPartyActionTime(posMs)}" else "seeked"
+        else -> null
+    }
+}
+
+internal fun formatWatchPartyActionTime(posMs: Long): String {
+    val totalSeconds = (posMs / 1000L).coerceAtLeast(0L)
+    val hours = totalSeconds / 3600L
+    val minutes = (totalSeconds % 3600L) / 60L
+    val seconds = totalSeconds % 60L
+    return if (hours > 0L) {
+        String.format(java.util.Locale.US, "%d:%02d:%02d", hours, minutes, seconds)
+    } else {
+        String.format(java.util.Locale.US, "%02d:%02d", minutes, seconds)
     }
 }
 

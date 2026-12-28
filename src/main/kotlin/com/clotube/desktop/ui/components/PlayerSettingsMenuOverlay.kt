@@ -48,8 +48,10 @@ import androidx.compose.material.icons.filled.ClosedCaption
 import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Groups
+import androidx.compose.material.icons.rounded.Remove
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Speed
+import com.clotube.desktop.data.DesktopAppSettings
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -97,7 +99,7 @@ enum class PlayerSettingsPage {
 }
 
 private val MenuDividerColor = Color(0x14FFFFFF)
-private val LiquidGlassBaseFill = Color(0xEC0C1019)
+private val LiquidGlassBaseFill = Color(0xFA101522)
 private val LiquidGlassHaloDark = Color(0x66000000)
 private val LiquidGlassHaloSoft = Color(0x33000000)
 
@@ -360,9 +362,9 @@ fun PlayerSettingsMenuOverlay(
                     drawRect(
                         brush = Brush.linearGradient(
                             colors = listOf(
-                                Color.White.copy(alpha = (0.10f + 0.09f * motionSheen) * safeShellAlpha),
-                                Color.White.copy(alpha = 0.02f * safeShellAlpha),
-                                ClotubeStudioTokens.CinemaCobalt.copy(alpha = (0.06f + 0.08f * motionSheen) * safeShellAlpha)
+                                Color.White.copy(alpha = (0.045f + 0.08f * motionSheen) * safeShellAlpha),
+                                Color.White.copy(alpha = 0.01f * safeShellAlpha),
+                                ClotubeStudioTokens.CinemaCobalt.copy(alpha = (0.045f + 0.07f * motionSheen) * safeShellAlpha)
                             ),
                             start = Offset(finalLeft, finalTop),
                             end = Offset(finalRight, finalBottom)
@@ -487,6 +489,108 @@ fun PlayerSettingsMenuOverlay(
                                     fontSize = 12.5.sp,
                                     fontWeight = FontWeight.SemiBold
                                 )
+                            }
+                            SettingsHairline()
+
+                            // Live Subtitle Size selector (synced with DesktopAppSettings & Ctrl+Scroll)
+                            val currentScalePercent = DesktopAppSettings.state.subtitleScalePercent
+                            val applyScale: (Int) -> Unit = { target ->
+                                val clamped = target.coerceIn(25, 300)
+                                DesktopAppSettings.update { copy(subtitleScalePercent = clamped) }
+                                player?.applySubtitleScale(clamped)
+                            }
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Text(
+                                        text = "SUBTITLE SIZE",
+                                        color = ClotubeStudioTokens.TextMuted,
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        letterSpacing = 1.0.sp
+                                    )
+                                    Text(
+                                        text = "$currentScalePercent%",
+                                        color = ClotubeStudioTokens.SoftIce,
+                                        fontSize = 11.5.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        style = ClotubeStudioTokens.TabularNumericStyle
+                                    )
+                                }
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                ) {
+                                    val canDecrease = currentScalePercent > 25
+                                    Box(
+                                        modifier = Modifier
+                                            .size(26.dp)
+                                            .clip(RoundedCornerShape(8.dp))
+                                            .background(if (canDecrease) ClotubeStudioTokens.ElevatedSurface else Color(0x0DFFFFFF))
+                                            .clickable(enabled = canDecrease) { applyScale(currentScalePercent - 10) }
+                                            .pointerHoverIcon(if (canDecrease) PointerIcon.Hand else PointerIcon.Default),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Remove,
+                                            contentDescription = "Decrease subtitle size",
+                                            tint = if (canDecrease) Color.White else ClotubeStudioTokens.TextMuted,
+                                            modifier = Modifier.size(14.dp)
+                                        )
+                                    }
+
+                                    listOf(75, 100, 125, 150).forEach { preset ->
+                                        val isSelected = currentScalePercent == preset
+                                        Box(
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .height(26.dp)
+                                                .clip(RoundedCornerShape(8.dp))
+                                                .background(
+                                                    if (isSelected) ClotubeStudioTokens.StudioWhite
+                                                    else ClotubeStudioTokens.ElevatedSurface
+                                                )
+                                                .clickable { applyScale(preset) }
+                                                .pointerHoverIcon(PointerIcon.Hand),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            Text(
+                                                text = "$preset%",
+                                                color = if (isSelected) ClotubeStudioTokens.StudioWhiteInk else Color(0xFFCBD5E1),
+                                                fontSize = 10.5.sp,
+                                                fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                                                style = ClotubeStudioTokens.TabularNumericStyle
+                                            )
+                                        }
+                                    }
+
+                                    val canIncrease = currentScalePercent < 300
+                                    Box(
+                                        modifier = Modifier
+                                            .size(26.dp)
+                                            .clip(RoundedCornerShape(8.dp))
+                                            .background(if (canIncrease) ClotubeStudioTokens.ElevatedSurface else Color(0x0DFFFFFF))
+                                            .clickable(enabled = canIncrease) { applyScale(currentScalePercent + 10) }
+                                            .pointerHoverIcon(if (canIncrease) PointerIcon.Hand else PointerIcon.Default),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.Add,
+                                            contentDescription = "Increase subtitle size",
+                                            tint = if (canIncrease) Color.White else ClotubeStudioTokens.TextMuted,
+                                            modifier = Modifier.size(14.dp)
+                                        )
+                                    }
+                                }
                             }
                             SettingsHairline()
 

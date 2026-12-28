@@ -171,6 +171,12 @@ class DirectMemoryVideoPlayer(
     @Volatile
     private var selectedAudioTrackId: Int = -1
     @Volatile
+    private var pendingSeekTargetMs: Long = -1L
+    @Volatile
+    private var pendingSeekFromMs: Long = -1L
+    @Volatile
+    private var pendingSeekSetAtMonoMs: Long = 0L
+    @Volatile
     override var lastTrackSwitchEpochMs: Long = 0L
         private set
     @Volatile
@@ -551,7 +557,24 @@ class DirectMemoryVideoPlayer(
                         currentTimeMs = targetResumeMs
                     }
                 } else {
-                    currentTimeMs = newTime
+                    val pendingTarget = pendingSeekTargetMs
+                    if (pendingTarget >= 0L) {
+                        val accept = shouldAcceptSeekTimeTick(
+                            newTimeMs = newTime,
+                            pendingTargetMs = pendingTarget,
+                            pendingFromMs = pendingSeekFromMs,
+                            elapsedSinceSeekMs = (System.nanoTime() / 1_000_000L) - pendingSeekSetAtMonoMs
+                        )
+                        if (accept) {
+                            pendingSeekTargetMs = -1L
+                            currentTimeMs = newTime
+                        } else {
+                            // Ignore stale pre-seek LibVLC tick (e.g. old forward timestamp after seeking back).
+                            currentTimeMs = pendingTarget
+                        }
+                    } else {
+                        currentTimeMs = newTime
+                    }
                 }
                 if (newTime in 0L..1500L && targetResumeMs > 2000L && !isResumeSeekSettled) {
                     checkAndApplyInitialSeek(mp)
@@ -576,6 +599,22 @@ class DirectMemoryVideoPlayer(
                 if (!isResumeSeekSettled && targetResumeMs > 1500L) {
                     if (totalDurationMs > 0L) {
                         positionFraction = (targetResumeMs.toFloat() / totalDurationMs.toFloat()).coerceIn(0f, 1f)
+                    }
+                } else if (pendingSeekTargetMs >= 0L && totalDurationMs > 0L) {
+                    val impliedTimeMs = (newPosition.coerceIn(0f, 1f) * totalDurationMs).toLong()
+                    val accept = shouldAcceptSeekTimeTick(
+                        newTimeMs = impliedTimeMs,
+                        pendingTargetMs = pendingSeekTargetMs,
+                        pendingFromMs = pendingSeekFromMs,
+                        elapsedSinceSeekMs = (System.nanoTime() / 1_000_000L) - pendingSeekSetAtMonoMs
+                    )
+                    if (accept) {
+                        pendingSeekTargetMs = -1L
+                        if (kotlin.math.abs(newPosition - positionFraction) >= 0.001f) {
+                            positionFraction = newPosition
+                        }
+                    } else {
+                        positionFraction = (pendingSeekTargetMs.toFloat() / totalDurationMs.toFloat()).coerceIn(0f, 1f)
                     }
                 } else {
                     if (kotlin.math.abs(newPosition - positionFraction) >= 0.001f) {
@@ -646,8 +685,8 @@ class DirectMemoryVideoPlayer(
 
     override fun seekToFraction(fraction: Float, isUserScrub: Boolean) {
         if (isDisposed || !isFirstFrameRendered) return
+        isResumeSeekSettled = true
         if (isUserScrub) {
-            isResumeSeekSettled = true
             postSeekFramePainted = true
             hasEverReachedReady = true
         }
@@ -655,17 +694,22 @@ class DirectMemoryVideoPlayer(
             if (!mediaPlayer.status().isPlayable) return
             val totalMs = if (totalDurationMs > 0L) totalDurationMs else mediaPlayer.status().length()
             if (totalMs > 0L) {
-                val targetMs = (fraction.coerceIn(0f, 1f) * totalMs).toLong()
+                val safeFrac = fraction.coerceIn(0f, 1f)
+                val targetMs = (safeFrac * totalMs).toLong()
+                pendingSeekFromMs = currentTimeMs
+                pendingSeekTargetMs = targetMs
+                pendingSeekSetAtMonoMs = System.nanoTime() / 1_000_000L
                 mediaPlayer.controls().setTime(targetMs)
                 currentTimeMs = targetMs
+                positionFraction = safeFrac
             }
         } catch (_: Throwable) {}
     }
 
     override fun seekToTime(timeMs: Long, isUserScrub: Boolean) {
         if (isDisposed || !isFirstFrameRendered) return
+        isResumeSeekSettled = true
         if (isUserScrub) {
-            isResumeSeekSettled = true
             postSeekFramePainted = true
             hasEverReachedReady = true
         }
@@ -673,8 +717,14 @@ class DirectMemoryVideoPlayer(
             if (!mediaPlayer.status().isPlayable) return
             val totalMs = if (totalDurationMs > 0L) totalDurationMs else mediaPlayer.status().length()
             val clamped = if (totalMs > 0L) timeMs.coerceIn(0L, totalMs) else timeMs.coerceAtLeast(0L)
+            pendingSeekFromMs = currentTimeMs
+            pendingSeekTargetMs = clamped
+            pendingSeekSetAtMonoMs = System.nanoTime() / 1_000_000L
             mediaPlayer.controls().setTime(clamped)
             currentTimeMs = clamped
+            if (totalMs > 0L) {
+                positionFraction = (clamped.toFloat() / totalMs.toFloat()).coerceIn(0f, 1f)
+            }
         } catch (_: Throwable) {}
     }
 
@@ -1307,4 +1357,32 @@ class DirectMemoryVideoPlayer(
             }
         }
     }
+}
+
+internal const val VLC_PENDING_SEEK_TOLERANCE_MS = 6_000L
+internal const val VLC_PENDING_SEEK_SETTLE_TIMEOUT_MS = 3_500L
+
+internal fun shouldAcceptSeekTimeTick(
+    newTimeMs: Long,
+    pendingTargetMs: Long,
+    pendingFromMs: Long,
+    elapsedSinceSeekMs: Long
+): Boolean {
+    if (pendingTargetMs < 0L) return true
+    if (elapsedSinceSeekMs >= VLC_PENDING_SEEK_SETTLE_TIMEOUT_MS) return true
+    val distToTarget = kotlin.math.abs(newTimeMs - pendingTargetMs)
+    if (distToTarget <= VLC_PENDING_SEEK_TOLERANCE_MS) return true
+    // If decoder clearly moved away from the old timestamp onto a keyframe closer to the target
+    // (common with 8-12s GOP spacing on 4K HEVC streams), accept immediately instead of pinning.
+    val distToFrom = kotlin.math.abs(newTimeMs - pendingFromMs)
+    if (distToFrom > VLC_PENDING_SEEK_TOLERANCE_MS && distToTarget < distToFrom) return true
+    // After seeking backward, reject queued forward timestamps from before the seek settled.
+    if (pendingTargetMs < pendingFromMs && newTimeMs > pendingTargetMs + VLC_PENDING_SEEK_TOLERANCE_MS) {
+        return false
+    }
+    // After seeking forward, reject queued backward timestamps from before the seek settled.
+    if (pendingTargetMs > pendingFromMs && newTimeMs < pendingTargetMs - VLC_PENDING_SEEK_TOLERANCE_MS) {
+        return false
+    }
+    return true
 }

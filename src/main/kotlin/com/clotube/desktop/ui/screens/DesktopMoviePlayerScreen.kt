@@ -128,6 +128,7 @@ import com.clotube.desktop.media.VideoPlayerFactory
 import com.clotube.desktop.media.LanShareServer
 import com.clotube.desktop.media.LocalStreamServer
 import com.clotube.desktop.media.SharedFanOutBuffer
+import com.clotube.desktop.media.WatchPartyHostManager
 import com.clotube.desktop.media.WatchPartyMediaMetadata
 import com.clotube.desktop.media.WatchPartySyncController
 import com.clotube.desktop.model.DesktopMediaItem
@@ -215,6 +216,7 @@ fun DesktopMoviePlayerScreen(
     allMovies: List<DesktopMovieItem> = emptyList(),
     userEmail: String = "",
     viewerName: String = "",
+    accountUsername: String = "",
     accessToken: String = "",
     initialSeekMs: Long = 0L,
     isFullscreen: Boolean = false,
@@ -248,14 +250,22 @@ fun DesktopMoviePlayerScreen(
     val latestOnWatchPartyEndedByHost by rememberUpdatedState(onWatchPartyEndedByHost)
     var currentPlayingMovie by remember(initialMovie.id) { mutableStateOf(initialMovie) }
     val isGuestMode = isGuestWatchParty && guestStreamUrl.isNotBlank()
-    val localViewerName = remember(viewerName, userEmail) {
-        val savedAuth = if (viewerName.isBlank()) DesktopAuthManager.getSavedAuthState() else null
+    val localAccountUsername = remember(accountUsername, userEmail) {
+        val savedAuth = if (accountUsername.isBlank()) DesktopAuthManager.getSavedAuthState() else null
         WatchPartySyncController.sanitizeViewerName(
-            viewerName
+            accountUsername
                 .ifBlank { savedAuth?.userName.orEmpty() }
                 .ifBlank { userEmail.substringBefore('@') }
                 .ifBlank { savedAuth?.userEmail?.substringBefore('@').orEmpty() }
         )
+    }
+    val localViewerName = remember(viewerName, localAccountUsername, DesktopAppSettings.state.watchPartyNickname, isGuestMode) {
+        val nick = if (isGuestMode) {
+            viewerName
+        } else {
+            DesktopAppSettings.state.watchPartyNickname.ifBlank { viewerName }
+        }
+        WatchPartySyncController.resolveDisplayName(nick, localAccountUsername)
     }
     val viewerNotificationState = rememberWatchPartyViewerNotificationState(currentPlayingMovie.id)
     var guestMeta by remember(guestStreamUrl) {
@@ -499,65 +509,87 @@ fun DesktopMoviePlayerScreen(
         }
     }
 
+    val guestBaseStreamUrl = remember(guestStreamUrl) { guestStreamUrl.substringBefore('?') }
+    var guestMediaEpoch by remember(guestStreamUrl) {
+        mutableLongStateOf(
+            if (isGuestMode && reusedSyncController != null) reusedSyncController.currentMediaEpoch() else 0L
+        )
+    }
+    var guestMediaKind by remember(guestStreamUrl) {
+        mutableStateOf(
+            if (isGuestMode && reusedSyncController != null) reusedSyncController.currentMediaKind()
+            else WatchPartySyncController.MEDIA_KIND_MOVIE
+        )
+    }
+    var guestStreamRevision by remember(guestStreamUrl) { mutableIntStateOf(0) }
+    var hasReceivedGuestJoinContext by remember(guestStreamUrl) {
+        mutableStateOf(
+            !isGuestMode || (reusedSyncController != null && reusedSyncController.isRunning())
+        )
+    }
     val activeStreamUrl = when {
-        isGuestMode -> guestStreamUrl
+        isGuestMode -> if (guestMediaKind == WatchPartySyncController.MEDIA_KIND_IDLE) {
+            ""
+        } else {
+            WatchPartyHostManager.appendMediaEpochToStreamUrl(guestBaseStreamUrl, guestMediaEpoch)
+        }
         currentPlayingMovie.streamUrl.isNotBlank() -> currentPlayingMovie.streamUrl
         accessToken.isNotBlank() -> ""
         else -> "https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/BigBuckBunny.mp4"
     }
 
     var hasCompletedEntryTransition by remember { mutableStateOf(false) }
-    var player by remember(currentPlayingMovie.id, activeStreamUrl, cinemaColor) {
-        mutableStateOf<VideoPlayer?>(movieReuseRef.player)
+    var player by remember(currentPlayingMovie.id, activeStreamUrl, guestStreamRevision, cinemaColor) {
+        mutableStateOf<VideoPlayer?>(if (guestMediaKind == WatchPartySyncController.MEDIA_KIND_IDLE) null else movieReuseRef.player)
     }
 
-    // Watch Together session state (preserved cleanly across fullscreen toggles).
+    // Watch Together session state:
+    // - Host state lives globally inside WatchPartyHostManager (persists across movies, episodes, and navigation).
+    // - Guest state stays local to this screen and hoisted into MoviePipSession across fullscreen/PiP.
     val uiScope = rememberCoroutineScope()
-    var availableLanInterfaces by remember { mutableStateOf(LanShareServer.listLanInterfaces()) }
-    var selectedLanAddress by remember { mutableStateOf<String?>(null) }
-    var isWatchPartyHostActive by remember(currentPlayingMovie.id) {
-        mutableStateOf(!isGuestMode && reusedIsWatchPartyHost && reusedSyncController != null)
+    val hostIsActive = !isGuestMode && WatchPartyHostManager.isActive
+    val hostIsStarting = !isGuestMode && WatchPartyHostManager.isStarting
+    val isWatchPartyHostActive = hostIsActive
+    val isStartingWatchParty = hostIsStarting
+    val availableLanInterfaces = WatchPartyHostManager.availableInterfaces.ifEmpty {
+        remember { LanShareServer.listLanInterfaces() }
     }
-    var isStartingWatchParty by remember(currentPlayingMovie.id) { mutableStateOf(false) }
+    val selectedLanAddress = WatchPartyHostManager.selectedLanAddress
     var showSettingsMenu by remember(currentPlayingMovie.id) { mutableStateOf(false) }
     var settingsMenuPage by remember(currentPlayingMovie.id) { mutableStateOf(PlayerSettingsPage.ROOT) }
     var videoViewportSize by remember { mutableStateOf(IntSize.Zero) }
-    var watchPartyShareUrl by remember(currentPlayingMovie.id) {
-        mutableStateOf(if (!isGuestMode && reusedIsWatchPartyHost) reusedHostShareUrl else "")
-    }
-    var watchPartySyncUrl by remember(currentPlayingMovie.id) {
-        mutableStateOf(if (!isGuestMode && reusedIsWatchPartyHost) reusedHostSyncUrl else "")
-    }
-    var watchPartyToken by remember(currentPlayingMovie.id) {
-        mutableStateOf(if (!isGuestMode && reusedIsWatchPartyHost) reusedHostToken else "")
-    }
-    var watchPartyGuestCount by remember(currentPlayingMovie.id) {
-        mutableIntStateOf(
-            if (!isGuestMode && reusedIsWatchPartyHost) {
-                reusedSyncController?.connectedGuestCount() ?: reusedHostGuestCount
-            } else {
-                0
-            }
-        )
-    }
-    var watchPartyStatusText by remember(currentPlayingMovie.id) {
+    val watchPartyShareUrl = if (hostIsActive) WatchPartyHostManager.shareUrl else ""
+    val watchPartySyncUrl = if (hostIsActive) WatchPartyHostManager.syncUrl else ""
+    val watchPartyToken = if (hostIsActive) WatchPartyHostManager.sessionToken else ""
+    var guestSidePeerCount by remember(guestStreamUrl) { mutableIntStateOf(0) }
+    val watchPartyGuestCount = if (hostIsActive) WatchPartyHostManager.guestCount else guestSidePeerCount
+    var guestWatchPartyStatusText by remember(guestStreamUrl) {
         mutableStateOf(
-            when {
-                isGuestMode && reusedSyncController != null -> if (reusedSyncController.isRunning()) "Connected to Host" else "Sync offline"
-                !isGuestMode && reusedIsWatchPartyHost && reusedSyncController != null -> "Live"
-                else -> ""
+            if (isGuestMode && reusedSyncController != null) {
+                if (reusedSyncController.isRunning()) "Connected to Host" else "Sync offline"
+            } else {
+                ""
             }
         )
     }
-    var watchPartyErrorText by remember(currentPlayingMovie.id) { mutableStateOf("") }
-    var ownedFanOutBuffer by remember(currentPlayingMovie.id) {
-        mutableStateOf<SharedFanOutBuffer?>(if (!isGuestMode && reusedIsWatchPartyHost) reusedFanOutBuffer else null)
+    val watchPartyStatusText = if (hostIsActive) WatchPartyHostManager.statusText else guestWatchPartyStatusText
+    val watchPartyErrorText = if (!isGuestMode) WatchPartyHostManager.errorText else ""
+    val ownedFanOutBuffer = if (hostIsActive) WatchPartyHostManager.fanOutBuffer else null
+    var guestSyncController by remember(guestStreamUrl) {
+        mutableStateOf<WatchPartySyncController?>(if (isGuestMode) reusedSyncController else null)
     }
-    var watchPartySyncController by remember(currentPlayingMovie.id) {
-        mutableStateOf<WatchPartySyncController?>(reusedSyncController)
+    var guestCallbackBridge by remember(guestStreamUrl) {
+        mutableStateOf<WatchPartyCallbackBridge?>(if (isGuestMode) reusedWatchPartyBridge else null)
     }
-    var watchPartyCallbackBridge by remember(currentPlayingMovie.id) {
-        mutableStateOf<WatchPartyCallbackBridge?>(reusedWatchPartyBridge)
+    val watchPartySyncController: WatchPartySyncController? = if (isGuestMode) {
+        guestSyncController
+    } else {
+        WatchPartyHostManager.controller
+    }
+    val watchPartyCallbackBridge: WatchPartyCallbackBridge? = if (isGuestMode) {
+        guestCallbackBridge
+    } else {
+        WatchPartyHostManager.callbackBridge
     }
     var lastRemoteControlAtMs by remember(currentPlayingMovie.id) { mutableLongStateOf(0L) }
     var isScrubbing by remember { mutableStateOf(false) }
@@ -592,41 +624,32 @@ fun DesktopMoviePlayerScreen(
         ).sanitized()
     }
 
-    val stopMovieWatchParty: (Boolean) -> Unit = remember(currentPlayingMovie.id) {
-        { keepPopupOpen ->
-            val controller = watchPartySyncController
-            val buffer = ownedFanOutBuffer
+    // Explicit Stop Sharing (invoked ONLY from the user's "Stop Sharing" button).
+    val stopMovieWatchParty: (Boolean) -> Unit = { keepPopupOpen ->
+        if (isGuestMode) {
+            val controller = guestSyncController
             val p = latestPlayerForSync
-            watchPartySyncController = null
-            watchPartyCallbackBridge = null
-            ownedFanOutBuffer = null
-            isWatchPartyHostActive = false
-            isStartingWatchParty = false
-            if (!keepPopupOpen) {
-                showSettingsMenu = false
-            }
-            watchPartyShareUrl = ""
-            watchPartySyncUrl = ""
-            watchPartyToken = ""
-            watchPartyGuestCount = 0
-            watchPartyStatusText = ""
-            watchPartyErrorText = ""
+            guestSyncController = null
+            guestCallbackBridge = null
+            guestWatchPartyStatusText = ""
             viewerNotificationState.clear()
             latestOnWatchPartyStateForPip?.invoke(WatchPartyPipSnapshot())
-            // Always restore user's normal playback speed on Watch Party stop/teardown.
             try { p?.applyTemporarySyncRate(p.playbackSpeed) } catch (_: Throwable) {}
-            // Mandatory teardown order: 1) notifySessionEndedAndStop -> 2) LanShareServer -> 3) detach -> 4) buffer.close()
-            try { controller?.notifySessionEndedAndStop("host_closed") } catch (_: Exception) {}
-            try { LanShareServer.stop() } catch (_: Exception) {}
-            try { LocalStreamServer.detachFanOutBuffer(buffer) } catch (_: Exception) {}
-            try { buffer?.close() } catch (_: Exception) {}
+            try { controller?.stop(broadcastEnd = false) } catch (_: Exception) {}
+        } else {
+            val p = latestPlayerForSync
+            if (!keepPopupOpen) showSettingsMenu = false
+            viewerNotificationState.clear()
+            try { p?.applyTemporarySyncRate(p.playbackSpeed) } catch (_: Throwable) {}
+            WatchPartyHostManager.stopHostSession("host_closed")
+            latestOnWatchPartyStateForPip?.invoke(WatchPartyPipSnapshot())
         }
     }
 
     fun buildCurrentWatchPartyPipSnapshot(): WatchPartyPipSnapshot {
         val meta = if (isGuestMode) {
             guestMeta.takeIf { it.hasAnyField() }
-        } else if (isWatchPartyHostActive) {
+        } else if (WatchPartyHostManager.isActive) {
             buildHostSharedMetadata()
         } else {
             null
@@ -634,12 +657,12 @@ fun DesktopMoviePlayerScreen(
         return WatchPartyPipSnapshot(
             controller = watchPartySyncController,
             metadata = meta,
-            isHost = !isGuestMode && isWatchPartyHostActive,
-            hostShareUrl = if (!isGuestMode && isWatchPartyHostActive) watchPartyShareUrl else "",
-            hostSyncUrl = if (!isGuestMode && isWatchPartyHostActive) watchPartySyncUrl else "",
-            hostToken = if (!isGuestMode && isWatchPartyHostActive) watchPartyToken else "",
-            hostGuestCount = if (!isGuestMode && isWatchPartyHostActive) watchPartyGuestCount else 0,
-            fanOutBuffer = if (!isGuestMode && isWatchPartyHostActive) ownedFanOutBuffer else null,
+            isHost = !isGuestMode && WatchPartyHostManager.isActive,
+            hostShareUrl = if (!isGuestMode && WatchPartyHostManager.isActive) WatchPartyHostManager.shareUrl else "",
+            hostSyncUrl = if (!isGuestMode && WatchPartyHostManager.isActive) WatchPartyHostManager.syncUrl else "",
+            hostToken = if (!isGuestMode && WatchPartyHostManager.isActive) WatchPartyHostManager.sessionToken else "",
+            hostGuestCount = if (!isGuestMode && WatchPartyHostManager.isActive) WatchPartyHostManager.guestCount else 0,
+            fanOutBuffer = if (!isGuestMode && WatchPartyHostManager.isActive) WatchPartyHostManager.fanOutBuffer else null,
             callbackBridge = watchPartyCallbackBridge
         )
     }
@@ -663,6 +686,7 @@ fun DesktopMoviePlayerScreen(
         object : WatchPartySyncController.Listener {
             override fun onJoinState(posMs: Long, isPlaying: Boolean, seq: Long) {
                 uiScope.launch(Dispatchers.Main) {
+                    if (guestMediaKind == WatchPartySyncController.MEDIA_KIND_IDLE) return@launch
                     val p = latestPlayerForSync ?: return@launch
                     lastRemoteControlAtMs = System.currentTimeMillis()
                     if (posMs >= 1000L && abs(p.currentTimeMs - posMs) > 1500L) {
@@ -670,6 +694,84 @@ fun DesktopMoviePlayerScreen(
                         p.seekToTime(posMs)
                     }
                     if (isPlaying) p.play() else p.pause()
+                }
+            }
+
+            override fun onJoinMediaContext(mediaEpoch: Long, mediaKind: String, metadata: WatchPartyMediaMetadata?) {
+                uiScope.launch(Dispatchers.Main) {
+                    if (!isGuestMode) return@launch
+                    val safeKind = WatchPartySyncController.sanitizeMediaKind(mediaKind)
+                    guestMediaEpoch = if (mediaEpoch > 0L) mediaEpoch else 1L
+                    guestMediaKind = safeKind
+                    if (safeKind == WatchPartySyncController.MEDIA_KIND_IDLE) {
+                        val old = latestPlayerForSync
+                        player = null
+                        guestMeta = WatchPartyMediaMetadata()
+                        resolvedInitialSeekMs = 0L
+                        resolvedInitialDurationMs = 0L
+                        guestWatchPartyStatusText = "Waiting for Host"
+                        if (old != null) {
+                            Thread({
+                                try {
+                                    old.setMuted(true)
+                                    old.pause()
+                                    old.stop()
+                                    old.release()
+                                } catch (_: Throwable) {}
+                            }, "Clotube-GuestIdle-Release").apply { isDaemon = true; start() }
+                        }
+                    } else {
+                        if (metadata != null) {
+                            guestMeta = metadata.sanitized()
+                            if (metadata.durationMs > 0L) resolvedInitialDurationMs = metadata.durationMs
+                        }
+                        guestWatchPartyStatusText = "Connected to Host"
+                    }
+                    hasReceivedGuestJoinContext = true
+                    latestOnWatchPartyStateForPip?.invoke(buildCurrentWatchPartyPipSnapshot())
+                }
+            }
+
+            override fun onMediaSwitch(
+                mediaEpoch: Long,
+                mediaKind: String,
+                metadata: WatchPartyMediaMetadata,
+                posMs: Long,
+                isPlaying: Boolean,
+                seq: Long
+            ) {
+                uiScope.launch(Dispatchers.Main) {
+                    if (!isGuestMode) return@launch
+                    val safeKind = WatchPartySyncController.sanitizeMediaKind(mediaKind)
+                    val oldPlayer = latestPlayerForSync
+                    player = null
+                    movieReuseRef.player = null
+                    if (oldPlayer != null) {
+                        Thread({
+                            try {
+                                oldPlayer.setMuted(true)
+                                oldPlayer.pause()
+                                oldPlayer.stop()
+                                oldPlayer.release()
+                            } catch (_: Throwable) {}
+                        }, "Clotube-GuestSwitch-Release").apply { isDaemon = true; start() }
+                    }
+                    guestMediaEpoch = if (mediaEpoch > 0L) mediaEpoch else (guestMediaEpoch + 1L)
+                    guestMediaKind = safeKind
+                    if (safeKind == WatchPartySyncController.MEDIA_KIND_IDLE) {
+                        guestMeta = WatchPartyMediaMetadata()
+                        resolvedInitialSeekMs = 0L
+                        resolvedInitialDurationMs = 0L
+                        guestWatchPartyStatusText = "Waiting for Host"
+                    } else {
+                        guestMeta = metadata.sanitized()
+                        resolvedInitialSeekMs = posMs.coerceAtLeast(0L)
+                        resolvedInitialDurationMs = metadata.durationMs.coerceAtLeast(0L)
+                        guestWatchPartyStatusText = "Connected to Host"
+                        guestStreamRevision++
+                    }
+                    hasReceivedGuestJoinContext = true
+                    latestOnWatchPartyStateForPip?.invoke(buildCurrentWatchPartyPipSnapshot())
                 }
             }
 
@@ -723,19 +825,30 @@ fun DesktopMoviePlayerScreen(
 
             override fun onPeerCountChanged(connectedGuests: Int) {
                 uiScope.launch(Dispatchers.Main) {
-                    watchPartyGuestCount = connectedGuests
+                    if (isGuestMode) {
+                        guestSidePeerCount = connectedGuests
+                    }
                 }
             }
 
             override fun onViewerJoined(viewerName: String, peerId: String) {
+                if (!isGuestMode) return
                 uiScope.launch(Dispatchers.Main) {
                     viewerNotificationState.enqueue(viewerName = viewerName, isJoin = true)
                 }
             }
 
             override fun onViewerLeft(viewerName: String, peerId: String) {
+                if (!isGuestMode) return
                 uiScope.launch(Dispatchers.Main) {
                     viewerNotificationState.enqueue(viewerName = viewerName, isJoin = false)
+                }
+            }
+
+            override fun onViewerAction(viewerName: String, action: String, posMs: Long, peerId: String) {
+                if (!isGuestMode) return
+                uiScope.launch(Dispatchers.Main) {
+                    viewerNotificationState.enqueueAction(viewerName = viewerName, action = action, posMs = posMs)
                 }
             }
 
@@ -744,7 +857,7 @@ fun DesktopMoviePlayerScreen(
                     if (isGuestMode) {
                         val p = latestPlayerForSync
                         try { p?.applyTemporarySyncRate(p.playbackSpeed) } catch (_: Throwable) {}
-                        watchPartyStatusText = reason
+                        guestWatchPartyStatusText = reason
                     }
                 }
             }
@@ -752,126 +865,91 @@ fun DesktopMoviePlayerScreen(
     }
 
     val startMovieWatchParty: (String?) -> Unit = { bindOverride ->
-        if (!isGuestMode && !isWatchPartyHostActive && !isStartingWatchParty) {
-            isStartingWatchParty = true
-            watchPartyErrorText = ""
-            val interfaces = LanShareServer.listLanInterfaces()
-            availableLanInterfaces = interfaces
-            val targetInterface = bindOverride?.let { addr -> interfaces.firstOrNull { it.address == addr } }
-                ?: selectedLanAddress?.let { addr -> interfaces.firstOrNull { it.address == addr } }
-                ?: interfaces.firstOrNull()
-            val movieId = currentPlayingMovie.id
-            if (targetInterface == null) {
-                isStartingWatchParty = false
-                watchPartyErrorText = "No LAN or Tailscale adapter detected."
-                settingsMenuPage = PlayerSettingsPage.WATCH_PARTY
-                showSettingsMenu = true
-            } else {
-                val createdBuffer = try {
-                    SharedFanOutBuffer(
-                        fileId = movieId,
-                        initialTotalSize = -1L,
-                        initialContentType = "application/octet-stream",
-                        strictSync = true
-                    )
-                } catch (e: Exception) {
-                    isStartingWatchParty = false
-                    watchPartyErrorText = "Unable to allocate fan-out buffer."
-                    settingsMenuPage = PlayerSettingsPage.WATCH_PARTY
-                    showSettingsMenu = true
-                    null
-                }
-                if (createdBuffer != null) {
-                    LocalStreamServer.attachFanOutBuffer(createdBuffer)
-                    val driveFallback = object : LanShareServer.RangeFallbackProvider {
-                        override fun probeMetadata(): LanShareServer.StreamMetadata? {
-                            val meta = LocalStreamServer.probeDriveMetadata(movieId, accessToken) ?: return null
-                            return LanShareServer.StreamMetadata(meta.totalSize, meta.contentType)
-                        }
-
-                        override fun openRange(startOffset: Long, endInclusive: Long): java.io.InputStream? {
-                            val stream = LocalStreamServer.openDriveRangeStream(
-                                fileId = movieId,
-                                startOffset = startOffset,
-                                endInclusive = endInclusive,
-                                fallbackToken = accessToken
-                            ) ?: return null
-                            if (stream.totalSize > 0L || !stream.contentType.isNullOrBlank()) {
-                                createdBuffer.updateMetadata(stream.totalSize, stream.contentType)
-                            }
-                            return stream
-                        }
+        if (!isGuestMode && !WatchPartyHostManager.isActive && !WatchPartyHostManager.isStarting) {
+            val started = WatchPartyHostManager.startHostSession(
+                mediaId = currentPlayingMovie.id,
+                mediaKind = WatchPartySyncController.MEDIA_KIND_MOVIE,
+                initialMetadata = buildHostSharedMetadata(),
+                accessToken = accessToken,
+                hostViewerName = localViewerName,
+                bindOverride = bindOverride,
+                hostAccountUsername = localAccountUsername
+            )
+            if (started) {
+                WatchPartyHostManager.bindPlayerBridge(
+                    listener = createMovieSyncListener(null),
+                    stateProvider = buildScreenSnapshotProvider,
+                    onRestorePlaybackRate = {
+                        val p = latestPlayerForSync
+                        try { p?.applyTemporarySyncRate(p.playbackSpeed) } catch (_: Throwable) {}
                     }
-                    val session = LanShareServer.startSession(
-                        buffer = createdBuffer,
-                        bindAddress = targetInterface.address,
-                        port = 0,
-                        fallbackProvider = driveFallback
-                    )
-                    if (session == null) {
-                        LocalStreamServer.detachFanOutBuffer(createdBuffer)
-                        createdBuffer.close()
-                        isStartingWatchParty = false
-                        watchPartyErrorText = "Failed to bind LAN HTTP listener."
-                        settingsMenuPage = PlayerSettingsPage.WATCH_PARTY
-                        showSettingsMenu = true
-                    } else {
-                        val bridge = WatchPartyCallbackBridge(
-                            listener = createMovieSyncListener(null),
-                            stateProvider = buildScreenSnapshotProvider
-                        )
-                        val controller = WatchPartySyncController(
-                            listener = bridge,
-                            stateProvider = { bridge.stateProvider?.invoke() ?: buildScreenSnapshotProvider() }
-                        )
-                        val endpoint = controller.startHost(
-                            bindAddress = session.bindAddress,
-                            sessionToken = session.sessionToken,
-                            port = 0,
-                            initialMetadata = buildHostSharedMetadata(),
-                            hostViewerName = localViewerName
-                        )
-                        if (endpoint == null) {
-                            controller.stop()
-                            LanShareServer.stop()
-                            LocalStreamServer.detachFanOutBuffer(createdBuffer)
-                            createdBuffer.close()
-                            isStartingWatchParty = false
-                            watchPartyErrorText = "Failed to start LAN sync listener."
-                            settingsMenuPage = PlayerSettingsPage.WATCH_PARTY
-                            showSettingsMenu = true
-                        } else {
-                            ownedFanOutBuffer = createdBuffer
-                            watchPartyCallbackBridge = bridge
-                            watchPartySyncController = controller
-                            watchPartyShareUrl = if (endpoint.port in 1..65535) {
-                                "${session.shareUrl}?sync=${endpoint.port}"
-                            } else {
-                                session.shareUrl
-                            }
-                            watchPartySyncUrl = endpoint.syncUrl
-                            watchPartyToken = session.sessionToken
-                            watchPartyGuestCount = 0
-                            watchPartyErrorText = ""
-                            watchPartyStatusText = "Ready on ${targetInterface.kind.name.lowercase().replaceFirstChar { it.uppercase() }}"
-                            isStartingWatchParty = false
-                            isWatchPartyHostActive = true
-                            settingsMenuPage = PlayerSettingsPage.WATCH_PARTY
-                            showSettingsMenu = true
-                            latestOnWatchPartyStateForPip?.invoke(buildCurrentWatchPartyPipSnapshot())
-                        }
-                    }
-                }
+                )
+                latestOnWatchPartyStateForPip?.invoke(buildCurrentWatchPartyPipSnapshot())
             }
+            settingsMenuPage = PlayerSettingsPage.WATCH_PARTY
+            showSettingsMenu = true
         }
     }
 
     val handleSelectLanInterface: (String?) -> Unit = { chosenAddress ->
-        selectedLanAddress = chosenAddress
-        availableLanInterfaces = LanShareServer.listLanInterfaces()
-        if (isWatchPartyHostActive) {
-            stopMovieWatchParty(true)
-            startMovieWatchParty(chosenAddress)
+        WatchPartyHostManager.changeLanInterface(
+            chosenAddress = chosenAddress,
+            accessToken = accessToken,
+            hostViewerName = localViewerName,
+            hostAccountUsername = localAccountUsername
+        )
+        if (WatchPartyHostManager.isActive) {
+            WatchPartyHostManager.bindPlayerBridge(
+                listener = createMovieSyncListener(null),
+                stateProvider = buildScreenSnapshotProvider,
+                onRestorePlaybackRate = {
+                    val p = latestPlayerForSync
+                    try { p?.applyTemporarySyncRate(p.playbackSpeed) } catch (_: Throwable) {}
+                }
+            )
+            latestOnWatchPartyStateForPip?.invoke(buildCurrentWatchPartyPipSnapshot())
+        }
+    }
+
+    // Automatically switch the active persistent Host Watch Party to this movie when opened or changed.
+    LaunchedEffect(isGuestMode, currentPlayingMovie.id, WatchPartyHostManager.isActive, accessToken) {
+        if (!isGuestMode && WatchPartyHostManager.isActive) {
+            WatchPartyHostManager.switchMediaIfActive(
+                mediaId = currentPlayingMovie.id,
+                mediaKind = WatchPartySyncController.MEDIA_KIND_MOVIE,
+                metadata = buildHostSharedMetadata(),
+                accessToken = accessToken,
+                posMs = 0L,
+                isPlaying = false
+            )
+        }
+    }
+
+    // Bind live Host player callbacks & viewer notifications while this movie screen is mounted.
+    DisposableEffect(isGuestMode, WatchPartyHostManager.isActive, WatchPartyHostManager.controller, currentPlayingMovie.id) {
+        if (isGuestMode || !WatchPartyHostManager.isActive) return@DisposableEffect onDispose {}
+        val bridgeToken = WatchPartyHostManager.bindPlayerBridge(
+            listener = createMovieSyncListener(null),
+            stateProvider = buildScreenSnapshotProvider,
+            onRestorePlaybackRate = {
+                val p = latestPlayerForSync
+                try { p?.applyTemporarySyncRate(p.playbackSpeed) } catch (_: Throwable) {}
+            }
+        )
+        val removeViewerListener = WatchPartyHostManager.addViewerEventListener { name, _, isJoin ->
+            uiScope.launch(Dispatchers.Main) {
+                viewerNotificationState.enqueue(viewerName = name, isJoin = isJoin)
+            }
+        }
+        val removeActionListener = WatchPartyHostManager.addViewerActionListener { name, action, posMs, _ ->
+            uiScope.launch(Dispatchers.Main) {
+                viewerNotificationState.enqueueAction(viewerName = name, action = action, posMs = posMs)
+            }
+        }
+        onDispose {
+            removeViewerListener()
+            removeActionListener()
+            WatchPartyHostManager.unbindPlayerBridge(bridgeToken)
         }
     }
 
@@ -880,10 +958,9 @@ fun DesktopMoviePlayerScreen(
         bridge.stateProvider = buildScreenSnapshotProvider
         bridge.onMetadataUpdated = { incoming ->
             uiScope.launch(Dispatchers.Main) {
-                val merged = guestMeta.mergeWith(incoming)
-                guestMeta = merged
-                if (merged.durationMs > 0L && resolvedInitialDurationMs <= 0L) {
-                    resolvedInitialDurationMs = merged.durationMs
+                guestMeta = incoming.sanitized()
+                if (incoming.durationMs > 0L) {
+                    resolvedInitialDurationMs = incoming.durationMs
                 }
             }
         }
@@ -895,29 +972,31 @@ fun DesktopMoviePlayerScreen(
                     p?.pause()
                     p?.stop()
                 } catch (_: Throwable) {}
-                watchPartyStatusText = "Host ended session"
+                guestWatchPartyStatusText = "Host ended session"
                 latestOnWatchPartyEndedByHost?.invoke(reason)
             }
         }
     }
 
-    // Re-bind live UI callbacks onto any reused WatchPartyCallbackBridge (Host or Guest PiP expand).
-    LaunchedEffect(watchPartyCallbackBridge, watchPartySyncController, isGuestMode, currentPlayingMovie.id) {
-        val bridge = watchPartyCallbackBridge ?: return@LaunchedEffect
+    // Re-bind live UI callbacks onto any reused Guest WatchPartyCallbackBridge (PiP expand).
+    LaunchedEffect(isGuestMode, guestCallbackBridge, guestSyncController, currentPlayingMovie.id) {
+        if (!isGuestMode) return@LaunchedEffect
+        val bridge = guestCallbackBridge ?: return@LaunchedEffect
         bindScreenCallbacksToBridge(bridge)
     }
 
     // Keep Home's activeMoviePlayerHolder Watch Party snapshot continuously fresh for sidebar/search auto-PiP.
     LaunchedEffect(
         isGuestMode,
-        isWatchPartyHostActive,
-        watchPartySyncController,
-        watchPartyCallbackBridge,
-        watchPartyShareUrl,
-        watchPartySyncUrl,
-        watchPartyToken,
-        watchPartyGuestCount,
-        ownedFanOutBuffer,
+        WatchPartyHostManager.isActive,
+        WatchPartyHostManager.controller,
+        WatchPartyHostManager.shareUrl,
+        WatchPartyHostManager.syncUrl,
+        WatchPartyHostManager.sessionToken,
+        WatchPartyHostManager.guestCount,
+        WatchPartyHostManager.fanOutBuffer,
+        guestSyncController,
+        guestCallbackBridge,
         guestMeta,
         richDetails,
         pauseMetadata.logoUrl
@@ -934,14 +1013,18 @@ fun DesktopMoviePlayerScreen(
         val existingBridge = reusedWatchPartyBridge
         if (existingController != null && existingBridge != null) {
             bindScreenCallbacksToBridge(existingBridge)
-            watchPartyCallbackBridge = existingBridge
-            watchPartySyncController = existingController
-            watchPartyStatusText = if (existingController.isRunning()) "Connected to Host" else "Sync offline"
+            guestCallbackBridge = existingBridge
+            guestSyncController = existingController
+            guestMediaEpoch = existingController.currentMediaEpoch()
+            guestMediaKind = existingController.currentMediaKind()
+            hasReceivedGuestJoinContext = true
+            guestWatchPartyStatusText = if (existingController.isRunning()) "Connected to Host" else "Sync offline"
             latestOnWatchPartyStateForPip?.invoke(buildCurrentWatchPartyPipSnapshot())
             return@LaunchedEffect
         }
         val parsed = parseWatchPartyWsEndpoint(guestSyncUrl) ?: run {
-            watchPartyStatusText = "Invalid sync URL."
+            guestWatchPartyStatusText = "Invalid sync URL."
+            hasReceivedGuestJoinContext = true
             return@LaunchedEffect
         }
         val bridge = WatchPartyCallbackBridge()
@@ -957,8 +1040,8 @@ fun DesktopMoviePlayerScreen(
                 bridge.onHostClosedSession?.invoke(reason)
             }
         )
-        watchPartyCallbackBridge = bridge
-        watchPartySyncController = controller
+        guestCallbackBridge = bridge
+        guestSyncController = controller
         latestOnWatchPartyStateForPip?.invoke(buildCurrentWatchPartyPipSnapshot())
         val connected = withContext(Dispatchers.IO) {
             controller.connectGuest(
@@ -966,19 +1049,41 @@ fun DesktopMoviePlayerScreen(
                 port = parsed.second,
                 sessionToken = guestSessionToken,
                 syncPath = parsed.third,
-                viewerName = localViewerName
+                viewerName = localViewerName,
+                accountUsername = localAccountUsername
             )
         }
         if (isActive) {
-            watchPartyStatusText = if (connected) "Connected to Host" else "Sync offline"
+            if (!connected) {
+                guestWatchPartyStatusText = "Sync offline"
+                hasReceivedGuestJoinContext = true
+            } else if (!hasReceivedGuestJoinContext) {
+                guestWatchPartyStatusText = "Connected to Host"
+                // Wait briefly for JOIN_STATE media context; fall back safely if an older host omits it.
+                delay(1200L)
+                if (!hasReceivedGuestJoinContext) hasReceivedGuestJoinContext = true
+            }
             latestOnWatchPartyStateForPip?.invoke(buildCurrentWatchPartyPipSnapshot())
         } else if (!handedOffToPip) {
             controller.stop()
         }
     }
 
-    LaunchedEffect(currentPlayingMovie.id, activeStreamUrl, isDriveTimestampLoaded, cinemaColor, isGuestMode) {
+    LaunchedEffect(
+        currentPlayingMovie.id,
+        activeStreamUrl,
+        guestStreamRevision,
+        guestMediaKind,
+        hasReceivedGuestJoinContext,
+        isDriveTimestampLoaded,
+        cinemaColor,
+        isGuestMode
+    ) {
         if (isScreenExiting.get() || handedOffToPip) return@LaunchedEffect
+        if (isGuestMode) {
+            if (!hasReceivedGuestJoinContext) return@LaunchedEffect
+            if (guestMediaKind == WatchPartySyncController.MEDIA_KIND_IDLE) return@LaunchedEffect
+        }
         val reuseCandidate = movieReuseRef.player
         if (reuseCandidate != null && (reuseCandidate.boundMediaId.isEmpty() || reuseCandidate.boundMediaId == currentPlayingMovie.id)) {
             player = reuseCandidate
@@ -992,9 +1097,10 @@ fun DesktopMoviePlayerScreen(
         if (player != null) return@LaunchedEffect
         delay(if (!hasCompletedEntryTransition) 280L else 50L)
         if (!isActive || isScreenExiting.get() || handedOffToPip || player != null) return@LaunchedEffect
+        if (isGuestMode && guestMediaKind == WatchPartySyncController.MEDIA_KIND_IDLE) return@LaunchedEffect
         hasCompletedEntryTransition = true
         val resolvedStreamUrl = when {
-            isGuestMode -> guestStreamUrl
+            isGuestMode -> activeStreamUrl
             activeStreamUrl.isNotBlank() -> activeStreamUrl
             else -> {
                 val p = withContext(Dispatchers.IO) { LocalStreamServer.start() }
@@ -1009,7 +1115,9 @@ fun DesktopMoviePlayerScreen(
             boundMediaId = currentPlayingMovie.id
         )
         // Guard against exit/PiP occurring while blocking native player initialization was in flight.
-        if (!isActive || isScreenExiting.get() || handedOffToPip || player != null) {
+        if (!isActive || isScreenExiting.get() || handedOffToPip || player != null ||
+            (isGuestMode && guestMediaKind == WatchPartySyncController.MEDIA_KIND_IDLE)
+        ) {
             created.release()
             return@LaunchedEffect
         }
@@ -1066,6 +1174,7 @@ fun DesktopMoviePlayerScreen(
     val isMovieInitialOverlayActive = movieInitialOverlayState.currentState || movieInitialOverlayState.targetState
 
     val currentMovieLoadingLabel = when {
+        isGuestMode && guestMediaKind == WatchPartySyncController.MEDIA_KIND_IDLE -> "Host is choosing the next title..."
         isGuestMode -> "Connecting to Watch Party stream..."
         !isDriveTimestampLoaded -> "Syncing watch history..."
         else -> "Loading video..."
@@ -1101,9 +1210,9 @@ fun DesktopMoviePlayerScreen(
         }
     }
 
-    LaunchedEffect(isWatchPartyHostActive, richDetails, pauseMetadata.logoUrl, currentPlayingMovie.id, effectiveTotalDurationMs()) {
-        if (!isGuestMode && isWatchPartyHostActive) {
-            watchPartySyncController?.updateSharedMetadata(buildHostSharedMetadata(effectiveTotalDurationMs()))
+    LaunchedEffect(WatchPartyHostManager.isActive, richDetails, pauseMetadata.logoUrl, currentPlayingMovie.id, effectiveTotalDurationMs()) {
+        if (!isGuestMode && WatchPartyHostManager.isActive) {
+            WatchPartyHostManager.updateSharedMetadata(buildHostSharedMetadata(effectiveTotalDurationMs()))
         }
     }
 
@@ -1274,14 +1383,13 @@ fun DesktopMoviePlayerScreen(
                     DesktopWatchHistorySync.pushHistoryAsync(force = true)
                 }
                 if (p != null) {
-                    latestStopMovieWatchParty(false)
                     p.release()
                 }
             }
         }
     }
 
-    // Ensure Guest sync controller or Host session stops and no player survives true screen exit (unless handed off to PiP).
+    // Ensure Guest sync controller stops on true exit while Host Watch Party stays alive in idle lobby.
     val latestHandedOffToPip by rememberUpdatedState(handedOffToPip)
     DisposableEffect(Unit) {
         onDispose {
@@ -1289,7 +1397,11 @@ fun DesktopMoviePlayerScreen(
             val activeP = latestPlayerForSync
             val ownedByPip = activeP != null && latestIsPlayerOwnedByPip(activeP)
             if (!latestHandedOffToPip && !ownedByPip) {
-                latestStopMovieWatchParty(false)
+                if (isGuestMode) {
+                    latestStopMovieWatchParty(false)
+                } else if (WatchPartyHostManager.isActive) {
+                    WatchPartyHostManager.enterIdleIfActive()
+                }
                 activeP?.release()
             }
         }
@@ -1514,7 +1626,11 @@ fun DesktopMoviePlayerScreen(
                             } else {
                                 isScreenExiting.set(true)
                                 saveMovieProgress()
-                                stopMovieWatchParty(false)
+                                if (isGuestMode) {
+                                    stopMovieWatchParty(false)
+                                } else if (WatchPartyHostManager.isActive) {
+                                    WatchPartyHostManager.enterIdleIfActive()
+                                }
                                 latestOnActivePlayerChanged?.invoke(currentMediaItem, null)
                                 p.release()
                                 player = null
@@ -1531,7 +1647,11 @@ fun DesktopMoviePlayerScreen(
                             true
                         } else {
                             isScreenExiting.set(true)
-                            stopMovieWatchParty(false)
+                            if (isGuestMode) {
+                                stopMovieWatchParty(false)
+                            } else if (WatchPartyHostManager.isActive) {
+                                WatchPartyHostManager.enterIdleIfActive()
+                            }
                             latestOnActivePlayerChanged?.invoke(currentMediaItem, null)
                             onBack()
                             true
@@ -1606,14 +1726,22 @@ fun DesktopMoviePlayerScreen(
                     modifier = Modifier
                         .fillMaxSize()
                         .onSizeChanged { videoViewportSize = it }
-                        .pointerInput(Unit) {
+                        .pointerInput(activePlayer, isVideoFrameReady) {
                             detectTapGestures(
                                 onDoubleTap = { onToggleFullscreen() },
                                 onTap = {
                                     if (showSettingsMenu) {
                                         showSettingsMenu = false
                                     } else {
-                                        controlsVisible = !controlsVisible
+                                        val p = latestPlayerForSync
+                                        if (p != null && isVideoFrameReady) {
+                                            val curPos = p.currentTimeMs
+                                            val targetPlay = p.togglePlayPauseAndReturnTarget(notifyCallback = false)
+                                            watchPartySyncController?.sendLocalPlayState(isPlaying = targetPlay, posMs = curPos)
+                                            controlsVisible = true
+                                        } else {
+                                            controlsVisible = !controlsVisible
+                                        }
                                     }
                                 }
                             )
@@ -1728,7 +1856,13 @@ fun DesktopMoviePlayerScreen(
                                     Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Exit Fullscreen", tint = Color.White)
                                 }
                                 Text(
-                                    text = currentPlayingMovie.title,
+                                    text = if (isGuestMode) {
+                                        guestMeta.title.takeIf {
+                                            it.isNotBlank() && !WatchPartyMediaMetadata.isPlaceholderWatchPartyTitle(it)
+                                        } ?: if (guestMediaKind == WatchPartySyncController.MEDIA_KIND_IDLE) "Watch Party Lobby" else currentPlayingMovie.title
+                                    } else {
+                                        currentPlayingMovie.title
+                                    },
                                     color = Color.White,
                                     fontSize = 17.sp,
                                     fontWeight = FontWeight.SemiBold,
@@ -1916,6 +2050,7 @@ fun DesktopMoviePlayerScreen(
                                     availableInterfaces = availableLanInterfaces,
                                     selectedInterfaceAddress = selectedLanAddress,
                                     onSelectInterface = handleSelectLanInterface,
+                                    participants = WatchPartyHostManager.participants,
                                     embeddedInMenu = true
                                 )
                             }
@@ -1955,7 +2090,6 @@ fun DesktopMoviePlayerScreen(
                             label = nextSequenceLabel,
                             onPlayNow = {
                                 saveMovieProgress()
-                                stopMovieWatchParty(false)
                                 activePlayer?.release()
                                 currentPlayingMovie = upcomingFullscreenMovie
                             },
@@ -2020,7 +2154,11 @@ fun DesktopMoviePlayerScreen(
                                 onClick = {
                                     isScreenExiting.set(true)
                                     saveMovieProgress()
-                                    stopMovieWatchParty(false)
+                                    if (isGuestMode) {
+                                        stopMovieWatchParty(false)
+                                    } else if (WatchPartyHostManager.isActive) {
+                                        WatchPartyHostManager.enterIdleIfActive()
+                                    }
                                     latestOnActivePlayerChanged?.invoke(currentMediaItem, null)
                                     activePlayer?.release()
                                     player = null
@@ -2166,12 +2304,20 @@ fun DesktopMoviePlayerScreen(
                                             modifier = Modifier
                                                 .fillMaxSize()
                                                 .onSizeChanged { videoViewportSize = it }
-                                                .pointerInput(Unit) {
+                                                .pointerInput(activePlayer, isVideoFrameReady) {
                                                     detectTapGestures(
                                                         onDoubleTap = { onToggleFullscreen() },
                                                         onTap = {
                                                             if (showSettingsMenu) {
                                                                 showSettingsMenu = false
+                                                            } else {
+                                                                val p = latestPlayerForSync
+                                                                if (p != null && isVideoFrameReady) {
+                                                                    val curPos = p.currentTimeMs
+                                                                    val targetPlay = p.togglePlayPauseAndReturnTarget(notifyCallback = false)
+                                                                    watchPartySyncController?.sendLocalPlayState(isPlaying = targetPlay, posMs = curPos)
+                                                                    controlsVisible = true
+                                                                }
                                                             }
                                                         }
                                                     )
@@ -2440,6 +2586,7 @@ fun DesktopMoviePlayerScreen(
                                                     availableInterfaces = availableLanInterfaces,
                                                     selectedInterfaceAddress = selectedLanAddress,
                                                     onSelectInterface = handleSelectLanInterface,
+                                                    participants = WatchPartyHostManager.participants,
                                                     embeddedInMenu = true
                                                 )
                                             }
@@ -2481,7 +2628,6 @@ fun DesktopMoviePlayerScreen(
                                             label = nextSequenceLabel,
                                             onPlayNow = {
                                                 saveMovieProgress()
-                                                stopMovieWatchParty(false)
                                                 activePlayer.release()
                                                 currentPlayingMovie = upcomingWindowedMovie
                                             },
@@ -4230,6 +4376,7 @@ fun DesktopMoviePlayerScreen(
     accessToken: String,
     userEmail: String = "",
     viewerName: String = "",
+    accountUsername: String = "",
     initialSeekMs: Long = 0L,
     onBack: () -> Unit,
     isFullscreen: Boolean = false,
@@ -4294,6 +4441,7 @@ fun DesktopMoviePlayerScreen(
         allMovies = convertedAll,
         userEmail = userEmail,
         viewerName = viewerName,
+        accountUsername = accountUsername,
         accessToken = accessToken,
         initialSeekMs = initialSeekMs,
         initialDurationMs = initialDurationMs,
@@ -4396,11 +4544,13 @@ internal fun WatchTogetherJoinPanel(
     availableInterfaces: List<LanShareServer.LanInterface> = emptyList(),
     selectedInterfaceAddress: String? = null,
     onSelectInterface: ((String?) -> Unit)? = null,
+    participants: List<WatchPartySyncController.WatchPartyParticipant> = emptyList(),
     embeddedInMenu: Boolean = false,
     modifier: Modifier = Modifier
 ) {
     var copiedLabel by remember { mutableStateOf("") }
     var interfaceMenuExpanded by remember { mutableStateOf(false) }
+    var showParticipants by remember { mutableStateOf(false) }
     var showConnectionDetails by remember { mutableStateOf(false) }
     var syncAllTrigger by remember { mutableIntStateOf(0) }
     var syncAllConfirmedCount by remember { mutableIntStateOf(-1) }
@@ -4412,6 +4562,7 @@ internal fun WatchTogetherJoinPanel(
         if (!isActive) {
             copiedLabel = ""
             interfaceMenuExpanded = false
+            showParticipants = false
             showConnectionDetails = false
             syncAllConfirmedCount = -1
         }
@@ -4515,6 +4666,62 @@ internal fun WatchTogetherJoinPanel(
                             fontSize = 11.sp,
                             fontWeight = FontWeight.Medium,
                             modifier = Modifier.padding(start = 14.dp, end = 14.dp, bottom = 6.dp)
+                        )
+                    }
+
+                    // Compact optional Host nickname input before starting Watch Together
+                    var hostNick by remember { mutableStateOf(DesktopAppSettings.state.watchPartyNickname) }
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = 14.dp, end = 14.dp, top = 2.dp, bottom = 12.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Text(
+                            text = "NICKNAME (OPTIONAL)",
+                            color = Color(0xFF64748B),
+                            fontSize = 9.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            letterSpacing = 0.9.sp
+                        )
+                        androidx.compose.foundation.text.BasicTextField(
+                            value = hostNick,
+                            onValueChange = { raw ->
+                                val trimmed = raw.take(WatchPartySyncController.MAX_VIEWER_NAME_CHARS)
+                                hostNick = trimmed
+                                DesktopAppSettings.update {
+                                    copy(watchPartyNickname = WatchPartySyncController.sanitizeViewerName(trimmed, fallback = ""))
+                                }
+                            },
+                            singleLine = true,
+                            textStyle = androidx.compose.ui.text.TextStyle(
+                                color = Color(0xFFE2E8F0),
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.Medium
+                            ),
+                            cursorBrush = androidx.compose.ui.graphics.SolidColor(ClotubeStudioTokens.CinemaCobalt),
+                            decorationBox = { innerTextField ->
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .background(Color(0x6607090E))
+                                        .border(1.dp, Color(0x14FFFFFF), RoundedCornerShape(8.dp))
+                                        .padding(horizontal = 10.dp, vertical = 7.dp),
+                                    contentAlignment = Alignment.CenterStart
+                                ) {
+                                    if (hostNick.isEmpty()) {
+                                        Text(
+                                            text = "Shown to viewers (defaults to username)",
+                                            color = Color(0xFF526074),
+                                            fontSize = 11.sp,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                    innerTextField()
+                                }
+                            }
                         )
                     }
                 }
@@ -4727,6 +4934,115 @@ internal fun WatchTogetherJoinPanel(
                                     tint = if (copiedLabel == "URL") Color(0xFF10B981) else Color(0xFF94A3B8),
                                     modifier = Modifier.size(14.dp)
                                 )
+                            }
+                        }
+                    }
+
+                    // Collapsible Participants List (Host + connected Viewers with role badges)
+                    val participantCount = if (participants.isNotEmpty()) participants.size else (guestCount + 1)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(6.dp))
+                            .clickable { showParticipants = !showParticipants }
+                            .pointerHoverIcon(PointerIcon.Hand)
+                            .padding(vertical = 2.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Groups,
+                                contentDescription = null,
+                                tint = Color(0xFF94A3B8),
+                                modifier = Modifier.size(14.dp)
+                            )
+                            Text(
+                                text = "People in Watch Party ($participantCount)",
+                                color = Color(0xFF94A3B8),
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Medium,
+                                style = ClotubeStudioTokens.TabularNumericStyle
+                            )
+                        }
+                        Icon(
+                            imageVector = if (showParticipants) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                            contentDescription = null,
+                            tint = Color(0xFF64748B),
+                            modifier = Modifier.size(15.dp)
+                        )
+                    }
+
+                    AnimatedVisibility(visible = showParticipants) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(Color(0x5507090E))
+                                .heightIn(max = 152.dp)
+                                .verticalScroll(rememberScrollState())
+                                .padding(horizontal = 8.dp, vertical = 6.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            val displayedParticipants = if (participants.isNotEmpty()) {
+                                participants
+                            } else {
+                                listOf(
+                                    WatchPartySyncController.WatchPartyParticipant(
+                                        peerId = WatchPartySyncController.ORIGIN_HOST,
+                                        viewerName = WatchPartySyncController.DEFAULT_HOST_NAME,
+                                        isHost = true
+                                    )
+                                )
+                            }
+                            displayedParticipants.forEach { member ->
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .background(if (member.isHost) Color(0x145B9BF8) else Color(0x0AFFFFFF))
+                                        .padding(horizontal = 8.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(7.dp),
+                                        modifier = Modifier.weight(1f).padding(end = 8.dp)
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(6.dp)
+                                                .clip(CircleShape)
+                                                .background(if (member.isHost) ClotubeStudioTokens.CinemaCobalt else Color(0xFF10B981))
+                                        )
+                                        Text(
+                                            text = member.viewerName,
+                                            color = if (member.isHost) Color(0xFFF1F5F9) else Color(0xFFCBD5E1),
+                                            fontSize = 11.5.sp,
+                                            fontWeight = if (member.isHost) FontWeight.SemiBold else FontWeight.Medium,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                    Box(
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(6.dp))
+                                            .background(if (member.isHost) Color(0x2B5B9BF8) else Color(0x17FFFFFF))
+                                            .padding(horizontal = 7.dp, vertical = 2.dp)
+                                    ) {
+                                        Text(
+                                            text = if (member.isHost) "Host" else "Viewer",
+                                            color = if (member.isHost) ClotubeStudioTokens.SoftIce else Color(0xFF94A3B8),
+                                            fontSize = 9.5.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            letterSpacing = 0.2.sp
+                                        )
+                                    }
+                                }
                             }
                         }
                     }

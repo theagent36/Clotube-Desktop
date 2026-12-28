@@ -25,7 +25,7 @@ object DesktopUpdateManager {
         "https://api.github.com/repos/theagent36/Clotube-Desktop/releases/latest"
 
     // Fallback version used only when running via `.\gradlew.bat run` (where jpackage.app-version is null)
-    private const val DEV_FALLBACK_VERSION = "2.4.4"
+    private const val DEV_FALLBACK_VERSION = "2.4.7"
 
     private const val MAX_DOWNLOAD_ATTEMPTS = 5
     private const val CONNECT_TIMEOUT_SEC = 30L
@@ -72,32 +72,30 @@ object DesktopUpdateManager {
     }
 
     private fun getEmbeddedLatestRelease(version: String): CachedReleaseNoteEntry {
-        val targetVersion = if (version.isBlank() || version in listOf("2.0.9", "2.1.1", "2.1.2", "2.1.3", "2.1.4", "2.1.5", "2.1.6", "2.1.7", "2.1.8", "2.2.0", "2.2.1", "2.2.2", "2.2.3", "2.3.0", "2.3.1", "2.4.0", "2.4.1", "2.4.2", "2.4.3", "2.4.4")) "2.4.4" else version
-        val title = if (targetVersion == "2.4.4") {
-            "BYOK TMDB Key, Watch Party Killfeed & Liquid Glass Polish"
+        val targetVersion = if (version.isBlank() || version in listOf("2.0.9", "2.1.1", "2.1.2", "2.1.3", "2.1.4", "2.1.5", "2.1.6", "2.1.7", "2.1.8", "2.2.0", "2.2.1", "2.2.2", "2.2.3", "2.3.0", "2.3.1", "2.4.0", "2.4.1", "2.4.2", "2.4.3", "2.4.4", "2.4.5", "2.4.6", "2.4.7")) "2.4.7" else version
+        val title = if (targetVersion == "2.4.7") {
+            "Watch Party Seek Fixes, Subtitle Size & Silent libmpv Track Switches"
         } else {
             "What's New in Clotube v$targetVersion"
         }
 
         val body = """
 ### New Features
-- **Bring Your Own TMDB API Key (BYOK):** Removed the bundled TMDB API key and added device-local credential management (`v3` API Key and `v4` Bearer Token) under **Settings → Account → TMDB API Key**, with live connection testing, automatic `api.tmdb.org` → `api.themoviedb.org` fallback, cache invalidation on key change, and contextual setup prompts/banners in **Discover**, **Global Search**, and **Title Detail**.
-- **Watch Party Live Join/Leave Killfeed:** Added a borderless top-right GPU-animated overlay (`WatchPartyViewerNotificationOverlay`) displaying live viewer join/leave notifications with monotonic staggered choreography and WCAG luminance-adaptive ink contrast across windowed and fullscreen playback.
-- **Watch Party Viewer Names & Host Panel Integration:** Propagated sanitized viewer names across Watch Party handshakes/events (`VIEWER_JOINED` / `VIEWER_LEFT`) and moved series hosting controls into the unified player settings menu with network interface switching.
-
-### UI & Liquid Glass Polish
-- **Join Watch Party & Card Context Menus:** Upgraded `JoinWatchPartyDialog` and `MediaCardContextMenuBox` to `LiquidGlassMorphContainer` droplet morph animations anchored to their trigger bounds, with frosted glass input fields and paste feedback.
-- **Series Detail, Search & Watchlist Dropdowns:** Replaced legacy popups with Liquid Glass overlays for Watch Status, Intro Skipper, Season Selector, and Watchlist dropdowns, plus ambient-tinted spring/rim polish across Watchlist and Sequences cards.
+- **In-Player Subtitle Size Chooser:** Added a live **Subtitle Size** selector inside **Settings → Captions** with `−` / `+` (`10%` steps, `25%–300%`) and quick preset pills (`75%`, `100%`, `125%`, `150%`), synced across movies, series, external subtitles, and `Ctrl + Scroll`.
+- **Global Always-On-Top Miniplayer:** Clicking the miniplayer button now floats the video above other Windows apps even while Clotube is minimized, with native rounded corners, screen-space dragging, and 4-corner aspect-locked resizing — controlled by a live toggle under **Settings → Display & Performance**.
+- **Watch Party Participants List & Nicknames:** Added a collapsible **People in Watch Party** list showing **`Host`** and **`Viewer`** badges, plus optional Watch Party nicknames (only the nickname displays publicly while the canonical account username stays recorded in logs and reserved for future chat archives).
+- **Persistent Watch Party, Action Killfeed & Viewport Click Controls:** Watch Parties persist across movie/episode switches and idle lobby browsing until explicitly ended; top-right killfeed shows live `played`, `paused`, and `seeked` actions alongside join/leave events; single-click pauses/plays and double-click toggles fullscreen.
 
 ### Fixes & Stability
-- **Instant Mute on Player Teardown:** Immediately mutes (`DirectMemoryVideoPlayer`) and mutes/pauses (`LibMpvVideoPlayer`) before waiting on native thread shutdown so audio stops instantly when exiting playback.
-- **Movie Player Exit & PiP Handoff Safety:** Added `isScreenExiting` and `MovieReuseRef` guards to prevent orphaned native players during screen exit or PiP handoff while initialization is in flight.
-- **Metadata Cache Hardening & Cast Headshots:** Upgraded online metadata caches to schema v2 with atomic writes, shorter retry TTL for sparse entries, and improved IMDb/Wikipedia cast headshot backfilling.
+- **Fixed Automatic Forward Jump After Seeking Back:** Added direction-aware, keyframe-smart pending-seek filtering in `DirectMemoryVideoPlayer` (LibVLC) and `WatchPartySyncController` so queued pre-seek timestamps can never overwrite backward seeks or leak into `HEARTBEAT` / `PLAY` / `PAUSE` / `REQUEST_SYNC` broadcasts.
+- **Fixed 2–3s Snap-Back After Seeking Back:** Assigned each Guest its `peerId` in `JOIN_STATE` so echoed self-seeks never double-seek the sender's player, unlocked host seek anchors immediately on keyframe-aligned 4K HEVC landings, suppressed drift correction during `3.5s` post-seek holdoff, dropped stale `HEARTBEAT` sequence frames, and stopped arming the dead 8-second ready-gate timeout on seamless seeks.
+- **Removed Spurious Spinner on libmpv Audio/Subtitle Switches:** Suppressed `MPV_EVENT_SEEK` buffering spinner flashes triggered by internal `libmpv` `aid`/`sid` resync seeks; genuine `paused-for-cache` stalls and explicit user seeks still display the spinner honestly.
+- **Liquid Glass Contrast Polish:** Refined frosted glass base opacity, sheen balance, and hairline dividers across overlays and popovers.
         """.trimIndent()
 
         return CachedReleaseNoteEntry(
             version = targetVersion,
-            tagName = if (targetVersion == "2.4.4") "v2.4.4" else "v$targetVersion",
+            tagName = if (targetVersion == "2.4.7") "v2.4.7" else "v$targetVersion",
             title = title,
             body = body
         )

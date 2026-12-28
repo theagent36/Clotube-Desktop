@@ -37,12 +37,16 @@ data class ClotubeSettings(
     val launchMaximized: Boolean = true,
     val groupMoviesByLanguage: Boolean = true,
     val ambientModeEnabled: Boolean = true,
+    val globalMiniplayerEnabled: Boolean = true,
 
     // 4. Audio & Subtitles
     val rememberVolume: Boolean = true,
     val defaultSubtitleState: String = "Off",
     val subtitleScalePercent: Int = 100, // 50 = Small, 100 = Normal, 150 = Large
-    val preferredAudioLanguage: String = "Original"
+    val preferredAudioLanguage: String = "Original",
+
+    // 5. Watch Party
+    val watchPartyNickname: String = ""
 )
 
 object DesktopAppSettings {
@@ -80,16 +84,29 @@ object DesktopAppSettings {
                     true
                 }
 
+                val globalMiniplayerEnabled = if (jsonObj.has("globalMiniplayerEnabled")) {
+                    jsonObj.get("globalMiniplayerEnabled").asBoolean
+                } else {
+                    true
+                }
+
                 val resolvedEngine = jsonObj.get("videoEngine")
                     ?.takeIf { it.isJsonPrimitive && it.asJsonPrimitive.isString }
                     ?.asString
                     ?.let { raw -> VideoEngineType.entries.firstOrNull { it.name == raw } }
                     ?: VideoEngineType.LIBVLC
 
+                val resolvedNickname = jsonObj.get("watchPartyNickname")
+                    ?.takeIf { it.isJsonPrimitive && it.asJsonPrimitive.isString }
+                    ?.asString
+                    .orEmpty()
+
                 parsed.copy(
                     videoEngine = resolvedEngine,
                     subtitleScalePercent = migratedScale,
-                    ambientModeEnabled = ambientEnabled
+                    ambientModeEnabled = ambientEnabled,
+                    globalMiniplayerEnabled = globalMiniplayerEnabled,
+                    watchPartyNickname = resolvedNickname
                 )
             } else {
                 ClotubeSettings()

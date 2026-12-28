@@ -10,7 +10,7 @@ object DesktopFramePacer {
 
     suspend fun paceLoop(onFrame: (frameStepMs: Long) -> Unit) {
         while (true) {
-            if (AppLifecycleManager.isEcoSuspended) {
+            if (AppLifecycleManager.isEcoSuspended && !GlobalPipWindowManager.isGlobalWindowShowing) {
                 delay(250L) // Sleep state: 0% GPU
                 continue
             }

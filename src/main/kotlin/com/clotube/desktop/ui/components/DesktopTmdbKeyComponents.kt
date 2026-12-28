@@ -253,16 +253,16 @@ fun DesktopTmdbKeyPromptDialog(
                     .clip(cardShape)
                     .background(
                         TmdbGlassPalette.GlassBase.copy(
-                            alpha = glassConfig.glassAlpha.coerceIn(0.84f, 0.95f)
+                            alpha = glassConfig.glassAlpha.coerceIn(0.96f, 0.99f)
                         )
                     )
                     .background(
                         Brush.linearGradient(
                             colors = listOf(
-                                Color.White.copy(alpha = 0.08f * glassConfig.rimIntensity),
+                                Color.White.copy(alpha = 0.045f * glassConfig.rimIntensity),
                                 Color.Transparent,
                                 (if (hasAuthError) TmdbGlassPalette.WarningAmber else TmdbGlassPalette.CobaltEnd)
-                                    .copy(alpha = 0.07f * glassConfig.rimIntensity)
+                                    .copy(alpha = 0.045f * glassConfig.rimIntensity)
                             ),
                             start = Offset.Zero,
                             end = Offset.Infinite

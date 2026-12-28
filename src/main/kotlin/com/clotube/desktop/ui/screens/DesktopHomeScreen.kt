@@ -128,6 +128,7 @@ import com.clotube.desktop.image.rememberCanonicalArtwork
 import com.clotube.desktop.media.VideoPlayer
 import com.clotube.desktop.media.LanShareServer
 import com.clotube.desktop.media.LocalStreamServer
+import com.clotube.desktop.media.WatchPartyHostManager
 import com.clotube.desktop.media.WatchPartyMediaMetadata
 import com.clotube.desktop.ui.components.WatchPartyCallbackBridge
 import com.clotube.desktop.ui.components.WatchPartyPipSnapshot
@@ -145,6 +146,7 @@ import com.clotube.desktop.ui.state.HeroSlotState
 import com.clotube.desktop.ui.state.HeroSlotStateMachine
 import com.clotube.desktop.ui.components.DesktopFramePacer
 import com.clotube.desktop.ui.components.DesktopMoviePipOverlay
+import com.clotube.desktop.ui.components.GlobalPipWindowManager
 import com.clotube.desktop.ui.components.MoviePipSession
 import com.clotube.desktop.ui.components.PipResizeCorner
 import com.clotube.desktop.ui.motion.FluidEntranceContainer
@@ -193,7 +195,8 @@ private data class GuestWatchPartySession(
     val streamUrl: String,
     val syncUrl: String,
     val sessionToken: String,
-    val title: String = "Watch Party Stream"
+    val title: String = "Watch Party Stream",
+    val nickname: String = ""
 )
 
 private sealed interface DesktopActiveView {
@@ -401,29 +404,38 @@ fun DesktopHomeScreen(
         }
     }
 
-    fun teardownPipWatchPartyIfNeeded(session: MoviePipSession) {
+    fun teardownPipWatchPartyIfNeeded(
+        session: MoviePipSession,
+        isAppExitOrSignOut: Boolean = false,
+        enterIdleForHost: Boolean = true
+    ) {
         val controller = session.watchPartySyncController
-        val buffer = session.watchPartyFanOutBuffer
         if (session.isWatchPartyHost) {
             try { session.player.applyTemporarySyncRate(session.player.playbackSpeed) } catch (_: Throwable) {}
-            try { controller?.notifySessionEndedAndStop("host_closed") } catch (_: Exception) {}
-            try { LanShareServer.stop() } catch (_: Exception) {}
-            try { LocalStreamServer.detachFanOutBuffer(buffer) } catch (_: Exception) {}
-            try { buffer?.close() } catch (_: Exception) {}
+            if (isAppExitOrSignOut) {
+                WatchPartyHostManager.stopHostSession("host_closed")
+            } else if (enterIdleForHost) {
+                // Closing PiP returns Host Watch Party to idle lobby; Guests stay connected.
+                WatchPartyHostManager.enterIdleIfActive()
+            }
         } else if (session.isGuestWatchParty) {
             try { session.player.applyTemporarySyncRate(session.player.playbackSpeed) } catch (_: Throwable) {}
             try { controller?.stop(broadcastEnd = false) } catch (_: Exception) {}
         }
     }
 
-    fun closeAndReleasePip() {
+    fun closeAndReleasePip(isAppExitOrSignOut: Boolean = false, enterIdleForHost: Boolean = true) {
         val current = pipSession ?: return
         pipSession = null
         pipOwnerHolder.player = null
         if (!current.isGuestWatchParty) {
             savePipProgress(current)
         }
-        teardownPipWatchPartyIfNeeded(current)
+        teardownPipWatchPartyIfNeeded(
+            current,
+            isAppExitOrSignOut = isAppExitOrSignOut,
+            enterIdleForHost = enterIdleForHost
+        )
         current.player.release()
         if (!current.isGuestWatchParty) {
             watchHistoryRevision++
@@ -548,7 +560,7 @@ fun DesktopHomeScreen(
             pipSession = null
             pipOwnerHolder.player = null
         } else {
-            closeAndReleasePip()
+            closeAndReleasePip(enterIdleForHost = false)
             expandedPlayerSession = null
             activeMoviePlayerHolder.session = null
         }
@@ -573,7 +585,7 @@ fun DesktopHomeScreen(
             pipSession = null
             pipOwnerHolder.player = null
         } else {
-            closeAndReleasePip()
+            closeAndReleasePip(enterIdleForHost = false)
             expandedPlayerSession = null
             activeMoviePlayerHolder.session = null
         }
@@ -589,17 +601,20 @@ fun DesktopHomeScreen(
         expandedPlayerSession = null
         if (activePip != null) {
             if (!activePip.isGuestWatchParty) savePipProgress(activePip)
-            teardownPipWatchPartyIfNeeded(activePip)
+            teardownPipWatchPartyIfNeeded(activePip, isAppExitOrSignOut = true)
             activePip.player.release()
         }
         if (activeExpanded != null && activeExpanded.player !== activePip?.player) {
             if (!activeExpanded.isGuestWatchParty) savePipProgress(activeExpanded)
-            teardownPipWatchPartyIfNeeded(activeExpanded)
+            teardownPipWatchPartyIfNeeded(activeExpanded, isAppExitOrSignOut = true)
             activeExpanded.player.release()
         }
         if (activeHolder != null && activeHolder.player !== activePip?.player && activeHolder.player !== activeExpanded?.player) {
-            teardownPipWatchPartyIfNeeded(activeHolder)
+            teardownPipWatchPartyIfNeeded(activeHolder, isAppExitOrSignOut = true)
         }
+        // Always ensure any idle/lobby Host Watch Party stops cleanly on app exit or sign-out.
+        GlobalPipWindowManager.clear()
+        WatchPartyHostManager.stopHostSession("host_closed")
     }
 
     // Bind PiP fallback callbacks while a Guest or Host Watch Party is minimized (screen unmounted).
@@ -709,7 +724,7 @@ fun DesktopHomeScreen(
                     }
                 }
             }
-            bridge.listener = object : WatchPartySyncController.Listener {
+            val pipListener = object : WatchPartySyncController.Listener {
                 override fun onRemotePlay(posMs: Long, seq: Long, origin: String) {
                     coroutineScope.launch(Dispatchers.Main) {
                         if (posMs > 0L && abs(pipPlayer.currentTimeMs - posMs) > 1500L) {
@@ -738,6 +753,25 @@ fun DesktopHomeScreen(
                     }
                 }
             }
+            val pipStateProvider = {
+                WatchPartySyncController.PlaybackSnapshot(
+                    posMs = pipPlayer.currentTimeMs.coerceAtLeast(0L),
+                    isPlaying = pipPlayer.isPlaying,
+                    isBuffering = pipPlayer.isBuffering,
+                    isScrubbing = false,
+                    isFrameReady = pipPlayer.isTargetFrameReady,
+                    baseRate = pipPlayer.playbackSpeed,
+                    durationMs = pipPlayer.totalDurationMs.coerceAtLeast(0L),
+                    lastTrackSwitchEpochMs = pipPlayer.lastTrackSwitchEpochMs
+                )
+            }
+            WatchPartyHostManager.bindPlayerBridge(
+                listener = pipListener,
+                stateProvider = pipStateProvider,
+                onRestorePlaybackRate = {
+                    try { pipPlayer.applyTemporarySyncRate(pipPlayer.playbackSpeed) } catch (_: Throwable) {}
+                }
+            )
         }
     }
 
@@ -1158,7 +1192,7 @@ fun DesktopHomeScreen(
         if (liveAmbientEnabled) {
             AmbientGlassConfig(
                 tintColor = androidx.compose.ui.graphics.lerp(ClotubeStudioTokens.CinemaCobalt, liveAmbientColor, 0.45f),
-                glassAlpha = (0.86f + liveAmbientLum * 0.08f).coerceIn(0.85f, 0.94f),
+                glassAlpha = (0.97f + liveAmbientLum * 0.015f).coerceIn(0.97f, 0.985f),
                 rimIntensity = (0.94f + liveAmbientLum * 0.30f).coerceIn(0.92f, 1.25f)
             )
         } else {
@@ -1412,12 +1446,20 @@ fun DesktopHomeScreen(
                                     (it.guestWatchPartySession as? GuestWatchPartySession)?.sessionToken == guest.sessionToken &&
                                     (it.guestWatchPartySession as? GuestWatchPartySession)?.streamUrl == guest.streamUrl
                             }
+                            val realAccountName = WatchPartySyncController.sanitizeViewerName(
+                                userName.ifBlank { userEmail.substringBefore('@') }
+                            )
+                            val displayName = WatchPartySyncController.resolveDisplayName(
+                                nickname = guest.nickname.ifBlank { DesktopAppSettings.state.watchPartyNickname },
+                                accountUsername = realAccountName
+                            )
                             DesktopMoviePlayerScreen(
                                 initialMovie = guestMediaItem,
                                 allMovies = emptyList(),
                                 accessToken = "",
                                 userEmail = "",
-                                viewerName = userName.ifBlank { userEmail.substringBefore('@') },
+                                viewerName = displayName,
+                                accountUsername = realAccountName,
                                 initialSeekMs = 0L,
                                 initialDurationMs = 0L,
                                 fromContinueWatching = false,
@@ -1442,7 +1484,8 @@ fun DesktopHomeScreen(
                                         guestWatchPartySession = guest,
                                         watchPartySyncController = activeWp?.watchPartySyncController,
                                         watchPartyMetadata = activeWp?.watchPartyMetadata,
-                                        watchPartyCallbackBridge = activeWp?.watchPartyCallbackBridge
+                                        watchPartyCallbackBridge = activeWp?.watchPartyCallbackBridge,
+                                        isManualPip = true
                                     )
                                     expandedPlayerSession = null
                                     activeMoviePlayerHolder.session = null
@@ -1513,7 +1556,16 @@ fun DesktopHomeScreen(
                                     val s = MoviePipSession(
                                         movie = currentSeries,
                                         player = player,
-                                        seriesMeta = meta
+                                        seriesMeta = meta,
+                                        watchPartySyncController = if (WatchPartyHostManager.isActive) WatchPartyHostManager.controller else null,
+                                        isWatchPartyHost = WatchPartyHostManager.isActive,
+                                        watchPartyHostShareUrl = if (WatchPartyHostManager.isActive) WatchPartyHostManager.shareUrl else "",
+                                        watchPartyHostSyncUrl = if (WatchPartyHostManager.isActive) WatchPartyHostManager.syncUrl else "",
+                                        watchPartyHostToken = if (WatchPartyHostManager.isActive) WatchPartyHostManager.sessionToken else "",
+                                        watchPartyHostGuestCount = if (WatchPartyHostManager.isActive) WatchPartyHostManager.guestCount else 0,
+                                        watchPartyFanOutBuffer = if (WatchPartyHostManager.isActive) WatchPartyHostManager.fanOutBuffer else null,
+                                        watchPartyCallbackBridge = if (WatchPartyHostManager.isActive) WatchPartyHostManager.callbackBridge else null,
+                                        isManualPip = true
                                     )
                                     pipOwnerHolder.player = player
                                     pipSession = s
@@ -1576,7 +1628,11 @@ fun DesktopHomeScreen(
                                 allMovies = filteredMovies,
                                 accessToken = accessToken,
                                 userEmail = userEmail,
-                                viewerName = userName.ifBlank { userEmail.substringBefore('@') },
+                                viewerName = WatchPartySyncController.resolveDisplayName(
+                                    nickname = DesktopAppSettings.state.watchPartyNickname,
+                                    accountUsername = userName.ifBlank { userEmail.substringBefore('@') }
+                                ),
+                                accountUsername = userName.ifBlank { userEmail.substringBefore('@') },
                                 initialSeekMs = movieResumePos,
                                 initialDurationMs = movieResumeDur,
                                 fromContinueWatching = pendingFromContinueWatching,
@@ -1608,7 +1664,8 @@ fun DesktopHomeScreen(
                                         watchPartyHostToken = activeWp?.watchPartyHostToken.orEmpty(),
                                         watchPartyHostGuestCount = activeWp?.watchPartyHostGuestCount ?: 0,
                                         watchPartyFanOutBuffer = activeWp?.watchPartyFanOutBuffer,
-                                        watchPartyCallbackBridge = activeWp?.watchPartyCallbackBridge
+                                        watchPartyCallbackBridge = activeWp?.watchPartyCallbackBridge,
+                                        isManualPip = true
                                     )
                                     expandedPlayerSession = null
                                     activeMoviePlayerHolder.session = null
@@ -2064,7 +2121,40 @@ fun DesktopHomeScreen(
         }
 
         val activePip = pipSession
-        if (activePip != null && ((selectedMovieForPlayer == null && selectedSeriesForDetail == null && activeGuestWatchPartySession == null) || isSearchActive) && rootContainerSize != IntSize.Zero) {
+        val expandActivePip: (MoviePipSession) -> Unit = { target ->
+            expandedPlayerSession = target
+            pipSession = null
+            pipOwnerHolder.player = null
+            when {
+                target.isGuestWatchParty -> {
+                    selectedMovieForPlayer = null
+                    selectedSeriesForDetail = null
+                    activeGuestWatchPartySession = target.guestWatchPartySession as? GuestWatchPartySession
+                }
+                target.isSeries -> {
+                    activeGuestWatchPartySession = null
+                    selectedMovieForPlayer = null
+                    selectedSeriesForDetail = target.movie
+                }
+                else -> {
+                    activeGuestWatchPartySession = null
+                    selectedSeriesForDetail = null
+                    selectedMovieForPlayer = target.movie
+                }
+            }
+        }
+        LaunchedEffect(activePip, DesktopAppSettings.state.globalMiniplayerEnabled) {
+            GlobalPipWindowManager.sync(
+                session = activePip,
+                onExpand = { pipSession?.let { expandActivePip(it) } },
+                onClose = { closeAndReleasePip() }
+            )
+        }
+        val showInAppPip = activePip != null &&
+            !(activePip.isManualPip && DesktopAppSettings.state.globalMiniplayerEnabled) &&
+            ((selectedMovieForPlayer == null && selectedSeriesForDetail == null && activeGuestWatchPartySession == null) || isSearchActive) &&
+            rootContainerSize != IntSize.Zero
+        if (showInAppPip && activePip != null) {
             val density = LocalDensity.current
             val containerW = rootContainerSize.width.toFloat()
             val containerH = rootContainerSize.height.toFloat()
@@ -2243,6 +2333,7 @@ fun DesktopHomeScreen(
         anchorBoundsInRoot = watchPartyAnchorBounds,
         workspaceBoundsInRoot = workspaceBounds,
         containerSizePx = rootContainerSize,
+        defaultAccountUsername = userName.ifBlank { userEmail.substringBefore('@') },
         onDismiss = { showJoinWatchPartyDialog = false },
         onJoin = { session ->
             showJoinWatchPartyDialog = false
@@ -2671,6 +2762,7 @@ private fun JoinWatchPartyDialog(
     anchorBoundsInRoot: Rect?,
     workspaceBoundsInRoot: Rect?,
     containerSizePx: IntSize,
+    defaultAccountUsername: String = "",
     onDismiss: () -> Unit,
     onJoin: (GuestWatchPartySession) -> Unit,
     modifier: Modifier = Modifier
@@ -2680,6 +2772,7 @@ private fun JoinWatchPartyDialog(
     scrimTransitionState.targetState = visible
 
     var streamUrlInput by remember { mutableStateOf("") }
+    var nicknameInput by remember { mutableStateOf(DesktopAppSettings.state.watchPartyNickname) }
     var showAdvanced by remember { mutableStateOf(false) }
     var customSyncUrlInput by remember { mutableStateOf("") }
     var customTokenInput by remember { mutableStateOf("") }
@@ -2696,6 +2789,7 @@ private fun JoinWatchPartyDialog(
         if (visible) {
             errorMessage = null
             pasteFeedback = false
+            nicknameInput = DesktopAppSettings.state.watchPartyNickname
             openBounceTrigger++
             kotlinx.coroutines.delay(130L)
             runCatching { linkFocusRequester.requestFocus() }
@@ -2764,7 +2858,9 @@ private fun JoinWatchPartyDialog(
         )
         val session = parsed.session
         if (session != null) {
-            onJoin(session)
+            val cleanNickname = WatchPartySyncController.sanitizeViewerName(nicknameInput, fallback = "")
+            DesktopAppSettings.update { copy(watchPartyNickname = cleanNickname) }
+            onJoin(session.copy(nickname = cleanNickname))
         } else {
             errorMessage = parsed.errorMessage ?: "Invalid Watch Party URL."
         }
@@ -2989,6 +3085,123 @@ private fun JoinWatchPartyDialog(
                             .background(glassDividerBrush)
                     )
 
+                    // Live Persistent Host Session Control Card (copy invite / end Watch Party from any screen)
+                    if (WatchPartyHostManager.isActive) {
+                        val hostTitle = WatchPartyHostManager.activeMediaTitle.ifBlank {
+                            if (WatchPartyHostManager.activeMediaKind == WatchPartySyncController.MEDIA_KIND_IDLE) {
+                                "Idle — pick a movie or episode"
+                            } else {
+                                "Streaming live"
+                            }
+                        }
+                        var hostCopied by remember { mutableStateOf(false) }
+                        LaunchedEffect(hostCopied) {
+                            if (hostCopied) {
+                                kotlinx.coroutines.delay(1400L)
+                                hostCopied = false
+                            }
+                        }
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(Color(0x1F38BDF8))
+                                .border(1.dp, Color(0x4D38BDF8), RoundedCornerShape(14.dp))
+                                .padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(7.dp),
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(7.dp)
+                                            .clip(CircleShape)
+                                            .background(Color(0xFF38BDF8))
+                                    )
+                                    Text(
+                                        text = "Hosting • ${WatchPartyHostManager.guestCount} joined",
+                                        color = Color(0xFFE0F2FE),
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        style = ClotubeStudioTokens.TabularNumericStyle
+                                    )
+                                }
+                                Text(
+                                    text = hostTitle,
+                                    color = ClotubeStudioTokens.TextSecondary,
+                                    fontSize = 10.5.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.padding(start = 8.dp)
+                                )
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Surface(
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = if (hostCopied) Color(0x3310B981) else Color(0x2E5B9BF8),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .clickable {
+                                            if (copyWatchPartyTextToClipboard(WatchPartyHostManager.shareUrl)) {
+                                                hostCopied = true
+                                            }
+                                        }
+                                        .pointerHoverIcon(PointerIcon.Hand)
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(vertical = 8.dp),
+                                        horizontalArrangement = Arrangement.Center,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(
+                                            text = if (hostCopied) "Copied!" else "Copy Invite",
+                                            color = if (hostCopied) Color(0xFF6EE7B7) else Color(0xFFDBEAFE),
+                                            fontSize = 11.5.sp,
+                                            fontWeight = FontWeight.SemiBold
+                                        )
+                                    }
+                                }
+                                Surface(
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = Color(0x29E11D48),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .clickable {
+                                            WatchPartyHostManager.stopHostSession("host_closed")
+                                            onDismiss()
+                                        }
+                                        .pointerHoverIcon(PointerIcon.Hand)
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(vertical = 8.dp),
+                                        horizontalArrangement = Arrangement.Center,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(
+                                            text = "End Watch Party",
+                                            color = Color(0xFFFDA4AF),
+                                            fontSize = 11.5.sp,
+                                            fontWeight = FontWeight.SemiBold
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
                     // Primary Invite Link Glass Field
                     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         Row(
@@ -3173,6 +3386,24 @@ private fun JoinWatchPartyDialog(
                                 }
                             }
                         }
+                    }
+
+                    // Optional Watch Party Nickname Field (displayed only; real username stays stored in logs & future chat history)
+                    Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                        JoinWatchPartyGlassInputField(
+                            value = nicknameInput,
+                            onValueChange = { nicknameInput = it.take(WatchPartySyncController.MAX_VIEWER_NAME_CHARS) },
+                            label = "NICKNAME (OPTIONAL)",
+                            placeholder = defaultAccountUsername.ifBlank { "Shown in Watch Party" },
+                            isMonospace = false,
+                            imeAction = ImeAction.Done,
+                            onSubmit = submitJoin
+                        )
+                        Text(
+                            text = "Shown to others in the party. Your account username is kept for logs and chat history.",
+                            color = ClotubeStudioTokens.TextMuted,
+                            fontSize = 10.sp
+                        )
                     }
 
                     // Collapsible Advanced Override Section
@@ -3986,7 +4217,7 @@ private fun DesktopFigmaTopBar(
                                 }
 
                                 HorizontalDivider(
-                                    color = ClotubeStudioTokens.HairlineDivider,
+                                    color = Color(0x18FFFFFF),
                                     thickness = 1.dp
                                 )
 
@@ -4054,11 +4285,18 @@ private fun DesktopFigmaTopBar(
                 label = "wp_header_pill_border"
             )
 
-            // Compact Liquid Glass Watch Party Join pill anchored as the morph origin for the popover
+            // Compact Liquid Glass Watch Party Join / Hosting pill anchored as the morph origin for the popover
+            val isHostingLive = WatchPartyHostManager.isActive
             Surface(
                 shape = RoundedCornerShape(18.dp),
-                color = joinPillFill,
-                border = BorderStroke(1.dp, joinPillBorder),
+                color = when {
+                    isHostingLive -> Color(0x2438BDF8)
+                    else -> joinPillFill
+                },
+                border = BorderStroke(
+                    1.dp,
+                    if (isHostingLive) Color(0x6638BDF8) else joinPillBorder
+                ),
                 modifier = Modifier
                     .onGloballyPositioned { coords ->
                         onWatchPartyButtonBoundsChanged(coords.boundsInRoot())
@@ -4083,27 +4321,38 @@ private fun DesktopFigmaTopBar(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Groups,
-                        contentDescription = "Join Watch Party",
-                        tint = when {
-                            isWatchPartyPopupOpen -> ClotubeStudioTokens.SoftIce
-                            isJoinHovered -> Color(0xFF38BDF8)
-                            else -> ClotubeStudioTokens.TextSecondary
-                        },
-                        modifier = Modifier
-                            .size(14.dp)
-                            .symbolBounce(joinBounceTrigger, peakScale = 1.24f, durationMs = 300)
-                    )
+                    if (isHostingLive) {
+                        Box(
+                            modifier = Modifier
+                                .size(6.dp)
+                                .clip(CircleShape)
+                                .background(Color(0xFF38BDF8))
+                        )
+                    } else {
+                        Icon(
+                            imageVector = Icons.Rounded.Groups,
+                            contentDescription = "Join Watch Party",
+                            tint = when {
+                                isWatchPartyPopupOpen -> ClotubeStudioTokens.SoftIce
+                                isJoinHovered -> Color(0xFF38BDF8)
+                                else -> ClotubeStudioTokens.TextSecondary
+                            },
+                            modifier = Modifier
+                                .size(14.dp)
+                                .symbolBounce(joinBounceTrigger, peakScale = 1.24f, durationMs = 300)
+                        )
+                    }
                     Text(
-                        text = "Watch Party",
+                        text = if (isHostingLive) "Hosting • ${WatchPartyHostManager.guestCount}" else "Watch Party",
                         color = when {
+                            isHostingLive -> Color(0xFFE0F2FE)
                             isWatchPartyPopupOpen -> Color.White
                             isJoinHovered -> Color(0xFF38BDF8)
                             else -> Color(0xFFCBD5E1)
                         },
                         fontSize = 12.sp,
-                        fontWeight = FontWeight.Medium
+                        fontWeight = FontWeight.Medium,
+                        style = ClotubeStudioTokens.TabularNumericStyle
                     )
                 }
             }
@@ -4304,7 +4553,7 @@ private fun DesktopFigmaTopBar(
                                 }
 
                                 HorizontalDivider(
-                                    color = ClotubeStudioTokens.HairlineDivider,
+                                    color = Color(0x18FFFFFF),
                                     thickness = 1.dp
                                 )
 
@@ -4343,7 +4592,7 @@ private fun DesktopFigmaTopBar(
                                 }
 
                                 HorizontalDivider(
-                                    color = ClotubeStudioTokens.HairlineDivider,
+                                    color = Color(0x18FFFFFF),
                                     thickness = 1.dp
                                 )
 

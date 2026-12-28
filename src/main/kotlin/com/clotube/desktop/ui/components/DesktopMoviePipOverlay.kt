@@ -78,6 +78,8 @@ import com.clotube.desktop.media.WatchPartyMediaMetadata
 import com.clotube.desktop.media.WatchPartySyncController
 import com.clotube.desktop.model.DesktopMediaItem
 import java.awt.Cursor
+import java.awt.MouseInfo
+import java.awt.Point
 import kotlin.math.min
 import kotlin.math.roundToInt
 
@@ -109,6 +111,21 @@ class WatchPartyCallbackBridge(
 ) : WatchPartySyncController.Listener {
     override fun onJoinState(posMs: Long, isPlaying: Boolean, seq: Long) {
         listener?.onJoinState(posMs, isPlaying, seq)
+    }
+
+    override fun onJoinMediaContext(mediaEpoch: Long, mediaKind: String, metadata: WatchPartyMediaMetadata?) {
+        listener?.onJoinMediaContext(mediaEpoch, mediaKind, metadata)
+    }
+
+    override fun onMediaSwitch(
+        mediaEpoch: Long,
+        mediaKind: String,
+        metadata: WatchPartyMediaMetadata,
+        posMs: Long,
+        isPlaying: Boolean,
+        seq: Long
+    ) {
+        listener?.onMediaSwitch(mediaEpoch, mediaKind, metadata, posMs, isPlaying, seq)
     }
 
     override fun onRemotePlay(posMs: Long, seq: Long, origin: String) {
@@ -152,6 +169,10 @@ class WatchPartyCallbackBridge(
         listener?.onViewerLeft(viewerName, peerId)
     }
 
+    override fun onViewerAction(viewerName: String, action: String, posMs: Long, peerId: String) {
+        listener?.onViewerAction(viewerName, action, posMs, peerId)
+    }
+
     override fun onDisconnected(reason: String) {
         listener?.onDisconnected(reason)
     }
@@ -182,7 +203,8 @@ data class MoviePipSession(
     val watchPartyHostToken: String = "",
     val watchPartyHostGuestCount: Int = 0,
     val watchPartyFanOutBuffer: SharedFanOutBuffer? = null,
-    val watchPartyCallbackBridge: WatchPartyCallbackBridge? = null
+    val watchPartyCallbackBridge: WatchPartyCallbackBridge? = null,
+    val isManualPip: Boolean = false
 ) {
     val isSeries: Boolean get() = seriesMeta != null
     val isGuestWatchParty: Boolean get() = guestWatchPartySession != null
@@ -213,6 +235,7 @@ fun DesktopMoviePipOverlay(
     onResizeEnd: () -> Unit = {},
     pipWidth: Dp = 320.dp,
     pipHeight: Dp = 180.dp,
+    useScreenSpaceDrag: Boolean = false,
     modifier: Modifier = Modifier
 ) {
     val player = session.player
@@ -283,31 +306,47 @@ fun DesktopMoviePipOverlay(
                     .pointerInput(Unit) {
                         detectTapGestures(onTap = { onExpand() })
                     }
-                    .pointerInput(Unit) {
+                    .pointerInput(useScreenSpaceDrag) {
                         var lastRootPos: Offset? = null
+                        var lastScreenPos: Point? = null
                         detectDragGestures(
                             onDragStart = { startOffset ->
                                 isDragging = true
-                                lastRootPos = rootCoords?.localToRoot(startOffset)
+                                if (useScreenSpaceDrag) {
+                                    lastScreenPos = runCatching { MouseInfo.getPointerInfo()?.location }.getOrNull()
+                                } else {
+                                    lastRootPos = rootCoords?.localToRoot(startOffset)
+                                }
                             },
                             onDrag = { change, _ ->
                                 change.consume()
-                                val coords = rootCoords ?: return@detectDragGestures
-                                val currRoot = coords.localToRoot(change.position)
-                                val prev = lastRootPos
-                                lastRootPos = currRoot
-                                if (prev != null) {
-                                    currentOnDragDelta(currRoot - prev)
+                                if (useScreenSpaceDrag) {
+                                    val curr = runCatching { MouseInfo.getPointerInfo()?.location }.getOrNull() ?: return@detectDragGestures
+                                    val prev = lastScreenPos
+                                    lastScreenPos = curr
+                                    if (prev != null && (curr.x != prev.x || curr.y != prev.y)) {
+                                        currentOnDragDelta(Offset((curr.x - prev.x).toFloat(), (curr.y - prev.y).toFloat()))
+                                    }
+                                } else {
+                                    val coords = rootCoords ?: return@detectDragGestures
+                                    val currRoot = coords.localToRoot(change.position)
+                                    val prev = lastRootPos
+                                    lastRootPos = currRoot
+                                    if (prev != null) {
+                                        currentOnDragDelta(currRoot - prev)
+                                    }
                                 }
                             },
                             onDragEnd = {
                                 isDragging = false
                                 lastRootPos = null
+                                lastScreenPos = null
                                 currentOnDragEnd()
                             },
                             onDragCancel = {
                                 isDragging = false
                                 lastRootPos = null
+                                lastScreenPos = null
                                 currentOnDragEnd()
                             }
                         )
@@ -544,6 +583,7 @@ fun DesktopMoviePipOverlay(
                 corner = PipResizeCorner.TOP_START,
                 isPipHovered = isHovered,
                 isResizing = activeResizeCorner == PipResizeCorner.TOP_START,
+                useScreenSpaceDrag = useScreenSpaceDrag,
                 onActiveChanged = { active ->
                     activeResizeCorner = if (active) PipResizeCorner.TOP_START else null
                 },
@@ -556,6 +596,7 @@ fun DesktopMoviePipOverlay(
                 corner = PipResizeCorner.TOP_END,
                 isPipHovered = isHovered,
                 isResizing = activeResizeCorner == PipResizeCorner.TOP_END,
+                useScreenSpaceDrag = useScreenSpaceDrag,
                 onActiveChanged = { active ->
                     activeResizeCorner = if (active) PipResizeCorner.TOP_END else null
                 },
@@ -568,6 +609,7 @@ fun DesktopMoviePipOverlay(
                 corner = PipResizeCorner.BOTTOM_START,
                 isPipHovered = isHovered,
                 isResizing = activeResizeCorner == PipResizeCorner.BOTTOM_START,
+                useScreenSpaceDrag = useScreenSpaceDrag,
                 onActiveChanged = { active ->
                     activeResizeCorner = if (active) PipResizeCorner.BOTTOM_START else null
                 },
@@ -580,6 +622,7 @@ fun DesktopMoviePipOverlay(
                 corner = PipResizeCorner.BOTTOM_END,
                 isPipHovered = isHovered,
                 isResizing = activeResizeCorner == PipResizeCorner.BOTTOM_END,
+                useScreenSpaceDrag = useScreenSpaceDrag,
                 onActiveChanged = { active ->
                     activeResizeCorner = if (active) PipResizeCorner.BOTTOM_END else null
                 },
@@ -597,6 +640,7 @@ private fun PipCornerResizeHandle(
     corner: PipResizeCorner,
     isPipHovered: Boolean,
     isResizing: Boolean,
+    useScreenSpaceDrag: Boolean = false,
     onActiveChanged: (Boolean) -> Unit,
     onResizeStart: (PipResizeCorner) -> Unit,
     onResizeBy: (PipResizeCorner, Offset) -> Unit,
@@ -626,28 +670,41 @@ private fun PipCornerResizeHandle(
             .onGloballyPositioned { handleCoords = it }
             .hoverable(cornerInteraction)
             .pointerHoverIcon(PointerIcon(Cursor.getPredefinedCursor(cursorType)))
-            .pointerInput(corner) {
+            .pointerInput(corner, useScreenSpaceDrag) {
                 var startRootPos: Offset? = null
+                var startScreenPos: Point? = null
                 detectDragGestures(
                     onDragStart = { startOffset ->
-                        startRootPos = handleCoords?.localToRoot(startOffset)
+                        if (useScreenSpaceDrag) {
+                            startScreenPos = runCatching { MouseInfo.getPointerInfo()?.location }.getOrNull()
+                        } else {
+                            startRootPos = handleCoords?.localToRoot(startOffset)
+                        }
                         onActiveChanged(true)
                         onResizeStart(corner)
                     },
                     onDrag = { change, _ ->
                         change.consume()
-                        val coords = handleCoords ?: return@detectDragGestures
-                        val currRoot = coords.localToRoot(change.position)
-                        val origin = startRootPos ?: currRoot.also { startRootPos = it }
-                        onResizeBy(corner, currRoot - origin)
+                        if (useScreenSpaceDrag) {
+                            val curr = runCatching { MouseInfo.getPointerInfo()?.location }.getOrNull() ?: return@detectDragGestures
+                            val origin = startScreenPos ?: curr.also { startScreenPos = it }
+                            onResizeBy(corner, Offset((curr.x - origin.x).toFloat(), (curr.y - origin.y).toFloat()))
+                        } else {
+                            val coords = handleCoords ?: return@detectDragGestures
+                            val currRoot = coords.localToRoot(change.position)
+                            val origin = startRootPos ?: currRoot.also { startRootPos = it }
+                            onResizeBy(corner, currRoot - origin)
+                        }
                     },
                     onDragEnd = {
                         startRootPos = null
+                        startScreenPos = null
                         onActiveChanged(false)
                         onResizeEnd()
                     },
                     onDragCancel = {
                         startRootPos = null
+                        startScreenPos = null
                         onActiveChanged(false)
                         onResizeEnd()
                     }

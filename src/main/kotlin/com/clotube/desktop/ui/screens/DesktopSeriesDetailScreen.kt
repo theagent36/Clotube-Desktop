@@ -105,6 +105,8 @@ import com.clotube.desktop.media.VideoPlayerFactory
 import com.clotube.desktop.media.LanShareServer
 import com.clotube.desktop.media.LocalStreamServer
 import com.clotube.desktop.media.SharedFanOutBuffer
+import com.clotube.desktop.media.WatchPartyHostManager
+import com.clotube.desktop.media.WatchPartyMediaMetadata
 import com.clotube.desktop.media.WatchPartySyncController
 import com.clotube.desktop.model.DesktopEpisode
 import com.clotube.desktop.model.DesktopMediaItem
@@ -117,6 +119,8 @@ import com.clotube.desktop.ui.components.LiveVideoAmbientProducer
 import com.clotube.desktop.ui.components.SeriesPipMetadata
 import com.clotube.desktop.ui.components.SubtitleCanvasOverlay
 import com.clotube.desktop.ui.components.SubtitleScaleOsdBadge
+import com.clotube.desktop.ui.components.WatchPartyViewerNotificationOverlay
+import com.clotube.desktop.ui.components.rememberWatchPartyViewerNotificationState
 import com.clotube.desktop.ui.components.onCtrlScrollSubtitleScale
 import com.clotube.desktop.ui.motion.FluidMotionKit
 import com.clotube.desktop.ui.motion.LiquidGlassMorphContainer
@@ -486,49 +490,52 @@ fun DesktopSeriesDetailScreen(
         }
     }
 
-    // Watch Together session state (preserved across fullscreen toggles).
-    var availableLanInterfaces by remember(seriesItem.id) { mutableStateOf(LanShareServer.listLanInterfaces()) }
-    var selectedLanAddress by remember(seriesItem.id) { mutableStateOf<String?>(null) }
-    var isWatchPartyHostActive by remember(seriesItem.id) { mutableStateOf(false) }
-    var isStartingWatchParty by remember(seriesItem.id) { mutableStateOf(false) }
-    var watchPartyShareUrl by remember(seriesItem.id) { mutableStateOf("") }
-    var watchPartySyncUrl by remember(seriesItem.id) { mutableStateOf("") }
-    var watchPartyToken by remember(seriesItem.id) { mutableStateOf("") }
-    var watchPartyGuestCount by remember(seriesItem.id) { mutableIntStateOf(0) }
-    var watchPartyStatusText by remember(seriesItem.id) { mutableStateOf("") }
-    var watchPartyErrorText by remember(seriesItem.id) { mutableStateOf("") }
-    var ownedFanOutBuffer by remember(seriesItem.id) { mutableStateOf<SharedFanOutBuffer?>(null) }
-    var watchPartySyncController by remember(seriesItem.id) { mutableStateOf<WatchPartySyncController?>(null) }
+    // Watch Together session state:
+    // - Host state lives globally inside WatchPartyHostManager (persists across episodes, movies, and navigation).
+    // - Guest state stays local to this screen.
+    val availableLanInterfaces = WatchPartyHostManager.availableInterfaces.ifEmpty {
+        remember { LanShareServer.listLanInterfaces() }
+    }
+    val selectedLanAddress = WatchPartyHostManager.selectedLanAddress
+    val isWatchPartyHostActive = !isGuestMode && WatchPartyHostManager.isActive
+    val isStartingWatchParty = !isGuestMode && WatchPartyHostManager.isStarting
+    val watchPartyShareUrl = if (isWatchPartyHostActive) WatchPartyHostManager.shareUrl else ""
+    val watchPartySyncUrl = if (isWatchPartyHostActive) WatchPartyHostManager.syncUrl else ""
+    val watchPartyToken = if (isWatchPartyHostActive) WatchPartyHostManager.sessionToken else ""
+    var guestSidePeerCount by remember(seriesItem.id) { mutableIntStateOf(0) }
+    val watchPartyGuestCount = if (isWatchPartyHostActive) WatchPartyHostManager.guestCount else guestSidePeerCount
+    var guestWatchPartyStatusText by remember(seriesItem.id) { mutableStateOf("") }
+    val watchPartyStatusText = if (isWatchPartyHostActive) WatchPartyHostManager.statusText else guestWatchPartyStatusText
+    val watchPartyErrorText = if (!isGuestMode) WatchPartyHostManager.errorText else ""
+    var guestSyncController by remember(seriesItem.id) { mutableStateOf<WatchPartySyncController?>(null) }
+    val watchPartySyncController: WatchPartySyncController? = if (isGuestMode) {
+        guestSyncController
+    } else {
+        WatchPartyHostManager.controller
+    }
+    val viewerNotificationState = rememberWatchPartyViewerNotificationState(seriesItem.id)
     var lastRemoteControlAtMs by remember(seriesItem.id) { mutableLongStateOf(0L) }
     val latestSeriesPlayer by rememberUpdatedState(player)
+    val latestActiveEpisodeForHost by rememberUpdatedState(activeEpisode)
 
-    val stopSeriesWatchPartyWithReason: (Boolean, String) -> Unit = remember(seriesItem.id) {
-        { _, reason ->
-            val controller = watchPartySyncController
-            val buffer = ownedFanOutBuffer
+    // Explicit Stop Sharing (invoked ONLY from the user's "Stop Sharing" button).
+    val stopSeriesWatchPartyWithReason: (Boolean, String) -> Unit = { _, reason ->
+        if (isGuestMode) {
+            val controller = guestSyncController
             val p = latestSeriesPlayer
-            watchPartySyncController = null
-            ownedFanOutBuffer = null
-            isWatchPartyHostActive = false
-            isStartingWatchParty = false
-            watchPartyShareUrl = ""
-            watchPartySyncUrl = ""
-            watchPartyToken = ""
-            watchPartyGuestCount = 0
-            watchPartyStatusText = ""
-            watchPartyErrorText = ""
-            // Always restore user's normal playback speed on Watch Party stop/teardown.
+            guestSyncController = null
+            guestWatchPartyStatusText = ""
             try { p?.applyTemporarySyncRate(p.playbackSpeed) } catch (_: Throwable) {}
-            // Mandatory teardown order: 1) notifySessionEndedAndStop -> 2) LanShareServer -> 3) detach -> 4) buffer.close()
-            try { controller?.notifySessionEndedAndStop(reason) } catch (_: Exception) {}
-            try { LanShareServer.stop() } catch (_: Exception) {}
-            try { LocalStreamServer.detachFanOutBuffer(buffer) } catch (_: Exception) {}
-            try { buffer?.close() } catch (_: Exception) {}
+            try { controller?.stop(broadcastEnd = false) } catch (_: Exception) {}
+        } else {
+            val p = latestSeriesPlayer
+            try { p?.applyTemporarySyncRate(p.playbackSpeed) } catch (_: Throwable) {}
+            WatchPartyHostManager.stopHostSession(reason)
         }
     }
 
-    val stopSeriesWatchParty: (Boolean) -> Unit = remember(seriesItem.id) {
-        { keepPopupOpen -> stopSeriesWatchPartyWithReason(keepPopupOpen, "host_closed") }
+    val stopSeriesWatchParty: (Boolean) -> Unit = { keepPopupOpen ->
+        stopSeriesWatchPartyWithReason(keepPopupOpen, "host_closed")
     }
 
     val cinemaColor = DesktopAppSettings.state.cinemaColorEnhancement
@@ -561,6 +568,31 @@ fun DesktopSeriesDetailScreen(
                 activeEpisode?.durationMs?.coerceAtLeast(0L) ?: 0L
             }
         )
+    }
+
+    fun buildHostEpisodeMetadata(durationOverrideMs: Long = 0L): WatchPartyMediaMetadata {
+        val ep = latestActiveEpisodeForHost
+        val liveDur = latestSeriesPlayer?.totalDurationMs ?: 0L
+        val dur = when {
+            durationOverrideMs > 0L -> durationOverrideMs
+            liveDur > 0L -> liveDur
+            resolvedInitialDurationMs > 0L -> resolvedInitialDurationMs
+            ep != null && ep.durationMs > 0L -> ep.durationMs
+            else -> 0L
+        }
+        val epLabel = if (ep != null) {
+            val tag = "S%02dE%02d".format(ep.seasonNumber, ep.episodeNumber)
+            if (ep.title.isNotBlank()) "${series.title} · $tag · ${ep.title}" else "${series.title} · $tag"
+        } else {
+            series.title
+        }
+        return WatchPartyMediaMetadata(
+            title = epLabel,
+            durationMs = dur,
+            releaseYear = series.releaseYear,
+            genre = series.genres,
+            plotSummary = ep?.synopsis?.ifBlank { series.synopsis } ?: series.synopsis
+        ).sanitized()
     }
 
     val buildSeriesSyncListener: () -> WatchPartySyncController.Listener = {
@@ -627,7 +659,30 @@ fun DesktopSeriesDetailScreen(
 
             override fun onPeerCountChanged(connectedGuests: Int) {
                 coroutineScope.launch(Dispatchers.Main) {
-                    watchPartyGuestCount = connectedGuests
+                    if (isGuestMode) {
+                        guestSidePeerCount = connectedGuests
+                    }
+                }
+            }
+
+            override fun onViewerJoined(viewerName: String, peerId: String) {
+                if (!isGuestMode) return
+                coroutineScope.launch(Dispatchers.Main) {
+                    viewerNotificationState.enqueue(viewerName = viewerName, isJoin = true)
+                }
+            }
+
+            override fun onViewerLeft(viewerName: String, peerId: String) {
+                if (!isGuestMode) return
+                coroutineScope.launch(Dispatchers.Main) {
+                    viewerNotificationState.enqueue(viewerName = viewerName, isJoin = false)
+                }
+            }
+
+            override fun onViewerAction(viewerName: String, action: String, posMs: Long, peerId: String) {
+                if (!isGuestMode) return
+                coroutineScope.launch(Dispatchers.Main) {
+                    viewerNotificationState.enqueueAction(viewerName = viewerName, action = action, posMs = posMs)
                 }
             }
 
@@ -636,130 +691,135 @@ fun DesktopSeriesDetailScreen(
                     if (isGuestMode) {
                         val p = latestSeriesPlayer
                         try { p?.applyTemporarySyncRate(p.playbackSpeed) } catch (_: Throwable) {}
-                        watchPartyStatusText = reason
+                        guestWatchPartyStatusText = reason
                     }
                 }
             }
         }
     }
 
+    val buildSeriesSnapshotProvider: () -> WatchPartySyncController.PlaybackSnapshot = {
+        val p = latestSeriesPlayer
+        val rawPlaying = p?.intendedPlayingState ?: (p?.isPlaying == true)
+        WatchPartySyncController.PlaybackSnapshot(
+            posMs = (p?.currentTimeMs ?: resolvedInitialSeekMs).coerceAtLeast(0L),
+            isPlaying = watchPartySyncController?.currentCanonicalIsPlaying(rawPlaying) ?: rawPlaying,
+            isBuffering = p?.isBuffering == true,
+            isScrubbing = false,
+            isFrameReady = p?.isTargetFrameReady == true,
+            baseRate = p?.playbackSpeed ?: DesktopAppSettings.state.defaultSpeed,
+            durationMs = (p?.totalDurationMs ?: resolvedInitialDurationMs).coerceAtLeast(0L),
+            lastTrackSwitchEpochMs = p?.lastTrackSwitchEpochMs ?: 0L
+        )
+    }
+
     val startSeriesWatchParty: (String?) -> Unit = { bindOverride ->
         val targetEp = activeEpisode
-        if (!isGuestMode && !isWatchPartyHostActive && !isStartingWatchParty && targetEp != null && targetEp.id.isNotBlank()) {
-            isStartingWatchParty = true
-            watchPartyErrorText = ""
-            val interfaces = LanShareServer.listLanInterfaces()
-            availableLanInterfaces = interfaces
-            val targetInterface = bindOverride?.let { addr -> interfaces.firstOrNull { it.address == addr } }
-                ?: selectedLanAddress?.let { addr -> interfaces.firstOrNull { it.address == addr } }
-                ?: interfaces.firstOrNull()
-            if (targetInterface == null) {
-                isStartingWatchParty = false
-                watchPartyErrorText = "No LAN or Tailscale adapter detected."
-            } else {
-                val createdBuffer = try {
-                    SharedFanOutBuffer(
-                        fileId = targetEp.id,
-                        initialTotalSize = -1L,
-                        initialContentType = "application/octet-stream",
-                        strictSync = true
-                    )
-                } catch (_: Exception) {
-                    isStartingWatchParty = false
-                    watchPartyErrorText = "Unable to allocate fan-out buffer."
-                    null
-                }
-                if (createdBuffer != null) {
-                    LocalStreamServer.attachFanOutBuffer(createdBuffer)
-                    val episodeId = targetEp.id
-                    val driveFallback = object : LanShareServer.RangeFallbackProvider {
-                        override fun probeMetadata(): LanShareServer.StreamMetadata? {
-                            val meta = LocalStreamServer.probeDriveMetadata(episodeId, accessToken) ?: return null
-                            return LanShareServer.StreamMetadata(meta.totalSize, meta.contentType)
-                        }
-
-                        override fun openRange(startOffset: Long, endInclusive: Long): java.io.InputStream? {
-                            val stream = LocalStreamServer.openDriveRangeStream(
-                                fileId = episodeId,
-                                startOffset = startOffset,
-                                endInclusive = endInclusive,
-                                fallbackToken = accessToken
-                            ) ?: return null
-                            if (stream.totalSize > 0L || !stream.contentType.isNullOrBlank()) {
-                                createdBuffer.updateMetadata(stream.totalSize, stream.contentType)
-                            }
-                            return stream
-                        }
+        if (!isGuestMode && !WatchPartyHostManager.isActive && !WatchPartyHostManager.isStarting && targetEp != null && targetEp.id.isNotBlank()) {
+            val savedAuth = DesktopAuthManager.getSavedAuthState()
+            val realAccountName = WatchPartySyncController.sanitizeViewerName(
+                savedAuth.userName.ifBlank { userEmail.substringBefore('@') }
+            )
+            val hostDisplayName = WatchPartySyncController.resolveDisplayName(
+                nickname = DesktopAppSettings.state.watchPartyNickname,
+                accountUsername = realAccountName
+            )
+            val started = WatchPartyHostManager.startHostSession(
+                mediaId = targetEp.id,
+                mediaKind = WatchPartySyncController.MEDIA_KIND_EPISODE,
+                initialMetadata = buildHostEpisodeMetadata(),
+                accessToken = accessToken,
+                hostViewerName = hostDisplayName,
+                bindOverride = bindOverride,
+                hostAccountUsername = realAccountName
+            )
+            if (started) {
+                WatchPartyHostManager.bindPlayerBridge(
+                    listener = buildSeriesSyncListener(),
+                    stateProvider = buildSeriesSnapshotProvider,
+                    onRestorePlaybackRate = {
+                        val p = latestSeriesPlayer
+                        try { p?.applyTemporarySyncRate(p.playbackSpeed) } catch (_: Throwable) {}
                     }
-                    val session = LanShareServer.startSession(
-                        buffer = createdBuffer,
-                        bindAddress = targetInterface.address,
-                        port = 0,
-                        fallbackProvider = driveFallback
-                    )
-                    if (session == null) {
-                        LocalStreamServer.detachFanOutBuffer(createdBuffer)
-                        createdBuffer.close()
-                        isStartingWatchParty = false
-                        watchPartyErrorText = "Failed to bind LAN HTTP listener."
-                    } else {
-                        val controller = WatchPartySyncController(
-                            listener = buildSeriesSyncListener(),
-                            stateProvider = {
-                                val p = latestSeriesPlayer
-                                val rawPlaying = p?.intendedPlayingState ?: (p?.isPlaying == true)
-                                WatchPartySyncController.PlaybackSnapshot(
-                                    posMs = (p?.currentTimeMs ?: resolvedInitialSeekMs).coerceAtLeast(0L),
-                                    isPlaying = watchPartySyncController?.currentCanonicalIsPlaying(rawPlaying) ?: rawPlaying,
-                                    isBuffering = p?.isBuffering == true,
-                                    isScrubbing = false,
-                                    isFrameReady = p?.isTargetFrameReady == true,
-                                    baseRate = p?.playbackSpeed ?: DesktopAppSettings.state.defaultSpeed,
-                                    durationMs = (p?.totalDurationMs ?: resolvedInitialDurationMs).coerceAtLeast(0L),
-                                    lastTrackSwitchEpochMs = p?.lastTrackSwitchEpochMs ?: 0L
-                                )
-                            }
-                        )
-                        val endpoint = controller.startHost(
-                            bindAddress = session.bindAddress,
-                            sessionToken = session.sessionToken,
-                            port = 0
-                        )
-                        if (endpoint == null) {
-                            controller.stop()
-                            LanShareServer.stop()
-                            LocalStreamServer.detachFanOutBuffer(createdBuffer)
-                            createdBuffer.close()
-                            isStartingWatchParty = false
-                            watchPartyErrorText = "Failed to start LAN sync listener."
-                        } else {
-                            ownedFanOutBuffer = createdBuffer
-                            watchPartySyncController = controller
-                            watchPartyShareUrl = if (endpoint.port in 1..65535) {
-                                "${session.shareUrl}?sync=${endpoint.port}"
-                            } else {
-                                session.shareUrl
-                            }
-                            watchPartySyncUrl = endpoint.syncUrl
-                            watchPartyToken = session.sessionToken
-                            watchPartyGuestCount = 0
-                            watchPartyErrorText = ""
-                            watchPartyStatusText = "Ready on ${targetInterface.kind.name.lowercase().replaceFirstChar { it.uppercase() }}"
-                            isStartingWatchParty = false
-                            isWatchPartyHostActive = true
-                        }
-                    }
-                }
+                )
             }
         }
     }
 
     val handleSelectLanInterface: (String?) -> Unit = { chosenAddress ->
-        selectedLanAddress = chosenAddress
-        availableLanInterfaces = LanShareServer.listLanInterfaces()
-        if (isWatchPartyHostActive) {
-            stopSeriesWatchParty(true)
-            startSeriesWatchParty(chosenAddress)
+        val savedAuth = DesktopAuthManager.getSavedAuthState()
+        val realAccountName = WatchPartySyncController.sanitizeViewerName(
+            savedAuth.userName.ifBlank { userEmail.substringBefore('@') }
+        )
+        val hostDisplayName = WatchPartySyncController.resolveDisplayName(
+            nickname = DesktopAppSettings.state.watchPartyNickname,
+            accountUsername = realAccountName
+        )
+        WatchPartyHostManager.changeLanInterface(
+            chosenAddress = chosenAddress,
+            accessToken = accessToken,
+            hostViewerName = hostDisplayName,
+            hostAccountUsername = realAccountName
+        )
+        if (WatchPartyHostManager.isActive) {
+            WatchPartyHostManager.bindPlayerBridge(
+                listener = buildSeriesSyncListener(),
+                stateProvider = buildSeriesSnapshotProvider,
+                onRestorePlaybackRate = {
+                    val p = latestSeriesPlayer
+                    try { p?.applyTemporarySyncRate(p.playbackSpeed) } catch (_: Throwable) {}
+                }
+            )
+        }
+    }
+
+    // Automatically switch the active persistent Host Watch Party to the current episode whenever opened or changed.
+    LaunchedEffect(isGuestMode, activeEpisode?.id, WatchPartyHostManager.isActive, accessToken) {
+        val ep = activeEpisode ?: return@LaunchedEffect
+        if (!isGuestMode && WatchPartyHostManager.isActive && ep.id.isNotBlank()) {
+            WatchPartyHostManager.switchMediaIfActive(
+                mediaId = ep.id,
+                mediaKind = WatchPartySyncController.MEDIA_KIND_EPISODE,
+                metadata = buildHostEpisodeMetadata(),
+                accessToken = accessToken,
+                posMs = 0L,
+                isPlaying = false
+            )
+        }
+    }
+
+    // Keep live episode metadata synced (e.g., once totalDurationMs resolves from LibVLC).
+    LaunchedEffect(isGuestMode, WatchPartyHostManager.isActive, activeEpisode?.id, player?.totalDurationMs) {
+        if (!isGuestMode && WatchPartyHostManager.isActive && activeEpisode != null) {
+            WatchPartyHostManager.updateSharedMetadata(buildHostEpisodeMetadata())
+        }
+    }
+
+    // Bind live Host episode playback callbacks while this series screen is mounted.
+    DisposableEffect(isGuestMode, WatchPartyHostManager.isActive, WatchPartyHostManager.controller, activeEpisode?.id) {
+        if (isGuestMode || !WatchPartyHostManager.isActive) return@DisposableEffect onDispose {}
+        val bridgeToken = WatchPartyHostManager.bindPlayerBridge(
+            listener = buildSeriesSyncListener(),
+            stateProvider = buildSeriesSnapshotProvider,
+            onRestorePlaybackRate = {
+                val p = latestSeriesPlayer
+                try { p?.applyTemporarySyncRate(p.playbackSpeed) } catch (_: Throwable) {}
+            }
+        )
+        val removeViewerListener = WatchPartyHostManager.addViewerEventListener { name, _, isJoin ->
+            coroutineScope.launch(Dispatchers.Main) {
+                viewerNotificationState.enqueue(viewerName = name, isJoin = isJoin)
+            }
+        }
+        val removeActionListener = WatchPartyHostManager.addViewerActionListener { name, action, posMs, _ ->
+            coroutineScope.launch(Dispatchers.Main) {
+                viewerNotificationState.enqueueAction(viewerName = name, action = action, posMs = posMs)
+            }
+        }
+        onDispose {
+            removeViewerListener()
+            removeActionListener()
+            WatchPartyHostManager.unbindPlayerBridge(bridgeToken)
         }
     }
 
@@ -779,15 +839,16 @@ fun DesktopSeriesDetailScreen(
                 errorText = watchPartyErrorText,
                 onSyncAll = {
                     val p = player
-                    watchPartySyncController?.syncAllGuests(
+                    WatchPartyHostManager.syncAllGuests(
                         posMs = (p?.currentTimeMs ?: resolvedInitialSeekMs).coerceAtLeast(0L),
                         durationMs = (p?.totalDurationMs?.takeIf { it > 0L } ?: resolvedInitialDurationMs).coerceAtLeast(0L),
                         isPlaying = p?.isPlaying == true
-                    ) ?: 0
+                    )
                 },
                 availableInterfaces = availableLanInterfaces,
                 selectedInterfaceAddress = selectedLanAddress,
                 onSelectInterface = handleSelectLanInterface,
+                participants = WatchPartyHostManager.participants,
                 embeddedInMenu = true
             )
         }
@@ -796,27 +857,14 @@ fun DesktopSeriesDetailScreen(
     LaunchedEffect(isGuestMode, guestSyncUrl, guestSessionToken, seriesItem.id) {
         if (!isGuestMode || guestSyncUrl.isBlank() || guestSessionToken.isBlank()) return@LaunchedEffect
         val parsed = parseWatchPartyWsEndpoint(guestSyncUrl) ?: run {
-            watchPartyStatusText = "Invalid sync URL."
+            guestWatchPartyStatusText = "Invalid sync URL."
             return@LaunchedEffect
         }
         val controller = WatchPartySyncController(
             listener = buildSeriesSyncListener(),
-            stateProvider = {
-                val p = latestSeriesPlayer
-                val rawPlaying = p?.intendedPlayingState ?: (p?.isPlaying == true)
-                WatchPartySyncController.PlaybackSnapshot(
-                    posMs = (p?.currentTimeMs ?: resolvedInitialSeekMs).coerceAtLeast(0L),
-                    isPlaying = watchPartySyncController?.currentCanonicalIsPlaying(rawPlaying) ?: rawPlaying,
-                    isBuffering = p?.isBuffering == true,
-                    isScrubbing = false,
-                    isFrameReady = p?.isTargetFrameReady == true,
-                    baseRate = p?.playbackSpeed ?: DesktopAppSettings.state.defaultSpeed,
-                    durationMs = (p?.totalDurationMs ?: resolvedInitialDurationMs).coerceAtLeast(0L),
-                    lastTrackSwitchEpochMs = p?.lastTrackSwitchEpochMs ?: 0L
-                )
-            }
+            stateProvider = buildSeriesSnapshotProvider
         )
-        watchPartySyncController = controller
+        guestSyncController = controller
         val connected = withContext(Dispatchers.IO) {
             controller.connectGuest(
                 hostAddress = parsed.first,
@@ -826,7 +874,7 @@ fun DesktopSeriesDetailScreen(
             )
         }
         if (isActive) {
-            watchPartyStatusText = if (connected) "Connected to Host" else "Sync offline"
+            guestWatchPartyStatusText = if (connected) "Connected to Host" else "Sync offline"
         } else {
             controller.stop()
         }
@@ -1035,13 +1083,9 @@ fun DesktopSeriesDetailScreen(
         if (isGuestMode) return
         if (targetEpisode.id == activeEpisode?.id && !pendingNextEpisodePrompt && !isPlaybackDeferred) return
 
-        // Stop any active Watch Party session so chunks for the new episode fileId never mix into the old buffer,
-        // and reset transient popup state cleanly back to State A.
-        if (isWatchPartyHostActive || ownedFanOutBuffer != null) {
-            stopSeriesWatchPartyWithReason(false, "host_switched_episode")
-        }
-
-        // Flush outgoing episode progress while activeEpisode & player still match
+        // Flush outgoing episode progress while activeEpisode & player still match.
+        // Active Watch Party stays alive seamlessly; LaunchedEffect switches the fan-out buffer
+        // and broadcasts MEDIA_SWITCH to all connected Guests automatically.
         saveActiveEpisodeProgress(false)
         DesktopWatchHistorySync.pushHistoryAsync(force = true)
 
@@ -1139,8 +1183,12 @@ fun DesktopSeriesDetailScreen(
                 if (!isGuestMode) {
                     latestSaveProgressOnDispose()
                     DesktopWatchHistorySync.pushHistoryAsync(force = true)
+                    if (WatchPartyHostManager.isActive) {
+                        WatchPartyHostManager.enterIdleIfActive()
+                    }
+                } else {
+                    latestStopSeriesWatchParty(false)
                 }
-                latestStopSeriesWatchParty(false)
             }
             val pending = pendingReleasePlayer
             player = null
@@ -1270,6 +1318,10 @@ fun DesktopSeriesDetailScreen(
             watchPartyActive = isWatchPartyHostActive,
             watchPartyGuestCount = watchPartyGuestCount,
             watchPartyContent = seriesWatchPartyMenuContent,
+            onWatchPartySeek = { targetMs ->
+                watchPartySyncController?.sendSeek(targetMs, isFinal = true)
+            },
+            viewerNotificationState = viewerNotificationState,
             modifier = Modifier.fillMaxSize()
         )
         return
@@ -1931,6 +1983,10 @@ fun DesktopSeriesDetailScreen(
                                 watchPartyActive = isWatchPartyHostActive,
                                 watchPartyGuestCount = watchPartyGuestCount,
                                 watchPartyContent = seriesWatchPartyMenuContent,
+                                onWatchPartySeek = { targetMs ->
+                                    watchPartySyncController?.sendSeek(targetMs, isFinal = true)
+                                },
+                                viewerNotificationState = viewerNotificationState,
                                 modifier = Modifier.fillMaxSize()
                             )
 

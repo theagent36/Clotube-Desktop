@@ -61,6 +61,8 @@ import com.clotube.desktop.ui.components.SettingsGearButton
 import com.clotube.desktop.ui.components.SubtitleCanvasOverlay
 import com.clotube.desktop.ui.components.SubtitleScaleOsdBadge
 import com.clotube.desktop.ui.components.VideoPlaybackStatsContent
+import com.clotube.desktop.ui.components.WatchPartyViewerNotificationOverlay
+import com.clotube.desktop.ui.components.WatchPartyViewerNotificationState
 import com.clotube.desktop.ui.components.onCtrlScrollSubtitleScale
 import com.clotube.desktop.ui.motion.FluidMotionKit
 import com.clotube.desktop.ui.motion.LiquidGlassMaterializeContainer
@@ -75,6 +77,7 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.zIndex
 import com.clotube.desktop.data.DesktopAppSettings
 import com.clotube.desktop.data.DesktopOnlineMetadataResolver
 import com.clotube.desktop.data.PauseScreenMetadata
@@ -171,6 +174,8 @@ fun DesktopSeriesPlayerScreen(
     watchPartyActive: Boolean = false,
     watchPartyGuestCount: Int = 0,
     watchPartyContent: (@Composable (onDismissMenu: () -> Unit) -> Unit)? = null,
+    onWatchPartySeek: ((Long) -> Unit)? = null,
+    viewerNotificationState: WatchPartyViewerNotificationState? = null,
     modifier: Modifier = Modifier
 ) {
     DesktopSeriesPlayerContent(
@@ -203,6 +208,8 @@ fun DesktopSeriesPlayerScreen(
         watchPartyActive = watchPartyActive,
         watchPartyGuestCount = watchPartyGuestCount,
         watchPartyContent = watchPartyContent,
+        onWatchPartySeek = onWatchPartySeek,
+        viewerNotificationState = viewerNotificationState,
         modifier = modifier
     )
 }
@@ -367,6 +374,8 @@ private fun DesktopSeriesPlayerContent(
     watchPartyActive: Boolean = false,
     watchPartyGuestCount: Int = 0,
     watchPartyContent: (@Composable (onDismissMenu: () -> Unit) -> Unit)? = null,
+    onWatchPartySeek: ((Long) -> Unit)? = null,
+    viewerNotificationState: WatchPartyViewerNotificationState? = null,
     modifier: Modifier = Modifier
 ) {
     val latestIsPlayerOwnedByPip by rememberUpdatedState(isPlayerOwnedByPip)
@@ -800,6 +809,7 @@ private fun DesktopSeriesPlayerContent(
                                 val newTime = (p.currentTimeMs - seekStepMs).coerceIn(0L, totalMs)
                                 p.seekToTime(newTime, isUserScrub = true)
                                 optimisticSeekMs = newTime
+                                onWatchPartySeek?.invoke(newTime)
                                 seekFeedbackDirection = SeriesSeekFeedbackDirection.REWIND
                                 seekFeedbackTrigger++
                                 latestOnProgressUpdate?.invoke(newTime)
@@ -812,6 +822,7 @@ private fun DesktopSeriesPlayerContent(
                                 val newTime = (p.currentTimeMs + seekStepMs).coerceIn(0L, totalMs)
                                 p.seekToTime(newTime, isUserScrub = true)
                                 optimisticSeekMs = newTime
+                                onWatchPartySeek?.invoke(newTime)
                                 seekFeedbackDirection = SeriesSeekFeedbackDirection.FORWARD
                                 seekFeedbackTrigger++
                                 latestOnProgressUpdate?.invoke(newTime)
@@ -929,14 +940,20 @@ private fun DesktopSeriesPlayerContent(
             modifier = Modifier
                 .fillMaxSize()
                 .onSizeChanged { videoViewportSize = it }
-                .pointerInput(Unit) {
+                .pointerInput(player, isVideoFrameReady) {
                     detectTapGestures(
                         onDoubleTap = { onToggleFullscreen() },
                         onTap = {
                             if (showSettingsMenu) {
                                 showSettingsMenu = false
                             } else {
-                                controlsVisible = !controlsVisible
+                                val p = player
+                                if (p != null && isVideoFrameReady) {
+                                    p.togglePlayPause()
+                                    controlsVisible = true
+                                } else {
+                                    controlsVisible = !controlsVisible
+                                }
                             }
                         }
                     )
@@ -1120,6 +1137,7 @@ private fun DesktopSeriesPlayerContent(
                                 if (totalDur > 0L) {
                                     optimisticSeekMs = targetMs
                                     player?.seekToTime(targetMs)
+                                    onWatchPartySeek?.invoke(targetMs)
                                     onProgressUpdate?.invoke(targetMs)
                                 }
                             }
@@ -1199,6 +1217,7 @@ private fun DesktopSeriesPlayerContent(
                             }
                             optimisticSeekMs = targetMs
                             p.seekToTime(targetMs, isUserScrub = true)
+                            onWatchPartySeek?.invoke(targetMs)
                             onProgressUpdate?.invoke(targetMs)
                         }
                         introDismissed = true
@@ -1461,6 +1480,26 @@ private fun DesktopSeriesPlayerContent(
                 .align(Alignment.TopEnd)
                 .padding(top = 28.dp, end = 32.dp)
         )
+
+        if (viewerNotificationState != null && !isInitialOverlayActive) {
+            val topRightDarkScrim = when {
+                showPauseOverlay -> 0.53f
+                controlsVisible || isScrubbing || showSettingsMenu -> 0.62f
+                else -> 0f
+            }
+            WatchPartyViewerNotificationOverlay(
+                state = viewerNotificationState,
+                player = player,
+                viewportSize = videoViewportSize,
+                darkScrimAlpha = topRightDarkScrim,
+                topPadding = if (isFullscreen) 29.dp else 20.dp,
+                endPadding = if (isFullscreen) 24.dp else 18.dp,
+                fontSize = if (isFullscreen) 15.sp else 13.sp,
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .zIndex(12f)
+            )
+        }
     }
 }
 

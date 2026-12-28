@@ -50,7 +50,8 @@ object LanShareServer {
         val port: Int,
         val sessionToken: String,
         val shareUrl: String,
-        val buffer: SharedFanOutBuffer
+        val buffer: SharedFanOutBuffer?,
+        val mediaEpoch: Long = 1L
     )
 
     data class StreamMetadata(
@@ -85,7 +86,8 @@ object LanShareServer {
     private val secureRandom = SecureRandom()
     private val shutdownHookRegistered = AtomicBoolean(false)
     private val consumerSeq = AtomicLong(0L)
-    private val activeExchanges = ConcurrentHashMap.newKeySet<HttpExchange>()
+    private val mediaEpochCounter = AtomicLong(0L)
+    private val activeExchanges = ConcurrentHashMap<HttpExchange, Long>()
     private val metadataProbeAttempted = AtomicBoolean(false)
 
     @Volatile
@@ -210,12 +212,14 @@ object LanShareServer {
 
             val actualPort = httpServer.address.port
             val shareUrl = "http://$resolvedIp:$actualPort$SHARE_ROUTE_PREFIX$token"
+            val epoch = mediaEpochCounter.incrementAndGet()
             val session = ShareSession(
                 bindAddress = resolvedIp,
                 port = actualPort,
                 sessionToken = token,
                 shareUrl = shareUrl,
-                buffer = buffer
+                buffer = buffer,
+                mediaEpoch = epoch
             )
 
             server = httpServer
@@ -289,6 +293,86 @@ object LanShareServer {
 
     fun currentBuffer(): SharedFanOutBuffer? = activeSession?.buffer
 
+    fun currentMediaEpoch(): Long = activeSession?.mediaEpoch ?: 0L
+
+    /**
+     * Atomically replaces the active media buffer and Drive fallback provider while keeping
+     * the existing LAN HTTP socket, port, bind address, and session token alive.
+     *
+     * Increments `mediaEpoch` and closes any in-flight HTTP exchanges still reading from the
+     * previous epoch so stale byte-range requests can never mix into the new movie/episode.
+     */
+    @Synchronized
+    fun switchSessionMedia(
+        newBuffer: SharedFanOutBuffer,
+        newFallbackProvider: RangeFallbackProvider? = null
+    ): ShareSession? {
+        val current = activeSession ?: return null
+        if (server == null) return null
+
+        val previousBuffer = current.buffer
+        val previousEpoch = current.mediaEpoch
+        val nextEpoch = mediaEpochCounter.incrementAndGet()
+        val updated = current.copy(
+            buffer = newBuffer,
+            mediaEpoch = nextEpoch
+        )
+
+        activeSession = updated
+        activeFallbackProvider = newFallbackProvider
+        metadataProbeAttempted.set(false)
+
+        abortExchangesForEpoch(previousEpoch)
+        if (previousBuffer != null && previousBuffer !== newBuffer) {
+            try { previousBuffer.close() } catch (_: Exception) {}
+        }
+
+        println("[LanShareServer] Switched active share media to epoch=$nextEpoch (session preserved)")
+        return updated
+    }
+
+    /**
+     * Places the active share session into idle (lobby) mode without closing the listening
+     * socket or invalidating the invite token. Any Guest HTTP probes receive `503` until
+     * [switchSessionMedia] installs the next movie or episode buffer.
+     */
+    @Synchronized
+    fun clearSessionMediaForIdle(): ShareSession? {
+        val current = activeSession ?: return null
+        if (server == null) return null
+
+        val previousBuffer = current.buffer
+        val previousEpoch = current.mediaEpoch
+        val nextEpoch = mediaEpochCounter.incrementAndGet()
+        val updated = current.copy(
+            buffer = null,
+            mediaEpoch = nextEpoch
+        )
+
+        activeSession = updated
+        activeFallbackProvider = null
+        metadataProbeAttempted.set(false)
+
+        abortExchangesForEpoch(previousEpoch)
+        if (previousBuffer != null) {
+            try { previousBuffer.close() } catch (_: Exception) {}
+        }
+
+        println("[LanShareServer] Share session entered idle mode at epoch=$nextEpoch (listener preserved)")
+        return updated
+    }
+
+    private fun abortExchangesForEpoch(targetEpoch: Long) {
+        val iter = activeExchanges.entries.iterator()
+        while (iter.hasNext()) {
+            val entry = iter.next()
+            if (entry.value == targetEpoch) {
+                try { entry.key.close() } catch (_: Exception) {}
+                iter.remove()
+            }
+        }
+    }
+
     @Synchronized
     fun stop() {
         val previousServer = server
@@ -306,7 +390,7 @@ object LanShareServer {
         try { previousBuffer?.close() } catch (_: Exception) {}
 
         // Force-close active exchanges so stuck sockets terminate promptly.
-        for (exchange in activeExchanges) {
+        for (exchange in activeExchanges.keys) {
             try { exchange.close() } catch (_: Exception) {}
         }
         activeExchanges.clear()
@@ -390,7 +474,9 @@ object LanShareServer {
     )
 
     private fun handleShareRequest(exchange: HttpExchange) {
-        activeExchanges.add(exchange)
+        val initialSession = activeSession
+        val requestEpoch = initialSession?.mediaEpoch ?: 0L
+        activeExchanges[exchange] = requestEpoch
         val consumerId = "lan-guest-${consumerSeq.incrementAndGet()}"
         val method = exchange.requestMethod.uppercase()
         val rangeHeader = exchange.requestHeaders.getFirst("Range")
@@ -411,7 +497,7 @@ object LanShareServer {
                 return
             }
 
-            // Strip any query string (e.g., ?sync=<syncPort>) before matching /share/<sessionToken>.
+            // Strip any query string (e.g., ?sync=<syncPort> or ?m=<mediaEpoch>) before matching /share/<sessionToken>.
             val rawPath = (exchange.requestURI.rawPath ?: "").substringBefore('?')
             if (!rawPath.startsWith(SHARE_ROUTE_PREFIX)) {
                 sentStatus = 404
@@ -437,7 +523,22 @@ object LanShareServer {
                 return
             }
 
+            // Reject stale epoch requests cleanly so old movie/episode probes never mix into new media.
+            val requestedEpoch = parseQueryParamLong(exchange.requestURI.rawQuery, "m")
+            if (requestedEpoch != null && requestedEpoch != session.mediaEpoch) {
+                sentStatus = 409
+                stats.errorReason = "stale-media-epoch"
+                sendEmptyResponse(exchange, 409)
+                return
+            }
+
             val buffer = session.buffer
+            if (buffer == null) {
+                sentStatus = 503
+                stats.errorReason = "host-idle"
+                sendEmptyResponse(exchange, 503)
+                return
+            }
             val fallbackProvider = activeFallbackProvider
             resolvedTotalSize = buffer.getTotalSize()
             var contentType = buffer.getContentType()
@@ -746,6 +847,18 @@ object LanShareServer {
         } finally {
             try { activeFallback?.close() } catch (_: Exception) {}
         }
+    }
+
+    private fun parseQueryParamLong(rawQuery: String?, key: String): Long? {
+        if (rawQuery.isNullOrEmpty()) return null
+        for (pair in rawQuery.split('&')) {
+            val idx = pair.indexOf('=')
+            if (idx <= 0) continue
+            if (pair.substring(0, idx) == key) {
+                return pair.substring(idx + 1).toLongOrNull()
+            }
+        }
+        return null
     }
 
     private fun sendEmptyResponse(exchange: HttpExchange, statusCode: Int) {

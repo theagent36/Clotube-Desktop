@@ -89,13 +89,13 @@ import kotlin.math.sin
  */
 data class AmbientGlassConfig(
     val tintColor: Color = ClotubeStudioTokens.CinemaCobalt,
-    val glassAlpha: Float = 0.90f,
+    val glassAlpha: Float = 0.98f,
     val rimIntensity: Float = 1.0f
 )
 
 val LocalAmbientGlassConfig = compositionLocalOf { AmbientGlassConfig() }
 
-private val DefaultGlassBase = Color(0xFF0C1019)
+private val DefaultGlassBase = Color(0xFF101522)
 private val DefaultGlassHaloDark = Color(0x66000000)
 private val DefaultGlassHaloSoft = Color(0x33000000)
 
@@ -249,16 +249,16 @@ fun LiquidGlassMorphContainer(
 
                 clipPath(morphPath) {
                     drawRect(
-                        color = DefaultGlassBase.copy(alpha = glassConfig.glassAlpha.coerceIn(0.75f, 0.96f) * safeShellAlpha),
+                        color = DefaultGlassBase.copy(alpha = glassConfig.glassAlpha.coerceIn(0.96f, 0.99f) * safeShellAlpha),
                         topLeft = Offset(finalLeft, finalTop),
                         size = Size(curW, curH)
                     )
                     drawRect(
                         brush = Brush.linearGradient(
                             colors = listOf(
-                                Color.White.copy(alpha = (0.10f + 0.08f * motionSheen) * rimBoost * safeShellAlpha),
-                                Color.White.copy(alpha = 0.02f * safeShellAlpha),
-                                glassConfig.tintColor.copy(alpha = (0.06f + 0.07f * motionSheen) * rimBoost * safeShellAlpha)
+                                Color.White.copy(alpha = (0.045f + 0.07f * motionSheen) * rimBoost * safeShellAlpha),
+                                Color.White.copy(alpha = 0.01f * safeShellAlpha),
+                                glassConfig.tintColor.copy(alpha = (0.045f + 0.06f * motionSheen) * rimBoost * safeShellAlpha)
                             ),
                             start = Offset(finalLeft, finalTop),
                             end = Offset(finalRight, finalBottom)

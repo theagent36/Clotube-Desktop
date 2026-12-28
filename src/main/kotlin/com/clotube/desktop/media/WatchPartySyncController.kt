@@ -153,6 +153,7 @@ class WatchPartySyncController(
         REQUEST_SYNC,
         SYNC_SNAPSHOT,
         META_UPDATE,
+        MEDIA_SWITCH,
         SESSION_ENDED,
         VIEWER_JOINED,
         VIEWER_LEFT
@@ -184,11 +185,22 @@ class WatchPartySyncController(
         val reason: String = "",
         val playStateSeq: Long = 0L,
         val viewerName: String = "",
-        val peerId: String = ""
+        val peerId: String = "",
+        val mediaEpoch: Long = 0L,
+        val mediaKind: String = ""
     )
 
     interface Listener {
         fun onJoinState(posMs: Long, isPlaying: Boolean, seq: Long) {}
+        fun onJoinMediaContext(mediaEpoch: Long, mediaKind: String, metadata: WatchPartyMediaMetadata?) {}
+        fun onMediaSwitch(
+            mediaEpoch: Long,
+            mediaKind: String,
+            metadata: WatchPartyMediaMetadata,
+            posMs: Long,
+            isPlaying: Boolean,
+            seq: Long
+        ) {}
         fun onRemotePlay(posMs: Long, seq: Long, origin: String) {}
         fun onRemotePause(posMs: Long, seq: Long, origin: String) {}
         fun onRemoteSeek(posMs: Long, seq: Long, origin: String) {}
@@ -199,8 +211,16 @@ class WatchPartySyncController(
         fun onPeerCountChanged(connectedGuests: Int) {}
         fun onViewerJoined(viewerName: String, peerId: String) {}
         fun onViewerLeft(viewerName: String, peerId: String) {}
+        fun onViewerAction(viewerName: String, action: String, posMs: Long, peerId: String) {}
         fun onDisconnected(reason: String) {}
     }
+
+    data class WatchPartyParticipant(
+        val peerId: String,
+        val viewerName: String,
+        val isHost: Boolean,
+        val accountUsername: String = viewerName
+    )
 
     data class HostEndpoint(
         val bindAddress: String,
@@ -214,7 +234,8 @@ class WatchPartySyncController(
         val input: BufferedInputStream,
         val output: BufferedOutputStream,
         val isServerSide: Boolean,
-        @Volatile var viewerName: String = DEFAULT_VIEWER_NAME
+        @Volatile var viewerName: String = DEFAULT_VIEWER_NAME,
+        @Volatile var accountUsername: String = DEFAULT_VIEWER_NAME
     ) : AutoCloseable {
         val writeLock = Any()
         val closed = AtomicBoolean(false)
@@ -402,7 +423,9 @@ class WatchPartySyncController(
     @Volatile private var lastGuestToken: String? = null
     @Volatile private var lastGuestSyncPath: String = SYNC_PATH
     @Volatile private var lastGuestViewerName: String = ""
+    @Volatile private var lastGuestAccountUsername: String = ""
     @Volatile private var hostViewerName: String = ""
+    @Volatile private var hostAccountUsername: String = ""
     private val reconnectInFlight = AtomicBoolean(false)
     private val sessionEndedByHost = AtomicBoolean(false)
 
@@ -420,6 +443,8 @@ class WatchPartySyncController(
     private val metadataLock = Any()
     private var sharedMetadata: WatchPartyMediaMetadata = WatchPartyMediaMetadata()
     private var guestReceivedMetadata: WatchPartyMediaMetadata = WatchPartyMediaMetadata()
+    @Volatile private var currentMediaEpoch: Long = 1L
+    @Volatile private var currentMediaKind: String = MEDIA_KIND_MOVIE
 
     // Ready-gate state (Host side only, guarded by readyGateLock).
     private val readyGateLock = Any()
@@ -428,6 +453,19 @@ class WatchPartySyncController(
     private var pendingReadyShouldResume: Boolean = false
     private var pendingReadyDeadlineMs: Long = 0L
     private var hostReadySeq: Long = -1L
+
+    // Host-side post-seek timestamp anchor so stale pre-seek LibVLC/libmpv reads never
+    // leak into HEARTBEAT / PLAY / PAUSE / REQUEST_SYNC broadcasts (fixes forward jump on seek-back).
+    private val hostSeekLock = Any()
+    private var lastHostSeekTargetMs: Long = -1L
+    private var lastHostSeekFromMs: Long = -1L
+    private var lastHostSeekAtMonoMs: Long = 0L
+
+    // Guest-side self identity & last local seek tracking so echoed SEEK broadcasts never
+    // double-seek the sender's player back to the seek position 1-3 seconds later.
+    @Volatile private var guestAssignedPeerId: String = ""
+    @Volatile private var lastGuestLocalSeekPosMs: Long = -1L
+    @Volatile private var lastGuestLocalSeekAtMonoMs: Long = 0L
 
     private val guestPeers = ConcurrentHashMap<String, WsConnection>()
 
@@ -466,7 +504,43 @@ class WatchPartySyncController(
 
     fun connectedGuestCount(): Int = guestPeers.size
 
+    /**
+     * Returns a deterministic snapshot of all participants currently in the Watch Party
+     * (Host first, followed by connected Viewers ordered by display name and peer ID).
+     */
+    fun connectedParticipantsSnapshot(): List<WatchPartyParticipant> {
+        if (role != Role.HOST) return emptyList()
+        val hostEntry = WatchPartyParticipant(
+            peerId = ORIGIN_HOST,
+            viewerName = sanitizeViewerName(hostViewerName, fallback = DEFAULT_HOST_NAME),
+            isHost = true,
+            accountUsername = sanitizeViewerName(
+                hostAccountUsername,
+                fallback = sanitizeViewerName(hostViewerName, fallback = DEFAULT_HOST_NAME)
+            )
+        )
+        val viewers = guestPeers.values
+            .filter { !it.closed.get() }
+            .map { peer ->
+                WatchPartyParticipant(
+                    peerId = peer.id,
+                    viewerName = sanitizeViewerName(peer.viewerName),
+                    isHost = false,
+                    accountUsername = sanitizeViewerName(
+                        peer.accountUsername,
+                        fallback = sanitizeViewerName(peer.viewerName)
+                    )
+                )
+            }
+            .sortedWith(compareBy<WatchPartyParticipant> { it.viewerName.lowercase() }.thenBy { it.peerId })
+        return listOf(hostEntry) + viewers
+    }
+
     fun currentSeq(): Long = if (role == Role.HOST) authoritativeSeq.get() else lastAppliedSeq.get()
+
+    fun currentMediaEpoch(): Long = currentMediaEpoch
+
+    fun currentMediaKind(): String = currentMediaKind
 
     /**
      * Executes [block] under the echo-loop guard so remote `play()` / `pause()` / `seek()`
@@ -490,7 +564,10 @@ class WatchPartySyncController(
         sessionToken: String,
         port: Int = 0,
         initialMetadata: WatchPartyMediaMetadata? = null,
-        hostViewerName: String = ""
+        hostViewerName: String = "",
+        initialMediaEpoch: Long = 1L,
+        initialMediaKind: String = MEDIA_KIND_MOVIE,
+        hostAccountUsername: String = ""
     ): HostEndpoint? {
         require(bindAddress.isNotBlank()) { "bindAddress must not be blank" }
         require(sessionToken.isNotBlank()) { "sessionToken must not be blank" }
@@ -522,13 +599,18 @@ class WatchPartySyncController(
                 outboundExecutor = outbound
                 heartbeatExecutor = heartbeat
                 expectedTokenBytes = sessionToken.toByteArray(Charsets.UTF_8)
-                this.hostViewerName = sanitizeViewerName(hostViewerName, fallback = "")
+                val cleanHostAccount = sanitizeViewerName(hostAccountUsername, fallback = "")
+                val cleanHostDisplay = resolveDisplayName(hostViewerName, cleanHostAccount, fallback = "")
+                this.hostAccountUsername = cleanHostAccount.ifEmpty { cleanHostDisplay }
+                this.hostViewerName = cleanHostDisplay
                 role = Role.HOST
                 sessionEndedByHost.set(false)
                 synchronized(metadataLock) {
                     sharedMetadata = initialMetadata?.sanitized() ?: WatchPartyMediaMetadata()
                     guestReceivedMetadata = WatchPartyMediaMetadata()
                 }
+                currentMediaEpoch = initialMediaEpoch.coerceAtLeast(1L)
+                currentMediaKind = sanitizeMediaKind(initialMediaKind)
                 authoritativeSeq.set(0L)
                 lastAppliedSeq.set(0L)
                 synchronized(playStateLock) {
@@ -584,7 +666,8 @@ class WatchPartySyncController(
         port: Int,
         sessionToken: String,
         syncPath: String = SYNC_PATH,
-        viewerName: String = ""
+        viewerName: String = "",
+        accountUsername: String = ""
     ): Boolean {
         require(hostAddress.isNotBlank()) { "hostAddress must not be blank" }
         require(port in 1..65535) { "port must be in 1..65535, got $port" }
@@ -599,18 +682,23 @@ class WatchPartySyncController(
 
             return try {
                 val normalizedPath = if (syncPath.startsWith("/")) syncPath else "/$syncPath"
+                val cleanAccount = sanitizeViewerName(accountUsername, fallback = "")
                 val cleanViewerName = sanitizeViewerName(viewerName, fallback = "")
                 lastGuestHost = hostAddress.trim()
                 lastGuestPort = port
                 lastGuestToken = sessionToken
                 lastGuestSyncPath = normalizedPath
                 lastGuestViewerName = cleanViewerName
+                lastGuestAccountUsername = cleanAccount
                 val encodedToken = URLEncoder.encode(sessionToken, "UTF-8")
                 val targetPath = buildString {
                     append(normalizedPath)
                     append("?token=").append(encodedToken)
                     if (cleanViewerName.isNotEmpty()) {
                         append("&name=").append(URLEncoder.encode(cleanViewerName, "UTF-8"))
+                    }
+                    if (cleanAccount.isNotEmpty()) {
+                        append("&username=").append(URLEncoder.encode(cleanAccount, "UTF-8"))
                     }
                 }
                 val safeTarget = "${hostAddress.trim()}:$port$normalizedPath"
@@ -742,7 +830,9 @@ class WatchPartySyncController(
                 }
                 val seq = authoritativeSeq.incrementAndGet()
                 resetReadyGate()
-                println("[WatchPartySync] send ${type.name} seq=$pSeq pos=${safePos}ms")
+                val actorName = sanitizeViewerName(hostViewerName, fallback = DEFAULT_HOST_NAME)
+                val actorAccount = sanitizeViewerName(hostAccountUsername, fallback = actorName)
+                println("[WatchPartySync] send ${type.name} user=$actorAccount display=$actorName seq=$pSeq pos=${safePos}ms")
                 broadcastToGuestsAsync(
                     SyncMessage(
                         type = type,
@@ -750,9 +840,12 @@ class WatchPartySyncController(
                         seq = seq,
                         origin = ORIGIN_HOST,
                         isPlaying = isPlaying,
-                        playStateSeq = pSeq
+                        playStateSeq = pSeq,
+                        viewerName = actorName,
+                        peerId = ORIGIN_HOST
                     )
                 )
+                listener.onViewerAction(actorName, type.name, safePos, ORIGIN_HOST)
             }
             Role.GUEST -> {
                 val now = System.currentTimeMillis()
@@ -807,17 +900,38 @@ class WatchPartySyncController(
         when (role) {
             Role.HOST -> {
                 val seq = authoritativeSeq.incrementAndGet()
-                val resumeFlag = shouldResumeWhenReady ?: stateProvider().isPlaying
-                if (guestPeers.isNotEmpty()) {
-                    armReadyGate(seq, safePos, resumeFlag)
+                val snap = stateProvider()
+                val resumeFlag = shouldResumeWhenReady ?: snap.isPlaying
+                recordHostSeekTarget(targetPosMs = safePos, fromPosMs = snap.posMs)
+                // Only arm the ready-gate when a caller explicitly requests ready-gated resume.
+                // Normal seamless seeks must not leave an 8-second timer that replays PLAY(oldPos).
+                if (shouldResumeWhenReady == true && guestPeers.isNotEmpty()) {
+                    armReadyGate(seq, safePos, true)
                 } else {
                     resetReadyGate()
                 }
-                val msg = SyncMessage(MessageType.SEEK, safePos, seq = seq, origin = ORIGIN_HOST, isPlaying = resumeFlag)
+                val actorName = sanitizeViewerName(hostViewerName, fallback = DEFAULT_HOST_NAME)
+                val actorAccount = sanitizeViewerName(hostAccountUsername, fallback = actorName)
+                val msg = SyncMessage(
+                    MessageType.SEEK,
+                    safePos,
+                    seq = seq,
+                    origin = ORIGIN_HOST,
+                    isPlaying = resumeFlag,
+                    viewerName = actorName,
+                    peerId = ORIGIN_HOST
+                )
+                println("[WatchPartySync] send SEEK user=$actorAccount display=$actorName pos=${safePos}ms")
                 broadcastToGuestsAsync(msg)
+                listener.onViewerAction(actorName, MessageType.SEEK.name, safePos, ORIGIN_HOST)
             }
             Role.GUEST -> {
                 resetGuestDriftState(notifyReset = true)
+                // Suppress drift correction immediately so any in-flight pre-seek Host HEARTBEAT
+                // cannot snap the Guest back forward before the Host applies this seek.
+                suppressDriftCorrectionFor(POST_SEEK_HOLDOFF_MS)
+                lastGuestLocalSeekPosMs = safePos
+                lastGuestLocalSeekAtMonoMs = monotonicNowMs()
                 val msg = SyncMessage(
                     MessageType.SEEK,
                     safePos,
@@ -938,10 +1052,77 @@ class WatchPartySyncController(
     }
 
     /**
+     * Transitions all connected Guests to a new movie/episode (or idle lobby) without ending
+     * the Watch Party session or dropping peer connections.
+     *
+     * Replaces [sharedMetadata] completely so title/year/plot/logo from the previous media
+     * item never leak into the next one.
+     */
+    fun switchHostMedia(
+        mediaEpoch: Long,
+        mediaKind: String,
+        metadata: WatchPartyMediaMetadata,
+        posMs: Long = 0L,
+        isPlaying: Boolean = false
+    ) {
+        val safeEpoch = mediaEpoch.coerceAtLeast(1L)
+        val safeKind = sanitizeMediaKind(mediaKind)
+        val cleanMeta = if (safeKind == MEDIA_KIND_IDLE) WatchPartyMediaMetadata() else metadata.sanitized()
+        val safePos = maxOf(0L, posMs)
+
+        synchronized(metadataLock) {
+            sharedMetadata = cleanMeta
+        }
+        currentMediaEpoch = safeEpoch
+        currentMediaKind = safeKind
+        lastSeekSentPosMs.set(-1L)
+        lastSeekSentAtMs.set(0L)
+        resetReadyGate()
+
+        val pSeq: Long
+        synchronized(playStateLock) {
+            canonicalIsPlaying = isPlaying && safeKind != MEDIA_KIND_IDLE
+            canonicalPlayStateSeq += 1L
+            pSeq = canonicalPlayStateSeq
+        }
+        val seq = authoritativeSeq.incrementAndGet()
+
+        if (!running.get() || role != Role.HOST || guestPeers.isEmpty()) return
+        val msg = SyncMessage(
+            type = MessageType.MEDIA_SWITCH,
+            posMs = safePos,
+            seq = seq,
+            origin = ORIGIN_HOST,
+            isPlaying = isPlaying && safeKind != MEDIA_KIND_IDLE,
+            durationMs = maxOf(0L, cleanMeta.durationMs),
+            metadata = cleanMeta.takeIf { it.hasAnyField() },
+            playStateSeq = pSeq,
+            mediaEpoch = safeEpoch,
+            mediaKind = safeKind
+        )
+        println("[WatchPartySync] Host broadcasting MEDIA_SWITCH epoch=$safeEpoch kind=$safeKind title='${cleanMeta.title}' to ${guestPeers.size} guest(s)")
+        broadcastToGuestsAsync(msg)
+    }
+
+    /**
+     * Enters Host idle (lobby) mode while preserving all connected Guest peers and tokens.
+     */
+    fun enterHostIdle(mediaEpoch: Long) {
+        switchHostMedia(
+            mediaEpoch = mediaEpoch,
+            mediaKind = MEDIA_KIND_IDLE,
+            metadata = WatchPartyMediaMetadata(),
+            posMs = 0L,
+            isPlaying = false
+        )
+    }
+
+    /**
      * Stores the latest sanitized public media metadata on the Host for future joining Guests
      * and asynchronously broadcasts a lightweight `META_UPDATE` message to connected Guests.
      */
     fun updateSharedMetadata(metadata: WatchPartyMediaMetadata) {
+        if (currentMediaKind == MEDIA_KIND_IDLE) return
         val clean = metadata.sanitized()
         if (!clean.hasAnyField()) return
         val merged: WatchPartyMediaMetadata
@@ -992,6 +1173,7 @@ class WatchPartySyncController(
         val token = lastGuestToken
         val path = lastGuestSyncPath
         val viewer = lastGuestViewerName
+        val account = lastGuestAccountUsername
         if (host.isNullOrBlank() || port !in 1..65535 || token.isNullOrBlank()) {
             return false
         }
@@ -999,7 +1181,14 @@ class WatchPartySyncController(
         println("[WatchPartySync] resync requested while offline -> reconnecting to $host:$port$path")
         Thread({
             try {
-                connectGuest(hostAddress = host, port = port, sessionToken = token, syncPath = path, viewerName = viewer)
+                connectGuest(
+                    hostAddress = host,
+                    port = port,
+                    sessionToken = token,
+                    syncPath = path,
+                    viewerName = viewer,
+                    accountUsername = account
+                )
             } finally {
                 reconnectInFlight.set(false)
             }
@@ -1152,6 +1341,14 @@ class WatchPartySyncController(
         currentHostEndpoint = null
         resetReadyGate()
         resetGuestDriftState(notifyReset = wasGuest)
+        guestAssignedPeerId = ""
+        lastGuestLocalSeekPosMs = -1L
+        lastGuestLocalSeekAtMonoMs = 0L
+        synchronized(hostSeekLock) {
+            lastHostSeekTargetMs = -1L
+            lastHostSeekFromMs = -1L
+            lastHostSeekAtMonoMs = 0L
+        }
 
         try { heartbeatTask?.cancel(true) } catch (_: Exception) {}
         heartbeatTask = null
@@ -1286,7 +1483,13 @@ class WatchPartySyncController(
             output.flush()
 
             socket.soTimeout = SOCKET_READ_TIMEOUT_MS
-            val viewerName = sanitizeViewerName(extractQueryParam(rawQuery, "name").orEmpty())
+            val rawDisplayName = extractQueryParam(rawQuery, "name").orEmpty()
+            val rawAccountUsername = extractQueryParam(rawQuery, "username").orEmpty()
+            val accountUser = sanitizeViewerName(
+                rawAccountUsername,
+                fallback = sanitizeViewerName(rawDisplayName)
+            )
+            val viewerName = resolveDisplayName(rawDisplayName, accountUser)
             val peerId = "guest-${peerCounter.incrementAndGet()}"
             val created = WsConnection(
                 id = peerId,
@@ -1294,12 +1497,13 @@ class WatchPartySyncController(
                 input = input,
                 output = output,
                 isServerSide = true,
-                viewerName = viewerName
+                viewerName = viewerName,
+                accountUsername = accountUser
             )
             conn = created
             guestPeers[peerId] = created
             val countAfterJoin = guestPeers.size
-            println("[WatchPartySync] Host accepted peer=$peerId name=$viewerName (101) connected=$countAfterJoin")
+            println("[WatchPartySync] Host accepted peer=$peerId display=$viewerName user=$accountUser (101) connected=$countAfterJoin")
             listener.onPeerCountChanged(countAfterJoin)
             listener.onViewerJoined(viewerName, peerId)
             broadcastViewerEvent(
@@ -1330,14 +1534,17 @@ class WatchPartySyncController(
             }
             val joinMsg = SyncMessage(
                 type = MessageType.JOIN_STATE,
-                posMs = maxOf(0L, snap.posMs),
+                posMs = if (currentMediaKind == MEDIA_KIND_IDLE) 0L else maxOf(0L, snap.posMs),
                 seq = authoritativeSeq.get(),
                 origin = ORIGIN_HOST,
-                isPlaying = joinPlaying,
-                durationMs = effectiveDur,
-                metadata = meta.takeIf { it.hasAnyField() },
+                isPlaying = if (currentMediaKind == MEDIA_KIND_IDLE) false else joinPlaying,
+                durationMs = if (currentMediaKind == MEDIA_KIND_IDLE) 0L else effectiveDur,
+                metadata = if (currentMediaKind == MEDIA_KIND_IDLE) null else meta.takeIf { it.hasAnyField() },
                 playStateSeq = joinPlaySeq,
-                viewerName = hostViewerName
+                viewerName = hostViewerName,
+                peerId = peerId,
+                mediaEpoch = currentMediaEpoch,
+                mediaKind = currentMediaKind
             )
             created.sendText(encodeMessage(joinMsg))
 
@@ -1484,7 +1691,7 @@ class WatchPartySyncController(
                 }
                 val canonicalSeq = authoritativeSeq.incrementAndGet()
                 resetReadyGate()
-                val livePos = stateProvider().posMs
+                val livePos = resolveAuthoritativeHostPosMs(stateProvider().posMs)
                 val authoritativePos = maxOf(0L, if (livePos > 0L) livePos else safePos)
                 val canonical = SyncMessage(
                     type = msg.type,
@@ -1492,11 +1699,14 @@ class WatchPartySyncController(
                     seq = canonicalSeq,
                     origin = ORIGIN_GUEST,
                     isPlaying = requestedPlaying,
-                    playStateSeq = pSeq
+                    playStateSeq = pSeq,
+                    viewerName = sanitizeViewerName(peer.viewerName),
+                    peerId = peer.id
                 )
-                println("[WatchPartySync] recv ${msg.type.name} seq=$pSeq -> applied")
+                println("[WatchPartySync] recv ${msg.type.name} user=${peer.accountUsername} display=${canonical.viewerName} seq=$pSeq -> applied")
                 // Broadcast authoritative state back to ALL connected Guests (including sender) to clear pending latch.
                 broadcastToGuestsAsync(canonical)
+                listener.onViewerAction(canonical.viewerName, msg.type.name, authoritativePos, peer.id)
                 armRemotePlayPauseSuppression()
                 runApplyingRemoteAction {
                     if (requestedPlaying) listener.onRemotePlay(authoritativePos, canonicalSeq, ORIGIN_GUEST)
@@ -1505,16 +1715,23 @@ class WatchPartySyncController(
             }
             MessageType.SEEK -> {
                 val canonicalSeq = authoritativeSeq.incrementAndGet()
-                val resumeFlag = msg.isPlaying ?: stateProvider().isPlaying
-                armReadyGate(canonicalSeq, safePos, resumeFlag)
+                val snap = stateProvider()
+                val resumeFlag = msg.isPlaying ?: snap.isPlaying
+                recordHostSeekTarget(targetPosMs = safePos, fromPosMs = snap.posMs)
+                // Do not arm the dead 8-second ready-gate on seamless Guest seeks.
+                resetReadyGate()
                 val canonical = SyncMessage(
                     type = MessageType.SEEK,
                     posMs = safePos,
                     seq = canonicalSeq,
                     origin = ORIGIN_GUEST,
-                    isPlaying = resumeFlag
+                    isPlaying = resumeFlag,
+                    viewerName = sanitizeViewerName(peer.viewerName),
+                    peerId = peer.id
                 )
                 broadcastToGuestsAsync(canonical)
+                println("[WatchPartySync] recv SEEK user=${peer.accountUsername} display=${canonical.viewerName} pos=${safePos}ms")
+                listener.onViewerAction(canonical.viewerName, MessageType.SEEK.name, safePos, peer.id)
                 runApplyingRemoteAction { listener.onRemoteSeek(safePos, canonicalSeq, ORIGIN_GUEST) }
             }
             MessageType.BUFFERING -> {
@@ -1543,7 +1760,7 @@ class WatchPartySyncController(
                     }
                     val reply = SyncMessage(
                         type = MessageType.HEARTBEAT,
-                        posMs = maxOf(0L, snap.posMs),
+                        posMs = resolveAuthoritativeHostPosMs(snap.posMs),
                         seq = authoritativeSeq.get(),
                         origin = ORIGIN_HOST,
                         isPlaying = authPlaying,
@@ -1568,7 +1785,7 @@ class WatchPartySyncController(
                 }
                 val snapshot = SyncMessage(
                     type = MessageType.SYNC_SNAPSHOT,
-                    posMs = maxOf(0L, snap.posMs),
+                    posMs = resolveAuthoritativeHostPosMs(snap.posMs),
                     seq = authoritativeSeq.get(),
                     origin = ORIGIN_HOST,
                     isPlaying = authPlaying,
@@ -1588,6 +1805,7 @@ class WatchPartySyncController(
             MessageType.JOIN_STATE,
             MessageType.SYNC_SNAPSHOT,
             MessageType.META_UPDATE,
+            MessageType.MEDIA_SWITCH,
             MessageType.SESSION_ENDED,
             MessageType.VIEWER_JOINED,
             MessageType.VIEWER_LEFT -> Unit
@@ -1602,7 +1820,14 @@ class WatchPartySyncController(
         when (msg.type) {
             MessageType.JOIN_STATE -> {
                 if (msg.seq > 0L) lastAppliedSeq.set(msg.seq)
+                if (msg.peerId.isNotBlank()) {
+                    guestAssignedPeerId = msg.peerId
+                }
                 val hostPlaying = msg.isPlaying ?: false
+                val joinKind = sanitizeMediaKind(msg.mediaKind.ifBlank { MEDIA_KIND_MOVIE })
+                val joinEpoch = if (msg.mediaEpoch > 0L) msg.mediaEpoch else 1L
+                currentMediaEpoch = joinEpoch
+                currentMediaKind = joinKind
                 synchronized(playStateLock) {
                     lastAppliedPlayStateSeq = maxOf(0L, msg.playStateSeq)
                     pendingLocalPlayState = null
@@ -1611,26 +1836,76 @@ class WatchPartySyncController(
                 }
                 synchronized(syncRateLock) {
                     pendingJoinHostPosMs = safePos
-                    pendingJoinHostIsPlaying = hostPlaying
+                    pendingJoinHostIsPlaying = hostPlaying && joinKind != MEDIA_KIND_IDLE
                     pendingJoinReceivedMonoMs = nowMono
-                    awaitingFirstFrameCatchUp = true
+                    awaitingFirstFrameCatchUp = joinKind != MEDIA_KIND_IDLE
                     currentNudgeMultiplier = 1.0f
                 }
-                val incomingMeta = msg.metadata ?: msg.durationMs.takeIf { it > 0L }?.let {
-                    WatchPartyMediaMetadata(durationMs = it)
+                val incomingMeta = if (joinKind == MEDIA_KIND_IDLE) {
+                    null
+                } else {
+                    msg.metadata ?: msg.durationMs.takeIf { it > 0L }?.let {
+                        WatchPartyMediaMetadata(durationMs = it)
+                    }
                 }
                 if (incomingMeta != null && incomingMeta.hasAnyField()) {
                     val merged = synchronized(metadataLock) {
-                        val next = guestReceivedMetadata.mergeWith(incomingMeta)
+                        val next = incomingMeta.sanitized()
                         guestReceivedMetadata = next
                         next
                     }
                     onMetadataUpdated?.invoke(merged)
+                } else if (joinKind == MEDIA_KIND_IDLE) {
+                    synchronized(metadataLock) {
+                        guestReceivedMetadata = WatchPartyMediaMetadata()
+                    }
+                    onMetadataUpdated?.invoke(WatchPartyMediaMetadata())
                 }
                 sendGuestRttProbeIfDue(nowMono, force = true)
                 armRemotePlayPauseSuppression()
                 runApplyingRemoteAction {
-                    listener.onJoinState(safePos, hostPlaying, msg.seq)
+                    listener.onJoinMediaContext(joinEpoch, joinKind, incomingMeta?.sanitized())
+                    listener.onJoinState(safePos, hostPlaying && joinKind != MEDIA_KIND_IDLE, msg.seq)
+                }
+            }
+            MessageType.MEDIA_SWITCH -> {
+                if (msg.seq > lastAppliedSeq.get()) {
+                    lastAppliedSeq.set(msg.seq)
+                }
+                val nextKind = sanitizeMediaKind(msg.mediaKind.ifBlank { MEDIA_KIND_MOVIE })
+                val nextEpoch = if (msg.mediaEpoch > 0L) msg.mediaEpoch else (currentMediaEpoch + 1L)
+                val hostPlaying = (msg.isPlaying == true) && nextKind != MEDIA_KIND_IDLE
+                currentMediaEpoch = nextEpoch
+                currentMediaKind = nextKind
+                synchronized(playStateLock) {
+                    if (msg.playStateSeq > lastAppliedPlayStateSeq) {
+                        lastAppliedPlayStateSeq = msg.playStateSeq
+                    }
+                    pendingLocalPlayState = null
+                    pendingLocalPlayStateSentAtMs = 0L
+                    consecutivePlayStateMismatchCount = 0
+                }
+                synchronized(syncRateLock) {
+                    pendingJoinHostPosMs = safePos
+                    pendingJoinHostIsPlaying = hostPlaying
+                    pendingJoinReceivedMonoMs = nowMono
+                    awaitingFirstFrameCatchUp = nextKind != MEDIA_KIND_IDLE
+                    currentNudgeMultiplier = 1.0f
+                }
+                val freshMeta = if (nextKind == MEDIA_KIND_IDLE) {
+                    WatchPartyMediaMetadata()
+                } else {
+                    (msg.metadata ?: WatchPartyMediaMetadata(durationMs = msg.durationMs)).sanitized()
+                }
+                synchronized(metadataLock) {
+                    guestReceivedMetadata = freshMeta
+                }
+                resetGuestDriftState(notifyReset = true)
+                armRemotePlayPauseSuppression()
+                onMetadataUpdated?.invoke(freshMeta)
+                println("[WatchPartySync] Guest received MEDIA_SWITCH epoch=$nextEpoch kind=$nextKind title='${freshMeta.title}'")
+                runApplyingRemoteAction {
+                    listener.onMediaSwitch(nextEpoch, nextKind, freshMeta, safePos, hostPlaying, msg.seq)
                 }
             }
             MessageType.META_UPDATE -> {
@@ -1682,6 +1957,9 @@ class WatchPartySyncController(
                 resetGuestDriftState(notifyReset = true)
                 armRemotePlayPauseSuppression()
                 println("[WatchPartySync] recv ${msg.type.name} seq=${msg.playStateSeq} -> applied")
+                if (msg.viewerName.isNotBlank()) {
+                    listener.onViewerAction(sanitizeViewerName(msg.viewerName), msg.type.name, safePos, msg.peerId)
+                }
                 runApplyingRemoteAction {
                     if (targetPlaying) listener.onRemotePlay(safePos, msg.seq, origin)
                     else listener.onRemotePause(safePos, msg.seq, origin)
@@ -1690,6 +1968,21 @@ class WatchPartySyncController(
             MessageType.SEEK -> {
                 if (!acceptGuestSeq(msg.seq)) return
                 resetGuestDriftState(notifyReset = true)
+                suppressDriftCorrectionFor(POST_SEEK_HOLDOFF_MS)
+                if (msg.viewerName.isNotBlank()) {
+                    listener.onViewerAction(sanitizeViewerName(msg.viewerName), MessageType.SEEK.name, safePos, msg.peerId)
+                }
+                val myPeerId = guestAssignedPeerId
+                val isSelfEchoByPeerId = myPeerId.isNotEmpty() && msg.peerId == myPeerId
+                val isSelfEchoByRecentPos = myPeerId.isEmpty() &&
+                    origin == ORIGIN_GUEST &&
+                    lastGuestLocalSeekPosMs == safePos &&
+                    (nowMono - lastGuestLocalSeekAtMonoMs) in 0L..POST_SEEK_HOLDOFF_MS
+                if (isSelfEchoByPeerId || isSelfEchoByRecentPos) {
+                    // Sender already sought locally; applying the echoed SEEK would snap playback
+                    // backward to safePos after it has already played for 1-3 seconds.
+                    return
+                }
                 runApplyingRemoteAction { listener.onRemoteSeek(safePos, msg.seq, origin) }
             }
             MessageType.BUFFERING -> {
@@ -1733,7 +2026,12 @@ class WatchPartySyncController(
             }
             MessageType.REQUEST_SYNC -> Unit
             MessageType.HEARTBEAT -> {
-                if (msg.seq > lastAppliedSeq.get()) {
+                val currentSeq = lastAppliedSeq.get()
+                if (msg.seq > 0L && msg.seq < currentSeq) {
+                    // Stale pre-seek heartbeat generated before the latest SEEK/action; ignore completely.
+                    return
+                }
+                if (msg.seq > currentSeq) {
                     lastAppliedSeq.set(msg.seq)
                 }
                 if (msg.clientEchoTs > 0L) {
@@ -1991,6 +2289,42 @@ class WatchPartySyncController(
         }
     }
 
+    private fun recordHostSeekTarget(targetPosMs: Long, fromPosMs: Long) {
+        synchronized(hostSeekLock) {
+            lastHostSeekTargetMs = maxOf(0L, targetPosMs)
+            lastHostSeekFromMs = maxOf(0L, fromPosMs)
+            lastHostSeekAtMonoMs = monotonicNowMs()
+        }
+    }
+
+    internal fun resolveAuthoritativeHostPosMs(livePosMs: Long): Long {
+        val safeLive = maxOf(0L, livePosMs)
+        val nowMono = monotonicNowMs()
+        return synchronized(hostSeekLock) {
+            val target = lastHostSeekTargetMs
+            if (target < 0L) return@synchronized safeLive
+            if ((nowMono - lastHostSeekAtMonoMs) >= POST_SEEK_HOLDOFF_MS) {
+                lastHostSeekTargetMs = -1L
+                lastHostSeekFromMs = -1L
+                return@synchronized safeLive
+            }
+            val accept = shouldAcceptSeekTimeTick(
+                newTimeMs = safeLive,
+                pendingTargetMs = target,
+                pendingFromMs = lastHostSeekFromMs,
+                elapsedSinceSeekMs = nowMono - lastHostSeekAtMonoMs
+            )
+            if (accept) {
+                lastHostSeekTargetMs = -1L
+                lastHostSeekFromMs = -1L
+                safeLive
+            } else {
+                // Host decoder has not landed on the seek target yet; never broadcast stale pre-seek pos.
+                target
+            }
+        }
+    }
+
     private fun resetReadyGate() {
         synchronized(readyGateLock) {
             pendingReadySeq = -1L
@@ -2057,7 +2391,7 @@ class WatchPartySyncController(
         }
         val hb = SyncMessage(
             type = MessageType.HEARTBEAT,
-            posMs = maxOf(0L, snap.posMs),
+            posMs = resolveAuthoritativeHostPosMs(snap.posMs),
             seq = authoritativeSeq.get(),
             origin = ORIGIN_HOST,
             isPlaying = authPlaying,
@@ -2071,7 +2405,7 @@ class WatchPartySyncController(
         peer.close()
         if (!removed) return
         val remaining = guestPeers.size
-        println("[WatchPartySync] Host peer disconnected peer=${peer.id} name=${peer.viewerName} reason=$disconnectReason connected=$remaining")
+        println("[WatchPartySync] Host peer disconnected peer=${peer.id} display=${peer.viewerName} user=${peer.accountUsername} reason=$disconnectReason connected=$remaining")
         listener.onPeerCountChanged(remaining)
         if (running.get()) {
             listener.onViewerLeft(peer.viewerName, peer.id)
@@ -2237,7 +2571,11 @@ class WatchPartySyncController(
         const val SYNC_PATH = "/sync"
         const val ORIGIN_HOST = "host"
         const val ORIGIN_GUEST = "guest"
+        const val MEDIA_KIND_MOVIE = "movie"
+        const val MEDIA_KIND_EPISODE = "episode"
+        const val MEDIA_KIND_IDLE = "idle"
         const val DEFAULT_VIEWER_NAME = "Guest"
+        const val DEFAULT_HOST_NAME = "Host"
         const val MAX_VIEWER_NAME_CHARS = 48
         const val DEFAULT_DRIFT_TOLERANCE_MS = 2_500L
         const val DEFAULT_HARD_SEEK_DRIFT_MS = 2_500L
@@ -2251,6 +2589,8 @@ class WatchPartySyncController(
         const val NUDGE_STRONG_DELTA = 0.08f
         const val DEFAULT_TRACK_SWITCH_SUPPRESS_MS = 3_200L
         const val POST_RESYNC_HOLDOFF_MS = 1_800L
+        const val POST_SEEK_HOLDOFF_MS = 3_500L
+        const val HOST_SEEK_SETTLED_TOLERANCE_MS = 4_000L
 
         private const val WS_MAGIC_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
         private const val OPCODE_TEXT = 0x1
@@ -2281,6 +2621,14 @@ class WatchPartySyncController(
         private val FRAME_RANDOM = SecureRandom()
         private val WHITESPACE_REGEX = Regex("\\s+")
 
+        fun sanitizeMediaKind(raw: String): String {
+            return when (raw.trim().lowercase()) {
+                MEDIA_KIND_EPISODE -> MEDIA_KIND_EPISODE
+                MEDIA_KIND_IDLE -> MEDIA_KIND_IDLE
+                else -> MEDIA_KIND_MOVIE
+            }
+        }
+
         fun sanitizeViewerName(raw: String, fallback: String = DEFAULT_VIEWER_NAME): String {
             val cleaned = buildString(raw.length) {
                 for (ch in raw) {
@@ -2291,6 +2639,20 @@ class WatchPartySyncController(
                 }
             }.replace(WHITESPACE_REGEX, " ").trim().take(MAX_VIEWER_NAME_CHARS).trim()
             return cleaned.ifEmpty { fallback }
+        }
+
+        /**
+         * Resolves the UI display name shown to Watch Party participants: uses [nickname] when
+         * non-blank, otherwise falls back to the canonical [accountUsername].
+         */
+        fun resolveDisplayName(
+            nickname: String,
+            accountUsername: String,
+            fallback: String = DEFAULT_VIEWER_NAME
+        ): String {
+            val cleanNick = sanitizeViewerName(nickname, fallback = "")
+            if (cleanNick.isNotEmpty()) return cleanNick
+            return sanitizeViewerName(accountUsername, fallback = fallback)
         }
 
         private fun monotonicNowMs(): Long = System.nanoTime() / 1_000_000L
@@ -2345,6 +2707,15 @@ class WatchPartySyncController(
                 if (msg.peerId.isNotEmpty()) {
                     append(",\"peerId\":\"")
                     append(escapeJson(msg.peerId))
+                    append('"')
+                }
+                if (msg.mediaEpoch > 0L) {
+                    append(",\"mediaEpoch\":")
+                    append(msg.mediaEpoch)
+                }
+                if (msg.mediaKind.isNotEmpty()) {
+                    append(",\"mediaKind\":\"")
+                    append(escapeJson(msg.mediaKind))
                     append('"')
                 }
                 if (msg.isPlaying != null) {
@@ -2438,6 +2809,8 @@ class WatchPartySyncController(
             val playStateSeq = (fields["playStateSeq"] as? Number)?.toLong() ?: 0L
             val viewerName = (fields["viewerName"] as? String).orEmpty()
             val peerId = (fields["peerId"] as? String).orEmpty()
+            val mediaEpoch = (fields["mediaEpoch"] as? Number)?.toLong() ?: 0L
+            val mediaKind = (fields["mediaKind"] as? String).orEmpty()
             val meta = WatchPartyMediaMetadata(
                 title = (fields["title"] as? String).orEmpty(),
                 durationMs = durationMs,
@@ -2464,7 +2837,9 @@ class WatchPartySyncController(
                 reason = reason,
                 playStateSeq = playStateSeq,
                 viewerName = viewerName,
-                peerId = peerId
+                peerId = peerId,
+                mediaEpoch = mediaEpoch,
+                mediaKind = mediaKind
             )
         }
 
