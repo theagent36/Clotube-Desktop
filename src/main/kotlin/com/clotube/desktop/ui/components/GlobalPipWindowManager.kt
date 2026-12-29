@@ -45,6 +45,7 @@ object GlobalPipWindowManager {
     @Volatile private var onExpandCallback: (() -> Unit)? = null
     @Volatile private var onCloseCallback: (() -> Unit)? = null
     @Volatile var requestRestoreMainWindow: (() -> Unit)? = null
+    @Volatile var requestOpenChatFromPip: (() -> Unit)? = null
 
     val isGlobalWindowShowing: Boolean
         get() {
@@ -94,6 +95,11 @@ object GlobalPipWindowManager {
 
     fun triggerClose() {
         onCloseCallback?.invoke()
+    }
+
+    fun triggerOpenChat() {
+        requestRestoreMainWindow?.invoke()
+        requestOpenChatFromPip?.invoke()
     }
 
     fun clear() {

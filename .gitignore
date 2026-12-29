@@ -71,6 +71,8 @@ target/
 *.tar.gz
 
 # Temporary Drafts, Release Notes, Source Bundles & Crash Logs
+release_notes*.md
+release_note*.md
 release_notes_temp.md
 release_note_temp.md
 release_notes_v*.md

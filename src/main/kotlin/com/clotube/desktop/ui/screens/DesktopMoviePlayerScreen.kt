@@ -90,6 +90,7 @@ import com.clotube.desktop.ui.components.SubtitleCanvasOverlay
 import com.clotube.desktop.ui.components.SubtitleScaleOsdBadge
 import com.clotube.desktop.ui.components.VideoPlaybackStatsContent
 import com.clotube.desktop.ui.components.WatchPartyCallbackBridge
+import com.clotube.desktop.ui.components.WatchPartyChatDrawer
 import com.clotube.desktop.ui.components.WatchPartyPipSnapshot
 import com.clotube.desktop.ui.components.WatchPartyViewerNotificationOverlay
 import com.clotube.desktop.ui.components.onCtrlScrollSubtitleScale
@@ -106,6 +107,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
 import com.clotube.desktop.auth.DesktopAuthManager
+import com.clotube.desktop.chat.WatchPartyChatManager
 import com.clotube.desktop.data.DesktopAppSettings
 import com.clotube.desktop.data.DesktopOnlineMetadataResolver
 import com.clotube.desktop.data.DesktopSequenceManager
@@ -268,6 +270,15 @@ fun DesktopMoviePlayerScreen(
         WatchPartySyncController.resolveDisplayName(nick, localAccountUsername)
     }
     val viewerNotificationState = rememberWatchPartyViewerNotificationState(currentPlayingMovie.id)
+    val latestViewerNotificationState by rememberUpdatedState(viewerNotificationState)
+    androidx.compose.runtime.DisposableEffect(viewerNotificationState) {
+        val unregister = WatchPartyChatManager.addChatToastListener { sender, preview ->
+            latestViewerNotificationState.enqueueChatMessage(sender, preview) {
+                WatchPartyChatManager.openDrawer()
+            }
+        }
+        onDispose { unregister() }
+    }
     var guestMeta by remember(guestStreamUrl) {
         mutableStateOf(reusedWatchPartyMeta ?: WatchPartyMediaMetadata())
     }
@@ -1565,7 +1576,7 @@ fun DesktopMoviePlayerScreen(
     DisposableEffect(activePlayer, isFullscreen, showSettingsMenu, seekStepMs, areVideoControlsReady) {
         val dispatcher = KeyEventDispatcher { e ->
             val p = activePlayer
-            if (handedOffToPip || (p != null && latestIsPlayerOwnedByPip(p))) {
+            if (handedOffToPip || (p != null && latestIsPlayerOwnedByPip(p)) || WatchPartyChatManager.isComposerFocused) {
                 return@KeyEventDispatcher false
             }
             if (e.id == KeyEvent.KEY_PRESSED) {
@@ -1872,8 +1883,13 @@ fun DesktopMoviePlayerScreen(
                                     overflow = TextOverflow.Ellipsis,
                                     modifier = Modifier
                                         .align(Alignment.Center)
-                                        .padding(horizontal = 56.dp)
+                                        .padding(horizontal = 108.dp)
                                 )
+                                if (isWatchPartyHostActive || isGuestMode) {
+                                    PlayerTopRightChatButton(
+                                        modifier = Modifier.align(Alignment.CenterEnd)
+                                    )
+                                }
                             }
 
                             // Bottom Transport Bar
@@ -2106,19 +2122,39 @@ fun DesktopMoviePlayerScreen(
                     }
                 }
 
+                val isInWatchPartyFs = isWatchPartyHostActive || isGuestMode
+                val showFsChatWhenHidden = isInWatchPartyFs &&
+                    (WatchPartyChatManager.isDrawerOpen || WatchPartyChatManager.unreadCount > 0) &&
+                    !(controlsVisible || isScrubbing || showSettingsMenu)
+                if (showFsChatWhenHidden) {
+                    PlayerTopRightChatButton(
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .padding(top = 20.dp, end = 24.dp)
+                            .zIndex(13f)
+                    )
+                }
+
                 if (!isMovieInitialOverlayActive) {
                     val fullscreenTopRightDarkScrim = when {
                         showPauseOverlay -> 0.53f
                         controlsVisible || isScrubbing || showSettingsMenu -> 0.62f
                         else -> 0f
                     }
+                    val fsChatRowVisible = controlsVisible || isScrubbing || showSettingsMenu ||
+                        (isInWatchPartyFs && (WatchPartyChatManager.isDrawerOpen || WatchPartyChatManager.unreadCount > 0))
+                    val fsToastTopPadding by animateDpAsState(
+                        targetValue = if (fsChatRowVisible) 60.dp else 24.dp,
+                        animationSpec = tween(durationMillis = 180),
+                        label = "MovieFsToastTopPadding"
+                    )
                     WatchPartyViewerNotificationOverlay(
                         state = viewerNotificationState,
                         player = activePlayer,
                         viewportSize = videoViewportSize,
                         darkScrimAlpha = fullscreenTopRightDarkScrim,
-                        topPadding = 29.dp,
-                        endPadding = 24.dp,
+                        topPadding = fsToastTopPadding,
+                        endPadding = if (isInWatchPartyFs && WatchPartyChatManager.isDrawerOpen) 364.dp else 24.dp,
                         fontSize = 15.sp,
                         modifier = Modifier
                             .align(Alignment.TopEnd)
@@ -2184,42 +2220,51 @@ fun DesktopMoviePlayerScreen(
                         )
                     }
 
-                    Surface(
-                        shape = RoundedCornerShape(20.dp),
-                        color = Color(0xFF0E131C),
-                        border = BorderStroke(1.dp, Color(0xFF1B2433))
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(7.dp)
+                        Surface(
+                            shape = RoundedCornerShape(20.dp),
+                            color = Color(0xFF0E131C),
+                            border = BorderStroke(1.dp, Color(0xFF1B2433))
                         ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(6.dp)
-                                    .clip(CircleShape)
-                                    .background(
-                                        when {
-                                            isGuestMode -> Color(0xFF38BDF8)
-                                            isWatchPartyHostActive -> Color(0xFF38BDF8)
-                                            activePlayer == null -> Color(0xFF64748B)
-                                            else -> Color(0xFF10B981)
-                                        }
-                                    )
-                            )
-                            Text(
-                                text = when {
-                                    isGuestMode -> "Watch Together • Guest${if (watchPartyStatusText.isNotBlank()) " ($watchPartyStatusText)" else ""}"
-                                    isWatchPartyHostActive -> "Watch Together • $watchPartyGuestCount joined"
-                                    activePlayer == null -> "Direct Stream Ready"
-                                    activePlayer.engineType == VideoEngineType.LIBMPV && activePlayer.handlesNativeHdrToneMapping -> "libmpv • GPU HDR Active"
-                                    activePlayer.engineType == VideoEngineType.LIBMPV -> "libmpv • SW Fallback Active"
-                                    else -> "LibVLC • Direct Stream Active"
-                                },
-                                color = Color(0xFFCBD5E1),
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.Medium
-                            )
+                            Row(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(7.dp)
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(6.dp)
+                                        .clip(CircleShape)
+                                        .background(
+                                            when {
+                                                isGuestMode -> Color(0xFF38BDF8)
+                                                isWatchPartyHostActive -> Color(0xFF38BDF8)
+                                                activePlayer == null -> Color(0xFF64748B)
+                                                else -> Color(0xFF10B981)
+                                            }
+                                        )
+                                )
+                                Text(
+                                    text = when {
+                                        isGuestMode -> "Watch Together • Guest${if (watchPartyStatusText.isNotBlank()) " ($watchPartyStatusText)" else ""}"
+                                        isWatchPartyHostActive -> "Watch Together • $watchPartyGuestCount joined"
+                                        activePlayer == null -> "Direct Stream Ready"
+                                        activePlayer.engineType == VideoEngineType.LIBMPV && activePlayer.handlesNativeHdrToneMapping -> "libmpv • GPU HDR Active"
+                                        activePlayer.engineType == VideoEngineType.LIBMPV -> "libmpv • SW Fallback Active"
+                                        else -> "LibVLC • Direct Stream Active"
+                                    },
+                                    color = Color(0xFFCBD5E1),
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Medium
+                                )
+                            }
+                        }
+
+                        if (isWatchPartyHostActive || isGuestMode) {
+                            PlayerTopRightChatButton()
                         }
                     }
                 }
@@ -2876,30 +2921,144 @@ fun DesktopMoviePlayerScreen(
                         }
                     }
 
-                    // RIGHT COLUMN: "Movies in the Drive" Liquid Glass Rail (Host/solo) or reserved empty chat slot (Guest)
+                    // RIGHT COLUMN: Full-height docked Watch Party Chat (Viewer) or spring slide-down Movies rail + Chat (Host/Solo)
                     if (isGuestMode) {
                         Box(
                             modifier = Modifier
                                 .weight(0.32f)
                                 .fillMaxHeight()
-                        )
+                        ) {
+                            WatchPartyChatDrawer(
+                                visible = WatchPartyChatManager.isDrawerOpen,
+                                isDocked = true,
+                                showHostClosedModal = false,
+                                hasActiveVideo = true,
+                                currentMoviePosMsProvider = effectiveCurrentTimeMs,
+                                onOpenHostPanel = { WatchPartyChatManager.isHostPanelOpen = true },
+                                onClose = { WatchPartyChatManager.closeDrawer() },
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        }
                     } else {
+                        val isHostChatOpen = isWatchPartyHostActive && WatchPartyChatManager.isDrawerOpen
+                        var moviesTrayExpanded by remember { mutableStateOf(false) }
+                        LaunchedEffect(isHostChatOpen) {
+                            if (isHostChatOpen) moviesTrayExpanded = false
+                        }
+                        val hostChatPresence by animateFloatAsState(
+                            targetValue = if (isHostChatOpen) 1f else 0f,
+                            animationSpec = FluidMotionKit.SilkSpring,
+                            label = "host_docked_chat_presence"
+                        )
+                        val moviesTrayWeight by animateFloatAsState(
+                            targetValue = when {
+                                !isHostChatOpen -> 1f
+                                moviesTrayExpanded -> 0.36f
+                                else -> 0.001f
+                            },
+                            animationSpec = FluidMotionKit.SilkSpring,
+                            label = "host_movies_rail_weight"
+                        )
                         val railDividerBrush = remember {
                             Brush.horizontalGradient(
                                 colors = listOf(Color.Transparent, Color(0x28FFFFFF), Color.Transparent)
                             )
                         }
 
-                        Box(
+                        Column(
                             modifier = Modifier
                                 .weight(0.32f)
-                                .fillMaxHeight()
+                                .fillMaxHeight(),
+                            verticalArrangement = Arrangement.spacedBy(if (isHostChatOpen) 8.dp else 0.dp)
                         ) {
+                            if (isHostChatOpen || hostChatPresence > 0.01f) {
+                                val chatWeight = (1f - moviesTrayWeight).coerceAtLeast(0.001f)
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .weight(if (isHostChatOpen) chatWeight else hostChatPresence.coerceAtLeast(0.001f))
+                                ) {
+                                    WatchPartyChatDrawer(
+                                        visible = isHostChatOpen,
+                                        isDocked = true,
+                                        showHostClosedModal = false,
+                                        hasActiveVideo = true,
+                                        currentMoviePosMsProvider = effectiveCurrentTimeMs,
+                                        onOpenHostPanel = { WatchPartyChatManager.isHostPanelOpen = true },
+                                        onClose = { WatchPartyChatManager.closeDrawer() },
+                                        modifier = Modifier.fillMaxSize()
+                                    )
+                                }
+                            }
+
+                            if (isHostChatOpen) {
+                                // Compact peeking handle so the Host can pull Movies back up anytime without closing Chat.
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(12.dp))
+                                        .background(Color(0x9910141E))
+                                        .border(0.5.dp, Color(0x1FFFFFFF), RoundedCornerShape(12.dp))
+                                        .pointerHoverIcon(PointerIcon.Hand)
+                                        .clickable { moviesTrayExpanded = !moviesTrayExpanded }
+                                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        Text(
+                                            text = "Movies in the Drive",
+                                            color = Color(0xFFE2E8F0),
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.SemiBold
+                                        )
+                                        Text(
+                                            text = "${allMovies.size}",
+                                            color = ClotubeStudioTokens.TextMuted,
+                                            fontSize = 10.sp,
+                                            style = ClotubeStudioTokens.TabularNumericStyle
+                                        )
+                                    }
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(3.dp)
+                                    ) {
+                                        Text(
+                                            text = if (moviesTrayExpanded) "Hide" else "Show Movies",
+                                            color = ClotubeStudioTokens.SoftIce,
+                                            fontSize = 10.sp,
+                                            fontWeight = FontWeight.SemiBold
+                                        )
+                                        Icon(
+                                            imageVector = if (moviesTrayExpanded) Icons.Rounded.KeyboardArrowDown else Icons.Rounded.KeyboardArrowUp,
+                                            contentDescription = if (moviesTrayExpanded) "Collapse Movies list" else "Expand Movies list",
+                                            tint = ClotubeStudioTokens.SoftIce,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                    }
+                                }
+                            }
+
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .weight(moviesTrayWeight.coerceAtLeast(0.001f))
+                                    .graphicsLayer {
+                                        val p = if (isHostChatOpen && !moviesTrayExpanded) 0f else 1f
+                                        translationY = if (isHostChatOpen && !moviesTrayExpanded) 24f * density else 0f
+                                        alpha = if (isHostChatOpen && !moviesTrayExpanded) 0f else p
+                                    }
+                            ) {
+                            if (!isHostChatOpen || moviesTrayExpanded || moviesTrayWeight > 0.08f) {
                             Column(
                                 modifier = Modifier
                                     .fillMaxSize()
-                                    .padding(horizontal = 14.dp, vertical = 16.dp)
+                                    .padding(horizontal = 14.dp, vertical = if (isHostChatOpen) 6.dp else 16.dp)
                             ) {
+                                if (!isHostChatOpen) {
                                 Row(
                                     modifier = Modifier
                                         .fillMaxWidth()
@@ -2948,6 +3107,7 @@ fun DesktopMoviePlayerScreen(
                                         .background(railDividerBrush)
                                 )
                                 Spacer(modifier = Modifier.height(10.dp))
+                                }
 
                                 // Scrollable Liquid Glass Movie List
                                 val playlistListState = rememberLazyListState()
@@ -3206,6 +3366,8 @@ fun DesktopMoviePlayerScreen(
                                     }
                                 }
                             }
+                            }
+                            }
                         }
                     }
                 }
@@ -3219,6 +3381,111 @@ fun DesktopMoviePlayerScreen(
                 .align(Alignment.TopEnd)
                 .padding(top = 28.dp, end = 32.dp)
         )
+    }
+}
+
+/**
+ * Compact Studio Obsidian Chat toggle button shared by Movie player, Series player,
+ * and non-player Library views so Chat always sits cleanly at the top-right without
+ * obstructing the video viewport center-right edge.
+ */
+@Composable
+internal fun PlayerTopRightChatButton(
+    isCompact: Boolean = false,
+    modifier: Modifier = Modifier
+) {
+    val unreadCount = WatchPartyChatManager.unreadCount
+    val isDrawerOpen = WatchPartyChatManager.isDrawerOpen
+    val isActive = WatchPartyChatManager.isConnected || WatchPartyChatManager.isHosting
+    val interactionSource = remember { MutableInteractionSource() }
+    val isHovered by interactionSource.collectIsHoveredAsState()
+
+    val bgColor = when {
+        isDrawerOpen -> Color(0xE6182A46)
+        isHovered -> Color(0xF0151D2B)
+        else -> Color(0xD60E131C)
+    }
+    val borderColor = when {
+        isDrawerOpen || (unreadCount > 0 && !isDrawerOpen) -> ClotubeStudioTokens.CinemaCobalt
+        isHovered -> Color(0x55FFFFFF)
+        else -> Color(0x2EFFFFFF)
+    }
+    val fgColor = if (isDrawerOpen || unreadCount > 0) ClotubeStudioTokens.SoftIce else Color(0xFFE2E8F0)
+
+    Surface(
+        shape = RoundedCornerShape(20.dp),
+        color = bgColor,
+        border = BorderStroke(1.dp, borderColor),
+        modifier = modifier
+            .clip(RoundedCornerShape(20.dp))
+            .pointerHoverIcon(PointerIcon.Hand)
+            .clickable(
+                interactionSource = interactionSource,
+                indication = null
+            ) {
+                if (isDrawerOpen) {
+                    WatchPartyChatManager.closeDrawer()
+                } else {
+                    WatchPartyChatManager.openDrawer()
+                }
+            }
+    ) {
+        Row(
+            modifier = Modifier.padding(
+                horizontal = if (isCompact) 10.dp else 12.dp,
+                vertical = if (isCompact) 5.dp else 6.dp
+            ),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Icon(
+                imageVector = if (isDrawerOpen || unreadCount > 0) {
+                    Icons.Rounded.ChatBubble
+                } else {
+                    Icons.Rounded.ChatBubbleOutline
+                },
+                contentDescription = "Toggle Watch Party Chat",
+                tint = fgColor,
+                modifier = Modifier.size(13.dp)
+            )
+            Text(
+                text = "Chat",
+                color = fgColor,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1
+            )
+            when {
+                unreadCount > 0 && !isDrawerOpen -> {
+                    Box(
+                        modifier = Modifier
+                            .defaultMinSize(minWidth = 17.dp)
+                            .height(17.dp)
+                            .clip(CircleShape)
+                            .background(ClotubeStudioTokens.CinemaCobalt)
+                            .padding(horizontal = 4.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = if (unreadCount > 99) "99+" else "$unreadCount",
+                            color = Color.White,
+                            fontSize = 9.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            style = ClotubeStudioTokens.TabularNumericStyle,
+                            maxLines = 1
+                        )
+                    }
+                }
+                isActive -> {
+                    Box(
+                        modifier = Modifier
+                            .size(6.dp)
+                            .clip(CircleShape)
+                            .background(Color(0xFF34D399))
+                    )
+                }
+            }
+        }
     }
 }
 

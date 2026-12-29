@@ -4,6 +4,7 @@ import androidx.compose.animation.Animatable as ColorAnimatable
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutLinearInEasing
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
@@ -18,6 +19,7 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -29,6 +31,8 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.asSkiaBitmap
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.PointerIcon
+import androidx.compose.ui.input.pointer.pointerHoverIcon
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.TextStyle
@@ -58,11 +62,12 @@ data class WatchPartyViewerNotification(
     val id: Long,
     val viewerName: String,
     val isJoin: Boolean = true,
-    val actionText: String = ""
+    val actionText: String = "",
+    val onClick: (() -> Unit)? = null
 ) {
     val displayText: String
         get() = if (actionText.isNotBlank()) {
-            "$viewerName $actionText"
+            if (actionText.startsWith(":")) "$viewerName$actionText" else "$viewerName $actionText"
         } else if (isJoin) {
             "$viewerName joined"
         } else {
@@ -282,6 +287,23 @@ class WatchPartyViewerNotificationState {
                 id = nextId++,
                 viewerName = cleanName,
                 actionText = label
+            )
+        )
+        wakeSignal.trySend(Unit)
+    }
+
+    fun enqueueChatMessage(senderDisplayName: String, preview: String, onClick: (() -> Unit)? = null) {
+        val cleanName = WatchPartySyncController.sanitizeViewerName(senderDisplayName, fallback = "Member")
+        val normalized = preview.replace(Regex("\\s+"), " ").trim()
+        val shortPreview = if (normalized.length > 60) normalized.take(59).trimEnd() + "…" else normalized
+        if (shortPreview.isEmpty()) return
+        val formattedAction = if (shortPreview.startsWith("sent a ")) shortPreview else ": $shortPreview"
+        scheduler.enqueue(
+            WatchPartyViewerNotification(
+                id = nextId++,
+                viewerName = cleanName,
+                actionText = formattedAction,
+                onClick = onClick
             )
         )
         wakeSignal.trySend(Unit)
@@ -578,6 +600,7 @@ private fun WatchPartyViewerFeedRow(
         }
     }
 
+    val currentOnClick by rememberUpdatedState(entry.notification.onClick)
     Text(
         text = entry.notification.displayText,
         color = textColorAnim.value,
@@ -592,6 +615,15 @@ private fun WatchPartyViewerFeedRow(
                 measuredTextSize = measured
                 onRowHeightMeasured(measured.height.toFloat())
             }
+            .then(
+                if (currentOnClick != null) {
+                    Modifier
+                        .pointerHoverIcon(PointerIcon.Hand)
+                        .clickable { currentOnClick?.invoke() }
+                } else {
+                    Modifier
+                }
+            )
             .graphicsLayer {
                 val slidePx = size.width + endPaddingPx + exitExtraPx
                 translationX = entry.slideProgress.value * slidePx

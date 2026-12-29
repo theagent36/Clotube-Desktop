@@ -9,6 +9,7 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
@@ -26,6 +27,7 @@ import androidx.compose.ui.window.WindowPosition
 import androidx.compose.ui.window.application
 import androidx.compose.ui.window.rememberWindowState
 import com.clotube.desktop.auth.DesktopAuthManager
+import com.clotube.desktop.chat.WatchPartyChatManager
 import com.clotube.desktop.data.DesktopAppSettings
 import com.clotube.desktop.data.DesktopWatchHistoryManager
 import com.clotube.desktop.data.DesktopWatchHistorySync
@@ -319,6 +321,7 @@ fun main() {
     Runtime.getRuntime().addShutdownHook(Thread({
         try {
             DesktopWatchHistorySync.flushBlockingOnWindowClose(isProcessExit = true)
+            WatchPartyChatManager.shutdownOnExit()
             WatchPartyHostManager.stopHostSession("host_closed")
             LocalStreamServer.stop()
         } catch (_: Throwable) {}
@@ -418,6 +421,9 @@ fun main() {
                                 GlobalPipWindowManager.clear()
                             } catch (_: Throwable) {}
                             try {
+                                WatchPartyChatManager.shutdownOnExit()
+                            } catch (_: Throwable) {}
+                            try {
                                 WatchPartyHostManager.stopHostSession("host_closed")
                             } catch (_: Throwable) {}
                             try {
@@ -475,6 +481,70 @@ fun main() {
                             awtWindowRef?.requestFocus()
                         } catch (_: Throwable) {}
                     }
+                }
+                GlobalPipWindowManager.requestOpenChatFromPip = {
+                    WatchPartyChatManager.openDrawer()
+                }
+            }
+
+            DisposableEffect(window) {
+                val dropListener = object : java.awt.dnd.DropTargetAdapter() {
+                    private fun canAccept(flavorSupport: Boolean): Boolean {
+                        return WatchPartyChatManager.isDrawerOpen &&
+                            WatchPartyChatManager.isConnected &&
+                            flavorSupport
+                    }
+
+                    override fun dragEnter(dtde: java.awt.dnd.DropTargetDragEvent) {
+                        if (canAccept(dtde.isDataFlavorSupported(java.awt.datatransfer.DataFlavor.javaFileListFlavor))) {
+                            WatchPartyChatManager.isDragOverChatDrawer = true
+                            dtde.acceptDrag(java.awt.dnd.DnDConstants.ACTION_COPY)
+                        } else {
+                            WatchPartyChatManager.isDragOverChatDrawer = false
+                            dtde.rejectDrag()
+                        }
+                    }
+
+                    override fun dragOver(dtde: java.awt.dnd.DropTargetDragEvent) {
+                        if (canAccept(dtde.isDataFlavorSupported(java.awt.datatransfer.DataFlavor.javaFileListFlavor))) {
+                            WatchPartyChatManager.isDragOverChatDrawer = true
+                            dtde.acceptDrag(java.awt.dnd.DnDConstants.ACTION_COPY)
+                        } else {
+                            WatchPartyChatManager.isDragOverChatDrawer = false
+                            dtde.rejectDrag()
+                        }
+                    }
+
+                    override fun dragExit(dte: java.awt.dnd.DropTargetEvent) {
+                        WatchPartyChatManager.isDragOverChatDrawer = false
+                    }
+
+                    override fun drop(dtde: java.awt.dnd.DropTargetDropEvent) {
+                        WatchPartyChatManager.isDragOverChatDrawer = false
+                        if (!canAccept(dtde.isDataFlavorSupported(java.awt.datatransfer.DataFlavor.javaFileListFlavor))) {
+                            dtde.rejectDrop()
+                            return
+                        }
+                        try {
+                            dtde.acceptDrop(java.awt.dnd.DnDConstants.ACTION_COPY)
+                            @Suppress("UNCHECKED_CAST")
+                            val dropped = dtde.transferable.getTransferData(java.awt.datatransfer.DataFlavor.javaFileListFlavor) as? List<File>
+                            if (!dropped.isNullOrEmpty()) {
+                                WatchPartyChatManager.ingestMediaFiles(dropped)
+                            }
+                            dtde.dropComplete(true)
+                        } catch (_: Throwable) {
+                            dtde.dropComplete(false)
+                        }
+                    }
+                }
+                val previousTarget = window.dropTarget
+                val target = java.awt.dnd.DropTarget(window, java.awt.dnd.DnDConstants.ACTION_COPY, dropListener, true)
+                window.dropTarget = target
+                onDispose {
+                    WatchPartyChatManager.isDragOverChatDrawer = false
+                    try { target.removeDropTargetListener(dropListener) } catch (_: Throwable) {}
+                    try { window.dropTarget = previousTarget } catch (_: Throwable) {}
                 }
             }
 
@@ -643,6 +713,8 @@ fun main() {
                     pipWidth = curW,
                     pipHeight = curH,
                     useScreenSpaceDrag = true,
+                    unreadChatCount = WatchPartyChatManager.unreadCount,
+                    onOpenChat = { GlobalPipWindowManager.triggerOpenChat() },
                     onExpand = { GlobalPipWindowManager.triggerExpand() },
                     onClose = { GlobalPipWindowManager.triggerClose() },
                     onDragDelta = { delta ->

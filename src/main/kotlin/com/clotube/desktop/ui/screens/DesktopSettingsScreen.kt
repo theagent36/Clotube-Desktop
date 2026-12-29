@@ -6,8 +6,7 @@ import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.FastOutLinearInEasing
-import androidx.compose.animation.core.LinearEasing
-import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
@@ -19,13 +18,13 @@ import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsHoveredAsState
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -39,17 +38,26 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.composed
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.geometry.RoundRect
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
@@ -66,8 +74,14 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.zIndex
+import com.clotube.desktop.data.DesktopAppSettings
 import com.clotube.desktop.data.DesktopTmdbKeyManager
+import com.clotube.desktop.data.DesktopWatchHistorySync
+import com.clotube.desktop.media.VideoEngineType
 import com.clotube.desktop.ui.components.PacedLoadingSpinner
 import com.clotube.desktop.ui.components.TmdbGlassPalette
 import com.clotube.desktop.ui.components.TmdbPrimaryCobaltButton
@@ -78,16 +92,310 @@ import com.clotube.desktop.ui.motion.LiquidGlassPill
 import com.clotube.desktop.ui.motion.LocalAmbientGlassConfig
 import com.clotube.desktop.ui.motion.rememberFocusGatedRotation
 import com.clotube.desktop.ui.motion.symbolBounce
-import androidx.compose.ui.unit.sp
-import androidx.compose.ui.zIndex
-import com.clotube.desktop.data.DesktopAppSettings
-import com.clotube.desktop.data.DesktopWatchHistorySync
-import com.clotube.desktop.media.VideoEngineType
 import com.clotube.desktop.ui.theme.ClotubeStudioTokens
 import com.clotube.desktop.update.DesktopUpdateManager
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+
+/**
+ * Mirrors LiquidGlassMotionKit's live DefaultGlassBase / halo tokens so every
+ * Settings surface shares the exact frosted-glass material without blur shaders.
+ */
+private object SettingsGlassPalette {
+    val GlassBase = Color(0xFF101522)
+    val HaloDark = Color(0x66000000)
+    val HaloSoft = Color(0x33000000)
+    val Divider = Color(0x12FFFFFF)
+    val CobaltStart = Color(0xFF3877EE)
+    val TrackFill = Color(0xFF0A0F1A)
+    val DestructiveFill = Color(0x1CE11D48)
+    val DestructiveHoverFill = Color(0x2EE11D48)
+    val DestructiveBorder = Color(0x40FB7185)
+    val DestructiveSolid = Color(0xCCE11D48)
+    val DestructiveSolidHover = Color(0xE6E11D48)
+    val DestructiveText = Color(0xFFFB7185)
+    val EmeraldFill = Color(0x1610B981)
+    val EmeraldBorder = Color(0x3810B981)
+    val EmeraldText = Color(0xFF6EE7B7)
+    val WarningAmber = Color(0xFFF59E0B)
+    val WarningText = Color(0xFFFDE68A)
+}
+
+private val SlidingIndicatorSpring = spring<Float>(
+    dampingRatio = 0.78f,
+    stiffness = 420f
+)
+
+private class SlidingBoundsState {
+    val itemRects = mutableStateMapOf<Int, Rect>()
+}
+
+private fun Modifier.settingsGlassSurface(
+    cornerRadius: Dp = 16.dp,
+    fillAlpha: Float = 0.72f,
+    sheenTopAlpha: Float = 0.055f,
+    sheenBottomAlpha: Float = 0.015f,
+    rimTopAlpha: Float = 0.16f,
+    rimMidAlpha: Float = 0.04f,
+    rimBottomAlpha: Float = 0.10f,
+    includeOuterHalo: Boolean = true,
+    accentRimOverride: Brush? = null,
+    borderWidth: Dp = 1.dp,
+    tintBottomColor: Color = ClotubeStudioTokens.SoftIce
+): Modifier = composed {
+    val glassConfig = LocalAmbientGlassConfig.current
+    val shape = remember(cornerRadius) { RoundedCornerShape(cornerRadius) }
+    val haloPath = remember { Path() }
+    val effectiveFillAlpha = (glassConfig.glassAlpha * fillAlpha).coerceIn(0.45f, 0.98f)
+    val rimBoost = glassConfig.rimIntensity
+
+    val defaultRimBrush = remember(rimTopAlpha, rimMidAlpha, rimBottomAlpha, rimBoost) {
+        Brush.linearGradient(
+            colors = listOf(
+                Color.White.copy(alpha = (rimTopAlpha * rimBoost).coerceIn(0f, 1f)),
+                Color.White.copy(alpha = (rimMidAlpha * rimBoost).coerceIn(0f, 1f)),
+                ClotubeStudioTokens.SoftIce.copy(alpha = (rimBottomAlpha * rimBoost).coerceIn(0f, 1f))
+            )
+        )
+    }
+
+    val sheenBrush = remember(sheenTopAlpha, sheenBottomAlpha, rimBoost, tintBottomColor) {
+        Brush.verticalGradient(
+            colors = listOf(
+                Color.White.copy(alpha = (sheenTopAlpha * rimBoost).coerceIn(0f, 1f)),
+                Color.Transparent,
+                tintBottomColor.copy(alpha = (sheenBottomAlpha * rimBoost).coerceIn(0f, 1f))
+            )
+        )
+    }
+
+    this
+        .then(
+            if (includeOuterHalo) {
+                Modifier.drawWithContent {
+                    val rPx = cornerRadius.toPx().coerceAtMost(minOf(size.width, size.height) * 0.5f)
+                    haloPath.reset()
+                    haloPath.addRoundRect(
+                        RoundRect(
+                            left = 0f,
+                            top = 0f,
+                            right = size.width,
+                            bottom = size.height,
+                            cornerRadius = CornerRadius(rPx, rPx)
+                        )
+                    )
+                    drawPath(
+                        path = haloPath,
+                        color = SettingsGlassPalette.HaloSoft,
+                        style = Stroke(width = 8.dp.toPx())
+                    )
+                    drawPath(
+                        path = haloPath,
+                        color = SettingsGlassPalette.HaloDark,
+                        style = Stroke(width = 3.dp.toPx())
+                    )
+                    drawContent()
+                }
+            } else {
+                Modifier
+            }
+        )
+        .clip(shape)
+        .background(SettingsGlassPalette.GlassBase.copy(alpha = effectiveFillAlpha))
+        .background(sheenBrush)
+        .border(
+            width = borderWidth,
+            brush = accentRimOverride ?: defaultRimBrush,
+            shape = shape
+        )
+}
+
+/**
+ * Shared physical sliding frosted-glass selection box + specular gradient outline
+ * (plus an optional gliding hover ghost outline and optional attached cobalt rail bar).
+ * Uses zero layout re-measurement — all motion runs strictly in the draw phase via RoundRect.
+ */
+private fun Modifier.slidingGlassIndicator(
+    boundsState: SlidingBoundsState,
+    selectedIndex: Int,
+    hoveredIndex: Int,
+    cornerRadius: Dp,
+    activeFillTop: Color,
+    activeFillBottom: Color,
+    activeRimTop: Color,
+    activeRimMid: Color,
+    activeRimBottom: Color,
+    hoverFillColor: Color,
+    hoverRimColor: Color,
+    shadowColor: Color = Color(0x4A000000),
+    showAccentBar: Boolean = false,
+    accentBarColor: Color = ClotubeStudioTokens.CinemaCobalt,
+    accentBarWidth: Dp = 3.dp,
+    accentBarHeight: Dp = 18.dp,
+    accentBarInsetStart: Dp = 7.dp
+): Modifier = composed {
+    val activeX = remember { Animatable(0f) }
+    val activeY = remember { Animatable(0f) }
+    val activeW = remember { Animatable(0f) }
+    val activeH = remember { Animatable(0f) }
+    val activeAlpha = remember { Animatable(0f) }
+    var hasInitializedActive by remember { mutableStateOf(false) }
+
+    val activeTarget = if (selectedIndex >= 0) boundsState.itemRects[selectedIndex] else null
+    LaunchedEffect(selectedIndex, activeTarget) {
+        if (selectedIndex < 0) {
+            hasInitializedActive = true
+            activeAlpha.animateTo(
+                targetValue = 0f,
+                animationSpec = tween(durationMillis = 160, easing = FastOutLinearInEasing)
+            )
+            return@LaunchedEffect
+        }
+        val target = activeTarget ?: return@LaunchedEffect
+        if (!hasInitializedActive || activeAlpha.value <= 0.04f) {
+            activeX.snapTo(target.left)
+            activeY.snapTo(target.top)
+            activeW.snapTo(target.width)
+            activeH.snapTo(target.height)
+            if (!hasInitializedActive) {
+                activeAlpha.snapTo(1f)
+            } else {
+                activeAlpha.animateTo(
+                    targetValue = 1f,
+                    animationSpec = tween(durationMillis = 180, easing = FluidMotionKit.CinemaDecel)
+                )
+            }
+            hasInitializedActive = true
+        } else {
+            launch { activeX.animateTo(target.left, SlidingIndicatorSpring) }
+            launch { activeY.animateTo(target.top, SlidingIndicatorSpring) }
+            launch { activeW.animateTo(target.width, SlidingIndicatorSpring) }
+            launch { activeH.animateTo(target.height, SlidingIndicatorSpring) }
+            launch {
+                activeAlpha.animateTo(
+                    targetValue = 1f,
+                    animationSpec = tween(durationMillis = 160, easing = FluidMotionKit.CinemaDecel)
+                )
+            }
+        }
+    }
+
+    val effectiveHoverIndex = if (hoveredIndex >= 0 && hoveredIndex != selectedIndex) hoveredIndex else -1
+    val hoverTarget = if (effectiveHoverIndex >= 0) boundsState.itemRects[effectiveHoverIndex] else null
+
+    this.drawWithContent {
+        val rPx = cornerRadius.toPx()
+
+        // 1. Instant hover highlight box & outline (zero sliding delay or exit trail)
+        if (hoverTarget != null && hoverTarget.width > 1f && hoverTarget.height > 1f) {
+            val hCorner = CornerRadius(
+                rPx.coerceAtMost(minOf(hoverTarget.width, hoverTarget.height) * 0.5f),
+                rPx.coerceAtMost(minOf(hoverTarget.width, hoverTarget.height) * 0.5f)
+            )
+            val hTopLeft = Offset(hoverTarget.left, hoverTarget.top)
+            val hSize = Size(hoverTarget.width, hoverTarget.height)
+            drawRoundRect(
+                color = hoverFillColor,
+                topLeft = hTopLeft,
+                size = hSize,
+                cornerRadius = hCorner
+            )
+            drawRoundRect(
+                color = hoverRimColor,
+                topLeft = hTopLeft,
+                size = hSize,
+                cornerRadius = hCorner,
+                style = Stroke(width = 1.dp.toPx())
+            )
+        }
+
+        // 2. Single physical sliding frosted-glass box + specular outline (+ optional cobalt bar)
+        val aAlpha = activeAlpha.value.coerceIn(0f, 1f)
+        if (aAlpha > 0.005f && activeW.value > 1f && activeH.value > 1f) {
+            val left = activeX.value
+            val top = activeY.value
+            val width = activeW.value
+            val height = activeH.value
+            val clampedR = rPx.coerceAtMost(minOf(width, height) * 0.5f)
+            val corner = CornerRadius(clampedR, clampedR)
+            val topLeft = Offset(left, top)
+            val rectSize = Size(width, height)
+
+            // Crisp soft outer shadow halo under sliding pill
+            drawRoundRect(
+                color = shadowColor.copy(alpha = shadowColor.alpha * aAlpha),
+                topLeft = Offset(left, top + 1.5.dp.toPx()),
+                size = rectSize,
+                cornerRadius = corner,
+                style = Stroke(width = 3.dp.toPx())
+            )
+
+            // Frosted glass pill fill
+            drawRoundRect(
+                brush = Brush.verticalGradient(
+                    colors = listOf(
+                        activeFillTop.copy(alpha = activeFillTop.alpha * aAlpha),
+                        activeFillBottom.copy(alpha = activeFillBottom.alpha * aAlpha)
+                    ),
+                    startY = top,
+                    endY = top + height
+                ),
+                topLeft = topLeft,
+                size = rectSize,
+                cornerRadius = corner
+            )
+
+            // Faint inner top specular sheen
+            drawRoundRect(
+                brush = Brush.verticalGradient(
+                    colors = listOf(
+                        Color.White.copy(alpha = 0.09f * aAlpha),
+                        Color.Transparent
+                    ),
+                    startY = top,
+                    endY = top + height * 0.55f
+                ),
+                topLeft = topLeft,
+                size = rectSize,
+                cornerRadius = corner
+            )
+
+            // Specular hairline gradient outline
+            drawRoundRect(
+                brush = Brush.linearGradient(
+                    colors = listOf(
+                        activeRimTop.copy(alpha = activeRimTop.alpha * aAlpha),
+                        activeRimMid.copy(alpha = activeRimMid.alpha * aAlpha),
+                        activeRimBottom.copy(alpha = activeRimBottom.alpha * aAlpha)
+                    ),
+                    start = Offset(left, top),
+                    end = Offset(left + width, top + height)
+                ),
+                topLeft = topLeft,
+                size = rectSize,
+                cornerRadius = corner,
+                style = Stroke(width = 1.dp.toPx())
+            )
+
+            // Attached cobalt left rail indicator moving as one unit with the sliding box
+            if (showAccentBar) {
+                val barW = accentBarWidth.toPx()
+                val barH = accentBarHeight.toPx().coerceAtMost((height - 8.dp.toPx()).coerceAtLeast(4f))
+                val barX = left + accentBarInsetStart.toPx()
+                val barY = top + (height - barH) * 0.5f
+                drawRoundRect(
+                    color = accentBarColor.copy(alpha = aAlpha),
+                    topLeft = Offset(barX, barY),
+                    size = Size(barW, barH),
+                    cornerRadius = CornerRadius(barW * 0.5f, barW * 0.5f)
+                )
+            }
+        }
+
+        drawContent()
+    }
+}
 
 private enum class SettingsTab(val label: String, val icon: ImageVector) {
     ACCOUNT("Account & Drive", Icons.Rounded.CloudQueue),
@@ -96,6 +404,161 @@ private enum class SettingsTab(val label: String, val icon: ImageVector) {
     AUDIO_SUBS("Audio & Subtitles", Icons.Rounded.Subtitles),
     STORAGE("Storage & Cache", Icons.Rounded.Storage),
     ABOUT("About & Engine", Icons.Rounded.Info)
+}
+
+private enum class SettingsButtonVariant {
+    SECONDARY_GLASS,
+    PRIMARY_STUDIO,
+    PRIMARY_COBALT,
+    DESTRUCTIVE_SOFT,
+    DESTRUCTIVE_SOLID
+}
+
+@Composable
+private fun SettingsGlassActionButton(
+    label: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    variant: SettingsButtonVariant = SettingsButtonVariant.SECONDARY_GLASS,
+    enabled: Boolean = true,
+    cornerRadius: Dp = 10.dp,
+    horizontalPadding: Dp = 14.dp,
+    verticalPadding: Dp = 8.dp,
+    fontSizeSp: Float = 12f,
+    leadingContent: (@Composable () -> Unit)? = null,
+    trailingContent: (@Composable () -> Unit)? = null
+) {
+    val glassConfig = LocalAmbientGlassConfig.current
+    val interaction = remember { MutableInteractionSource() }
+    val hovered by interaction.collectIsHoveredAsState()
+    val pressed by interaction.collectIsPressedAsState()
+    val scale by animateFloatAsState(
+        targetValue = if (pressed && enabled) 0.96f else 1f,
+        animationSpec = FluidMotionKit.TactilePress,
+        label = "settings_action_btn_scale"
+    )
+    val shape = remember(cornerRadius) { RoundedCornerShape(cornerRadius) }
+    val rimBoost = glassConfig.rimIntensity
+
+    val backgroundBrush = when (variant) {
+        SettingsButtonVariant.PRIMARY_STUDIO -> Brush.verticalGradient(
+            colors = when {
+                !enabled -> listOf(Color.White.copy(alpha = 0.08f), Color.White.copy(alpha = 0.05f))
+                hovered -> listOf(Color.White, Color(0xFFE8EEF8))
+                else -> listOf(ClotubeStudioTokens.StudioWhite, Color(0xFFE2E8F0))
+            }
+        )
+        SettingsButtonVariant.PRIMARY_COBALT -> Brush.linearGradient(
+            colors = if (hovered && enabled) {
+                listOf(Color(0xFF4682F2), Color(0xFF6DA8FA))
+            } else {
+                listOf(SettingsGlassPalette.CobaltStart, ClotubeStudioTokens.CinemaCobalt)
+            }
+        )
+        SettingsButtonVariant.DESTRUCTIVE_SOFT -> SolidColor(
+            if (hovered && enabled) SettingsGlassPalette.DestructiveHoverFill
+            else SettingsGlassPalette.DestructiveFill
+        )
+        SettingsButtonVariant.DESTRUCTIVE_SOLID -> SolidColor(
+            if (hovered && enabled) SettingsGlassPalette.DestructiveSolidHover
+            else SettingsGlassPalette.DestructiveSolid
+        )
+        SettingsButtonVariant.SECONDARY_GLASS -> Brush.verticalGradient(
+            colors = when {
+                !enabled -> listOf(Color.White.copy(alpha = 0.03f), Color.White.copy(alpha = 0.02f))
+                hovered -> listOf(Color.White.copy(alpha = 0.13f), Color.White.copy(alpha = 0.07f))
+                else -> listOf(Color.White.copy(alpha = 0.08f), Color.White.copy(alpha = 0.04f))
+            }
+        )
+    }
+
+    val borderBrush = when (variant) {
+        SettingsButtonVariant.PRIMARY_STUDIO -> Brush.verticalGradient(
+            colors = listOf(
+                Color.White.copy(alpha = if (enabled) 0.85f else 0.14f),
+                ClotubeStudioTokens.SoftIce.copy(alpha = if (enabled) 0.35f else 0.06f)
+            )
+        )
+        SettingsButtonVariant.PRIMARY_COBALT -> Brush.verticalGradient(
+            colors = listOf(
+                Color.White.copy(alpha = 0.38f * rimBoost),
+                ClotubeStudioTokens.SoftIce.copy(alpha = 0.18f * rimBoost)
+            )
+        )
+        SettingsButtonVariant.DESTRUCTIVE_SOFT -> Brush.linearGradient(
+            colors = listOf(
+                Color(0xFFFDA4AF).copy(alpha = if (hovered && enabled) 0.55f else 0.34f),
+                SettingsGlassPalette.DestructiveBorder
+            )
+        )
+        SettingsButtonVariant.DESTRUCTIVE_SOLID -> Brush.verticalGradient(
+            colors = listOf(
+                Color.White.copy(alpha = 0.34f),
+                Color(0xFFF43F5E).copy(alpha = 0.65f)
+            )
+        )
+        SettingsButtonVariant.SECONDARY_GLASS -> Brush.linearGradient(
+            colors = listOf(
+                Color.White.copy(alpha = (if (hovered && enabled) 0.30f else 0.18f) * rimBoost),
+                Color.White.copy(alpha = 0.05f * rimBoost),
+                ClotubeStudioTokens.SoftIce.copy(alpha = (if (hovered && enabled) 0.20f else 0.10f) * rimBoost)
+            )
+        )
+    }
+
+    val labelColor = when (variant) {
+        SettingsButtonVariant.PRIMARY_STUDIO -> if (enabled) ClotubeStudioTokens.StudioWhiteInk else ClotubeStudioTokens.TextMuted
+        SettingsButtonVariant.PRIMARY_COBALT -> Color.White
+        SettingsButtonVariant.DESTRUCTIVE_SOFT -> SettingsGlassPalette.DestructiveText
+        SettingsButtonVariant.DESTRUCTIVE_SOLID -> Color.White
+        SettingsButtonVariant.SECONDARY_GLASS -> when {
+            !enabled -> ClotubeStudioTokens.TextMuted
+            hovered -> Color.White
+            else -> ClotubeStudioTokens.TextPrimary
+        }
+    }
+
+    Row(
+        modifier = modifier
+            .graphicsLayer {
+                scaleX = scale
+                scaleY = scale
+                alpha = if (enabled) 1f else 0.58f
+            }
+            .clip(shape)
+            .background(backgroundBrush)
+            .border(width = 1.dp, brush = borderBrush, shape = shape)
+            .clickable(
+                enabled = enabled,
+                interactionSource = interaction,
+                indication = null,
+                onClick = onClick
+            )
+            .pointerHoverIcon(if (enabled) PointerIcon.Hand else PointerIcon.Default)
+            .padding(horizontal = horizontalPadding, vertical = verticalPadding),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(7.dp)
+    ) {
+        if (leadingContent != null) {
+            leadingContent()
+        }
+        Text(
+            text = label,
+            color = labelColor,
+            fontSize = fontSizeSp.sp,
+            fontWeight = when (variant) {
+                SettingsButtonVariant.PRIMARY_STUDIO,
+                SettingsButtonVariant.PRIMARY_COBALT,
+                SettingsButtonVariant.DESTRUCTIVE_SOLID -> FontWeight.Bold
+                else -> FontWeight.SemiBold
+            },
+            style = ClotubeStudioTokens.TabularNumericStyle,
+            maxLines = 1
+        )
+        if (trailingContent != null) {
+            trailingContent()
+        }
+    }
 }
 
 @Composable
@@ -162,21 +625,8 @@ fun DesktopSettingsScreen(
     }
 
     val settings = DesktopAppSettings.state
-
-    val rescanAngle = remember { Animatable(0f) }
-
-    LaunchedEffect(isRescanning) {
-        if (isRescanning) {
-            while (isRescanning) {
-                rescanAngle.animateTo(
-                    targetValue = rescanAngle.value + 360f,
-                    animationSpec = tween(900, easing = LinearEasing)
-                )
-            }
-        } else {
-            rescanAngle.snapTo(0f)
-        }
-    }
+    val glassConfig = LocalAmbientGlassConfig.current
+    val rescanAngle = rememberFocusGatedRotation(active = isRescanning, periodMs = 900)
 
     Box(modifier = modifier.fillMaxSize()) {
         Row(
@@ -184,12 +634,19 @@ fun DesktopSettingsScreen(
                 .fillMaxSize()
                 .background(ClotubeStudioTokens.VoidCanvas)
         ) {
-            // LEFT SUB-NAV: Categories Pane
+            // LEFT SUB-NAV: Translucent Frosted Glass Rail with Single Sliding Selection Box
             Column(
                 modifier = Modifier
-                    .width(260.dp)
+                    .width(264.dp)
                     .fillMaxHeight()
-                    .background(ClotubeStudioTokens.RecessedChrome)
+                    .background(
+                        Brush.verticalGradient(
+                            colors = listOf(
+                                SettingsGlassPalette.GlassBase.copy(alpha = (glassConfig.glassAlpha * 0.56f).coerceIn(0.42f, 0.72f)),
+                                ClotubeStudioTokens.RecessedChrome.copy(alpha = 0.88f)
+                            )
+                        )
+                    )
                     .padding(horizontal = 16.dp, vertical = 24.dp)
             ) {
                 Text(
@@ -198,78 +655,94 @@ fun DesktopSettingsScreen(
                     fontSize = 11.sp,
                     fontWeight = FontWeight.Bold,
                     letterSpacing = 1.4.sp,
-                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
                 )
 
                 Spacer(modifier = Modifier.height(10.dp))
 
-                val EmphasizedDecel = remember { CubicBezierEasing(0.05f, 0.7f, 0.1f, 1.0f) }
+                val sidebarBounds = remember { SlidingBoundsState() }
+                var hoveredTabIndex by remember { mutableIntStateOf(-1) }
+                val rimBoost = glassConfig.rimIntensity
 
-                SettingsTab.entries.forEach { tab ->
-                    val isSelected = activeTab == tab
-                    val tabInteraction = remember { MutableInteractionSource() }
-                    val isTabHovered by tabInteraction.collectIsHoveredAsState()
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .slidingGlassIndicator(
+                            boundsState = sidebarBounds,
+                            selectedIndex = activeTab.ordinal,
+                            hoveredIndex = hoveredTabIndex,
+                            cornerRadius = 10.dp,
+                            activeFillTop = Color.White.copy(alpha = 0.11f),
+                            activeFillBottom = ClotubeStudioTokens.CinemaCobalt.copy(alpha = 0.08f),
+                            activeRimTop = Color.White.copy(alpha = (0.28f * rimBoost).coerceIn(0f, 1f)),
+                            activeRimMid = Color.White.copy(alpha = (0.08f * rimBoost).coerceIn(0f, 1f)),
+                            activeRimBottom = ClotubeStudioTokens.SoftIce.copy(alpha = (0.22f * rimBoost).coerceIn(0f, 1f)),
+                            hoverFillColor = Color.White.copy(alpha = 0.045f),
+                            hoverRimColor = Color.White.copy(alpha = (0.14f * rimBoost).coerceIn(0f, 1f)),
+                            shadowColor = Color(0x52000000),
+                            showAccentBar = true,
+                            accentBarColor = ClotubeStudioTokens.CinemaCobalt,
+                            accentBarWidth = 3.dp,
+                            accentBarHeight = 18.dp,
+                            accentBarInsetStart = 7.dp
+                        ),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    SettingsTab.entries.forEachIndexed { index, tab ->
+                        val isSelected = activeTab == tab
+                        val tabInteraction = remember { MutableInteractionSource() }
+                        val isTabHovered by tabInteraction.collectIsHoveredAsState()
 
-                    val pillHeight by animateDpAsState(
-                        targetValue = if (isSelected) 18.dp else 0.dp,
-                        animationSpec = spring(dampingRatio = 0.72f, stiffness = 440f),
-                        label = "SettingsRailPillHeight"
-                    )
-                    val containerFill by animateColorAsState(
-                        targetValue = when {
-                            isSelected -> ClotubeStudioTokens.ElevatedSurface
-                            isTabHovered -> ClotubeStudioTokens.ElevatedSurface.copy(alpha = 0.65f)
-                            else -> Color.Transparent
-                        },
-                        animationSpec = tween(200, easing = EmphasizedDecel),
-                        label = "SettingsRailFill"
-                    )
-                    val iconColor by animateColorAsState(
-                        targetValue = when {
-                            isSelected -> ClotubeStudioTokens.CinemaCobalt
-                            isTabHovered -> Color(0xFFCBD5E1)
-                            else -> ClotubeStudioTokens.TextMuted
-                        },
-                        animationSpec = tween(200),
-                        label = "SettingsRailIcon"
-                    )
-                    val textColor by animateColorAsState(
-                        targetValue = when {
-                            isSelected -> Color.White
-                            isTabHovered -> Color(0xFFE2E8F0)
-                            else -> ClotubeStudioTokens.TextSecondary
-                        },
-                        animationSpec = tween(200),
-                        label = "SettingsRailText"
-                    )
+                        LaunchedEffect(isTabHovered) {
+                            if (isTabHovered) {
+                                hoveredTabIndex = index
+                            } else if (hoveredTabIndex == index) {
+                                hoveredTabIndex = -1
+                            }
+                        }
 
-                    Surface(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(vertical = 2.dp)
-                            .clip(RoundedCornerShape(8.dp))
-                            .clickable(
-                                interactionSource = tabInteraction,
-                                indication = null
-                            ) { activeTab = tab }
-                            .pointerHoverIcon(PointerIcon.Hand),
-                        shape = RoundedCornerShape(8.dp),
-                        color = containerFill
-                    ) {
+                        val iconColor by animateColorAsState(
+                            targetValue = when {
+                                isSelected -> ClotubeStudioTokens.CinemaCobalt
+                                isTabHovered -> Color(0xFFCBD5E1)
+                                else -> ClotubeStudioTokens.TextMuted
+                            },
+                            animationSpec = tween(200, easing = FluidMotionKit.CinemaDecel),
+                            label = "SettingsRailIcon"
+                        )
+                        val textColor by animateColorAsState(
+                            targetValue = when {
+                                isSelected -> Color.White
+                                isTabHovered -> Color(0xFFE2E8F0)
+                                else -> ClotubeStudioTokens.TextSecondary
+                            },
+                            animationSpec = tween(200, easing = FluidMotionKit.CinemaDecel),
+                            label = "SettingsRailText"
+                        )
+
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                                .onGloballyPositioned { coords ->
+                                    val pos = coords.positionInParent()
+                                    val sz = coords.size
+                                    sidebarBounds.itemRects[index] = Rect(
+                                        left = pos.x,
+                                        top = pos.y,
+                                        right = pos.x + sz.width,
+                                        bottom = pos.y + sz.height
+                                    )
+                                }
+                                .clip(RoundedCornerShape(10.dp))
+                                .clickable(
+                                    interactionSource = tabInteraction,
+                                    indication = null
+                                ) { activeTab = tab }
+                                .pointerHoverIcon(PointerIcon.Hand)
+                                .padding(start = 18.dp, end = 12.dp, top = 10.dp, bottom = 10.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
-                            Box(
-                                modifier = Modifier
-                                    .width(3.dp)
-                                    .height(pillHeight)
-                                    .clip(RoundedCornerShape(2.dp))
-                                    .background(ClotubeStudioTokens.CinemaCobalt)
-                            )
                             Icon(
                                 imageVector = tab.icon,
                                 contentDescription = tab.label,
@@ -280,37 +753,40 @@ fun DesktopSettingsScreen(
                                 text = tab.label,
                                 color = textColor,
                                 fontSize = 13.sp,
-                                fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium
+                                fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
+                                maxLines = 1
                             )
                         }
                     }
                 }
             }
 
-            // Vertical Separator
+            // Vertical Specular Hairline Divider
             Box(
                 modifier = Modifier
                     .fillMaxHeight()
                     .width(1.dp)
-                    .background(ClotubeStudioTokens.HairlineDivider)
+                    .background(
+                        Brush.verticalGradient(
+                            colors = listOf(
+                                Color.White.copy(alpha = 0.04f),
+                                Color.White.copy(alpha = 0.12f * glassConfig.rimIntensity),
+                                ClotubeStudioTokens.SoftIce.copy(alpha = 0.07f * glassConfig.rimIntensity),
+                                Color.White.copy(alpha = 0.03f)
+                            )
+                        )
+                    )
             )
 
             // RIGHT WORKSPACE: Direction-Aware Animated Page Container
-            val rightScrollState = rememberScrollState()
-            LaunchedEffect(activeTab) {
-                rightScrollState.scrollTo(0)
-            }
-
             AnimatedContent(
                 targetState = activeTab,
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxHeight(),
                 transitionSpec = {
-                    // DIRECTION-AWARE HORIZON SLIDE & DEPTH CROSS-DISSOLVE
-                    // Matches main app navigation (Home <-> Movies <-> Series <-> Watchlist <-> Recents <-> Settings)
                     val isMovingForward = targetState.ordinal > initialState.ordinal
-                    val slideOffset = 64 // Subtle 64px offset prevents motion sickness on wide desktop monitors
+                    val slideOffset = 64
 
                     if (isMovingForward) {
                         (slideInHorizontally(
@@ -367,97 +843,116 @@ fun DesktopSettingsScreen(
                     // Header
                     Text(
                         text = currentTab.label,
-                        color = Color.White,
+                        color = ClotubeStudioTokens.TextPrimary,
                         fontSize = 22.sp,
                         fontWeight = FontWeight.Bold,
                         letterSpacing = (-0.4).sp
                     )
 
                     when (currentTab) {
-                    SettingsTab.ACCOUNT -> {
-                        SettingsCard {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween
-                            ) {
+                        SettingsTab.ACCOUNT -> {
+                            SettingsCard {
                                 Row(
+                                    modifier = Modifier.fillMaxWidth(),
                                     verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(14.dp)
+                                    horizontalArrangement = Arrangement.SpaceBetween
                                 ) {
-                                    Box(
-                                        modifier = Modifier
-                                            .size(44.dp)
-                                            .clip(CircleShape)
-                                            .background(
-                                                Brush.linearGradient(
-                                                    listOf(Color(0xFF3B82F6), Color(0xFF1D4ED8))
-                                                )
-                                            ),
-                                        contentAlignment = Alignment.Center
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(14.dp)
                                     ) {
-                                        Text(
-                                            text = userName.firstOrNull()?.uppercase() ?: "C",
-                                            color = Color.White,
-                                            fontSize = 16.sp,
-                                            fontWeight = FontWeight.Bold
-                                        )
+                                        Box(
+                                            modifier = Modifier
+                                                .size(44.dp)
+                                                .clip(CircleShape)
+                                                .background(
+                                                    Brush.linearGradient(
+                                                        listOf(SettingsGlassPalette.CobaltStart, ClotubeStudioTokens.CinemaCobalt)
+                                                    )
+                                                )
+                                                .border(
+                                                    width = 1.dp,
+                                                    brush = Brush.verticalGradient(
+                                                        listOf(
+                                                            Color.White.copy(alpha = 0.42f),
+                                                            Color.White.copy(alpha = 0.08f)
+                                                        )
+                                                    ),
+                                                    shape = CircleShape
+                                                ),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            Text(
+                                                text = userName.firstOrNull()?.uppercase() ?: "C",
+                                                color = Color.White,
+                                                fontSize = 16.sp,
+                                                fontWeight = FontWeight.Bold
+                                            )
+                                        }
+                                        Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                                            Text(
+                                                text = userName.ifBlank { "Clotube User" },
+                                                color = Color.White,
+                                                fontSize = 15.sp,
+                                                fontWeight = FontWeight.Bold
+                                            )
+                                            Text(
+                                                text = userEmail,
+                                                color = ClotubeStudioTokens.TextSecondary,
+                                                fontSize = 12.sp
+                                            )
+                                        }
                                     }
-                                    Column {
-                                        Text(
-                                            text = userName.ifBlank { "Clotube User" },
-                                            color = Color.White,
-                                            fontSize = 15.sp,
-                                            fontWeight = FontWeight.Bold
-                                        )
-                                        Text(text = userEmail, color = Color(0xFF94A3B8), fontSize = 12.sp)
-                                    }
-                                }
-                                Surface(
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(8.dp))
-                                        .clickable { showSignOutDialog = true }
-                                        .pointerHoverIcon(PointerIcon.Hand),
-                                    shape = RoundedCornerShape(8.dp),
-                                    color = Color(0x1AE11D48),
-                                    border = BorderStroke(1.dp, Color(0x33E11D48))
-                                ) {
-                                    Text(
-                                        text = "Sign Out",
-                                        color = Color(0xFFFB7185),
-                                        fontSize = 12.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp)
+                                    SettingsGlassActionButton(
+                                        label = "Sign Out",
+                                        variant = SettingsButtonVariant.DESTRUCTIVE_SOFT,
+                                        verticalPadding = 7.dp,
+                                        onClick = { showSignOutDialog = true }
                                     )
                                 }
                             }
-                        }
 
-                        SettingsCard {
-                            SettingsToggleRow(
-                                title = "Sync Watch History to Cloud",
-                                subtitle = "Keep playback timestamps in sync across desktop sessions via Google Drive.",
-                                checked = settings.autoSyncHistory,
-                                onCheckedChange = {
-                                    DesktopAppSettings.update { copy(autoSyncHistory = it) }
-                                    DesktopWatchHistorySync.onAutoSyncToggled(it)
-                                    showToast(if (it) "Cloud history sync enabled" else "Cloud history sync paused")
-                                }
-                            )
-                            HorizontalDivider(color = ClotubeStudioTokens.HairlineDivider, modifier = Modifier.padding(vertical = 12.dp))
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Column(modifier = Modifier.weight(1f).padding(end = 16.dp)) {
-                                    Text("Delta Library Revalidation", color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
-                                    Text("Check Google Drive for newly added movies and series in the background.", color = ClotubeStudioTokens.TextSecondary, fontSize = 11.sp)
-                                }
-                                Surface(
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(8.dp))
-                                        .clickable(enabled = !isRescanning) {
+                            SettingsCard {
+                                SettingsToggleRow(
+                                    title = "Sync Watch History to Cloud",
+                                    subtitle = "Keep playback timestamps in sync across desktop sessions via Google Drive.",
+                                    checked = settings.autoSyncHistory,
+                                    onCheckedChange = {
+                                        DesktopAppSettings.update { copy(autoSyncHistory = it) }
+                                        DesktopWatchHistorySync.onAutoSyncToggled(it)
+                                        showToast(if (it) "Cloud history sync enabled" else "Cloud history sync paused")
+                                    }
+                                )
+                                HorizontalDivider(color = SettingsGlassPalette.Divider, modifier = Modifier.padding(vertical = 12.dp))
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(modifier = Modifier.weight(1f).padding(end = 16.dp)) {
+                                        Text("Delta Library Revalidation", color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                                        Text(
+                                            "Check Google Drive for newly added movies and series in the background.",
+                                            color = ClotubeStudioTokens.TextSecondary,
+                                            fontSize = 11.sp
+                                        )
+                                    }
+                                    SettingsGlassActionButton(
+                                        label = if (isRescanning) "Scanning Drive..." else "Rescan Drive Now",
+                                        enabled = !isRescanning,
+                                        horizontalPadding = 12.dp,
+                                        verticalPadding = 7.dp,
+                                        leadingContent = {
+                                            Icon(
+                                                imageVector = Icons.Rounded.Refresh,
+                                                contentDescription = null,
+                                                tint = if (isRescanning) ClotubeStudioTokens.SoftIce else ClotubeStudioTokens.TextSecondary,
+                                                modifier = Modifier
+                                                    .size(14.dp)
+                                                    .graphicsLayer { rotationZ = rescanAngle }
+                                            )
+                                        },
+                                        onClick = {
                                             if (!isRescanning) {
                                                 isRescanning = true
                                                 onRescanLibrary()
@@ -468,460 +963,433 @@ fun DesktopSettingsScreen(
                                                 }
                                             }
                                         }
-                                        .pointerHoverIcon(if (!isRescanning) PointerIcon.Hand else PointerIcon.Default),
-                                    shape = RoundedCornerShape(8.dp),
-                                    color = ClotubeStudioTokens.ElevatedHover
+                                    )
+                                }
+                            }
+
+                            TmdbApiKeySettingsCard(
+                                pulseGlow = tmdbPulseGlow.value,
+                                onShowToast = ::showToast,
+                                modifier = Modifier.onGloballyPositioned { coords ->
+                                    tmdbCardTopPx = coords.positionInParent().y.toInt()
+                                }
+                            )
+                        }
+
+                        SettingsTab.PLAYBACK -> {
+                            SettingsCard {
+                                SettingsToggleRow(
+                                    title = "Smart Playback Resume",
+                                    subtitle = "Automatically resume movies and episodes where you previously left off.",
+                                    checked = settings.resumePlayback,
+                                    onCheckedChange = {
+                                        DesktopAppSettings.update { copy(resumePlayback = it) }
+                                        showToast(if (it) "Playback resume enabled" else "Playback will start from 00:00")
+                                    }
+                                )
+                                HorizontalDivider(color = SettingsGlassPalette.Divider, modifier = Modifier.padding(vertical = 12.dp))
+                                SettingsToggleRow(
+                                    title = "Auto-Play Next Episode",
+                                    subtitle = "Automatically start the next episode when the current one finishes.",
+                                    checked = settings.autoPlayNextEpisode,
+                                    onCheckedChange = {
+                                        DesktopAppSettings.update { copy(autoPlayNextEpisode = it) }
+                                        showToast(if (it) "Auto-play enabled" else "Auto-play disabled")
+                                    }
+                                )
+                                HorizontalDivider(color = SettingsGlassPalette.Divider, modifier = Modifier.padding(vertical = 12.dp))
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
                                 ) {
-                                    Row(
-                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                    ) {
-                                        Icon(
-                                            imageVector = Icons.Rounded.Refresh,
-                                            contentDescription = null,
-                                            tint = Color(0xFF94A3B8),
-                                            modifier = Modifier
-                                                .size(14.dp)
-                                                .then(if (isRescanning) Modifier.rotate(rescanAngle.value) else Modifier)
-                                        )
+                                    Column(modifier = Modifier.weight(1f).padding(end = 16.dp)) {
+                                        Text("Stream Pre-Buffer Depth", color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
                                         Text(
-                                            text = if (isRescanning) "Scanning Drive..." else "Rescan Drive Now",
-                                            color = Color(0xFFCBD5E1),
-                                            fontSize = 12.sp,
-                                            fontWeight = FontWeight.Medium
+                                            "Higher buffer prevents stutter on high-bitrate 4K files.",
+                                            color = ClotubeStudioTokens.TextSecondary,
+                                            fontSize = 11.sp
                                         )
                                     }
+                                    StudioSegmentedControl(
+                                        items = listOf(1500, 3000, 5000),
+                                        selectedItem = settings.bufferDepthMs,
+                                        onItemSelected = { ms ->
+                                            DesktopAppSettings.update { copy(bufferDepthMs = ms) }
+                                            val label = when (ms) {
+                                                1500 -> "1.5s"
+                                                3000 -> "3.0s"
+                                                5000 -> "5.0s"
+                                                else -> "${ms}ms"
+                                            }
+                                            showToast("Buffer depth set to $label")
+                                        },
+                                        labelProvider = { ms ->
+                                            when (ms) {
+                                                1500 -> "1.5s (Fast)"
+                                                3000 -> "3.0s (Normal)"
+                                                5000 -> "5.0s (Smooth)"
+                                                else -> "${ms}ms"
+                                            }
+                                        }
+                                    )
+                                }
+                                HorizontalDivider(color = SettingsGlassPalette.Divider, modifier = Modifier.padding(vertical = 12.dp))
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(modifier = Modifier.weight(1f).padding(end = 16.dp)) {
+                                        Text("Video Engine", color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                                        Text(
+                                            "Takes effect on next playback. libmpv uses GPU HDR10 tone-mapping (OpenGL) with automatic software fallback; falls back to LibVLC if libmpv-2.dll is absent.",
+                                            color = ClotubeStudioTokens.TextSecondary,
+                                            fontSize = 11.sp
+                                        )
+                                    }
+                                    StudioSegmentedControl(
+                                        items = listOf(VideoEngineType.LIBVLC, VideoEngineType.LIBMPV),
+                                        selectedItem = settings.videoEngine,
+                                        onItemSelected = { engine ->
+                                            DesktopAppSettings.update { copy(videoEngine = engine) }
+                                            val label = if (engine == VideoEngineType.LIBMPV) "libmpv (Preview)" else "LibVLC"
+                                            showToast("Video engine set to $label")
+                                        },
+                                        labelProvider = { engine ->
+                                            if (engine == VideoEngineType.LIBMPV) "libmpv (Preview)" else "LibVLC"
+                                        }
+                                    )
                                 }
                             }
                         }
 
-                        TmdbApiKeySettingsCard(
-                            pulseGlow = tmdbPulseGlow.value,
-                            onShowToast = ::showToast,
-                            modifier = Modifier.onGloballyPositioned { coords ->
-                                tmdbCardTopPx = coords.positionInParent().y.toInt()
-                            }
-                        )
-                    }
-
-                    SettingsTab.PLAYBACK -> {
-                        SettingsCard {
-                            SettingsToggleRow(
-                                title = "Smart Playback Resume",
-                                subtitle = "Automatically resume movies and episodes where you previously left off.",
-                                checked = settings.resumePlayback,
-                                onCheckedChange = {
-                                    DesktopAppSettings.update { copy(resumePlayback = it) }
-                                    showToast(if (it) "Playback resume enabled" else "Playback will start from 00:00")
-                                }
-                            )
-                            HorizontalDivider(color = ClotubeStudioTokens.HairlineDivider, modifier = Modifier.padding(vertical = 12.dp))
-                            SettingsToggleRow(
-                                title = "Auto-Play Next Episode",
-                                subtitle = "Automatically start the next episode when the current one finishes.",
-                                checked = settings.autoPlayNextEpisode,
-                                onCheckedChange = {
-                                    DesktopAppSettings.update { copy(autoPlayNextEpisode = it) }
-                                    showToast(if (it) "Auto-play enabled" else "Auto-play disabled")
-                                }
-                            )
-                            HorizontalDivider(color = ClotubeStudioTokens.HairlineDivider, modifier = Modifier.padding(vertical = 12.dp))
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Column(modifier = Modifier.weight(1f).padding(end = 16.dp)) {
-                                    Text("Stream Pre-Buffer Depth", color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
-                                    Text("Higher buffer prevents stutter on high-bitrate 4K files.", color = Color(0xFF94A3B8), fontSize = 11.sp)
-                                }
-                                StudioSegmentedControl(
-                                    items = listOf(1500, 3000, 5000),
-                                    selectedItem = settings.bufferDepthMs,
-                                    onItemSelected = { ms ->
-                                        DesktopAppSettings.update { copy(bufferDepthMs = ms) }
-                                        val label = when (ms) {
-                                            1500 -> "1.5s"
-                                            3000 -> "3.0s"
-                                            5000 -> "5.0s"
-                                            else -> "${ms}ms"
-                                        }
-                                        showToast("Buffer depth set to $label")
-                                    },
-                                    labelProvider = { ms ->
-                                        when (ms) {
-                                            1500 -> "1.5s (Fast)"
-                                            3000 -> "3.0s (Normal)"
-                                            5000 -> "5.0s (Smooth)"
-                                            else -> "${ms}ms"
-                                        }
+                        SettingsTab.DISPLAY -> {
+                            SettingsCard {
+                                SettingsToggleRow(
+                                    title = "Hardware Acceleration (Direct3D 11 / NVDEC)",
+                                    subtitle = "Use GPU hardware decoding (--avcodec-hw=any) to offload video processing from CPU. Takes effect on next media play.",
+                                    checked = settings.hardwareAcceleration,
+                                    onCheckedChange = {
+                                        DesktopAppSettings.update { copy(hardwareAcceleration = it) }
+                                        showToast(
+                                            if (it) "GPU decoding enabled (active on next video)"
+                                            else "Software decoding fallback enabled"
+                                        )
+                                    }
+                                )
+                                HorizontalDivider(color = SettingsGlassPalette.Divider, modifier = Modifier.padding(vertical = 12.dp))
+                                SettingsToggleRow(
+                                    title = "Cinema Color & Dynamic Range Optimization",
+                                    subtitle = "Expands 16-235 limited range to 0-255 full PC levels and enriches saturation for 4K HDR and BluRay streams.",
+                                    checked = settings.cinemaColorEnhancement,
+                                    onCheckedChange = {
+                                        DesktopAppSettings.update { copy(cinemaColorEnhancement = it) }
+                                        showToast(
+                                            if (it) "Cinema Color Optimization enabled"
+                                            else "Cinema Color Optimization disabled (Flat raw output)"
+                                        )
+                                    }
+                                )
+                                HorizontalDivider(color = SettingsGlassPalette.Divider, modifier = Modifier.padding(vertical = 12.dp))
+                                SettingsToggleRow(
+                                    title = "Background Eco Mode",
+                                    subtitle = "Freeze Compose render cycles and drop GPU usage when the app window is minimized.",
+                                    checked = settings.backgroundEcoMode,
+                                    onCheckedChange = {
+                                        DesktopAppSettings.update { copy(backgroundEcoMode = it) }
+                                    }
+                                )
+                                HorizontalDivider(color = SettingsGlassPalette.Divider, modifier = Modifier.padding(vertical = 12.dp))
+                                SettingsToggleRow(
+                                    title = "Global Always-On-Top Miniplayer",
+                                    subtitle = "When you click the miniplayer button, keep the video floating above other windows even while Clotube is minimized.",
+                                    checked = settings.globalMiniplayerEnabled,
+                                    onCheckedChange = {
+                                        DesktopAppSettings.update { copy(globalMiniplayerEnabled = it) }
+                                        showToast(
+                                            if (it) "Global miniplayer enabled"
+                                            else "Global miniplayer disabled (in-app only)"
+                                        )
+                                    }
+                                )
+                                HorizontalDivider(color = SettingsGlassPalette.Divider, modifier = Modifier.padding(vertical = 12.dp))
+                                SettingsToggleRow(
+                                    title = "Battery Saver (Cap at 60 FPS)",
+                                    subtitle = "Restrict Compose UI frame pacing to 60 FPS on high refresh displays (120Hz-165Hz+).",
+                                    checked = settings.batterySaver60Fps,
+                                    onCheckedChange = {
+                                        DesktopAppSettings.update { copy(batterySaver60Fps = it) }
+                                    }
+                                )
+                                HorizontalDivider(color = SettingsGlassPalette.Divider, modifier = Modifier.padding(vertical = 12.dp))
+                                SettingsToggleRow(
+                                    title = "Group Movies by Language",
+                                    subtitle = "Separate movies into OTT-style language shelves (Bengali, Hindi, English) across the Movies catalog.",
+                                    checked = settings.groupMoviesByLanguage,
+                                    onCheckedChange = {
+                                        DesktopAppSettings.update { copy(groupMoviesByLanguage = it) }
+                                        showToast(
+                                            if (it) "Grouping movies by language enabled"
+                                            else "Unified movies catalog enabled"
+                                        )
                                     }
                                 )
                             }
-                            HorizontalDivider(color = ClotubeStudioTokens.HairlineDivider, modifier = Modifier.padding(vertical = 12.dp))
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Column(modifier = Modifier.weight(1f).padding(end = 16.dp)) {
-                                    Text("Video Engine", color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
-                                    Text(
-                                        "Takes effect on next playback. libmpv uses GPU HDR10 tone-mapping (OpenGL) with automatic software fallback; falls back to LibVLC if libmpv-2.dll is absent.",
-                                        color = Color(0xFF94A3B8),
-                                        fontSize = 11.sp
-                                    )
-                                }
-                                StudioSegmentedControl(
-                                    items = listOf(VideoEngineType.LIBVLC, VideoEngineType.LIBMPV),
-                                    selectedItem = settings.videoEngine,
-                                    onItemSelected = { engine ->
-                                        DesktopAppSettings.update { copy(videoEngine = engine) }
-                                        val label = if (engine == VideoEngineType.LIBMPV) "libmpv (Preview)" else "LibVLC"
-                                        showToast("Video engine set to $label")
-                                    },
-                                    labelProvider = { engine ->
-                                        if (engine == VideoEngineType.LIBMPV) "libmpv (Preview)" else "LibVLC"
+                        }
+
+                        SettingsTab.AUDIO_SUBS -> {
+                            SettingsCard {
+                                SettingsToggleRow(
+                                    title = "Sticky Volume Persistence",
+                                    subtitle = "Preserve the master volume across consecutive media items and app restarts.",
+                                    checked = settings.rememberVolume,
+                                    onCheckedChange = {
+                                        DesktopAppSettings.update { copy(rememberVolume = it) }
+                                        showToast(if (it) "Volume persistence enabled" else "Volume resets to 100% on start")
                                     }
                                 )
+                                HorizontalDivider(color = SettingsGlassPalette.Divider, modifier = Modifier.padding(vertical = 12.dp))
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(modifier = Modifier.weight(1f).padding(end = 16.dp)) {
+                                        Text("Default Subtitles State", color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                                        Text(
+                                            "Initial subtitle track selection when starting playback.",
+                                            color = ClotubeStudioTokens.TextSecondary,
+                                            fontSize = 11.sp
+                                        )
+                                    }
+                                    StudioSegmentedControl(
+                                        items = listOf("Off", "English", "Auto-Detect"),
+                                        selectedItem = settings.defaultSubtitleState,
+                                        onItemSelected = { opt ->
+                                            DesktopAppSettings.update { copy(defaultSubtitleState = opt) }
+                                            showToast("Default subtitles: $opt")
+                                        },
+                                        labelProvider = { it }
+                                    )
+                                }
+                                HorizontalDivider(color = SettingsGlassPalette.Divider, modifier = Modifier.padding(vertical = 12.dp))
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(modifier = Modifier.weight(1f).padding(end = 16.dp)) {
+                                        Text(
+                                            text = "Subtitle Size",
+                                            color = Color.White,
+                                            fontSize = 13.sp,
+                                            fontWeight = FontWeight.SemiBold
+                                        )
+                                        val scaleNote = if (settings.subtitleScalePercent !in listOf(50, 100, 150)) {
+                                            "Current: ${settings.subtitleScalePercent}% (adjusted via Ctrl + Scroll in player)."
+                                        } else {
+                                            "Small (50%), Normal (100%), or Large (150%). Fine-tune in player with Ctrl + Scroll."
+                                        }
+                                        Text(
+                                            text = scaleNote,
+                                            color = ClotubeStudioTokens.TextSecondary,
+                                            fontSize = 11.sp,
+                                            style = ClotubeStudioTokens.TabularNumericStyle
+                                        )
+                                    }
+                                    StudioSegmentedControl(
+                                        items = listOf(50, 100, 150),
+                                        selectedItem = settings.subtitleScalePercent,
+                                        onItemSelected = { percent ->
+                                            DesktopAppSettings.update { copy(subtitleScalePercent = percent) }
+                                            val label = when (percent) {
+                                                50 -> "Small (50%)"
+                                                100 -> "Normal (100%)"
+                                                150 -> "Large (150%)"
+                                                else -> "$percent%"
+                                            }
+                                            showToast("Subtitle size set to $label")
+                                        },
+                                        labelProvider = { percent ->
+                                            when (percent) {
+                                                50 -> "Small"
+                                                100 -> "Normal"
+                                                150 -> "Large"
+                                                else -> "$percent%"
+                                            }
+                                        }
+                                    )
+                                }
                             }
                         }
-                    }
 
-                    SettingsTab.DISPLAY -> {
-                        SettingsCard {
-                            SettingsToggleRow(
-                                title = "Hardware Acceleration (Direct3D 11 / NVDEC)",
-                                subtitle = "Use GPU hardware decoding (--avcodec-hw=any) to offload video processing from CPU. Takes effect on next media play.",
-                                checked = settings.hardwareAcceleration,
-                                onCheckedChange = {
-                                    DesktopAppSettings.update { copy(hardwareAcceleration = it) }
-                                    showToast(
-                                        if (it) "GPU decoding enabled (active on next video)"
-                                        else "Software decoding fallback enabled"
+                        SettingsTab.STORAGE -> {
+                            SettingsCard {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(modifier = Modifier.weight(1f).padding(end = 16.dp)) {
+                                        Text("Disk Cache Consumption", color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                                        val mb = "%.2f MB".format(cacheSizeBytes / (1024.0 * 1024.0))
+                                        Text(
+                                            text = "Local poster thumbnails and series episode data: $mb",
+                                            color = ClotubeStudioTokens.TextSecondary,
+                                            fontSize = 11.sp,
+                                            style = ClotubeStudioTokens.TabularNumericStyle
+                                        )
+                                    }
+                                    val canClearCache = !isCacheClearing && cacheSizeBytes > 0L
+                                    SettingsGlassActionButton(
+                                        label = if (isCacheClearing) "Purging..." else "Clear Image Cache",
+                                        enabled = canClearCache,
+                                        horizontalPadding = 12.dp,
+                                        verticalPadding = 7.dp,
+                                        leadingContent = {
+                                            Icon(
+                                                imageVector = Icons.Rounded.DeleteSweep,
+                                                contentDescription = null,
+                                                tint = if (canClearCache) ClotubeStudioTokens.TextSecondary else ClotubeStudioTokens.TextMuted,
+                                                modifier = Modifier.size(14.dp)
+                                            )
+                                        },
+                                        onClick = { showClearCacheDialog = true }
                                     )
                                 }
-                            )
-                            HorizontalDivider(color = ClotubeStudioTokens.HairlineDivider, modifier = Modifier.padding(vertical = 12.dp))
-                            SettingsToggleRow(
-                                title = "Cinema Color & Dynamic Range Optimization",
-                                subtitle = "Expands 16-235 limited range to 0-255 full PC levels and enriches saturation for 4K HDR and BluRay streams.",
-                                checked = settings.cinemaColorEnhancement,
-                                onCheckedChange = {
-                                    DesktopAppSettings.update { copy(cinemaColorEnhancement = it) }
-                                    showToast(
-                                        if (it) "Cinema Color Optimization enabled"
-                                        else "Cinema Color Optimization disabled (Flat raw output)"
+                                HorizontalDivider(color = SettingsGlassPalette.Divider, modifier = Modifier.padding(vertical = 12.dp))
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(modifier = Modifier.weight(1f).padding(end = 16.dp)) {
+                                        Text("Local Playback History", color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                                        Text(
+                                            "Erase local resume marks from this device without affecting Google Drive.",
+                                            color = ClotubeStudioTokens.TextSecondary,
+                                            fontSize = 11.sp
+                                        )
+                                    }
+                                    SettingsGlassActionButton(
+                                        label = "Clear History",
+                                        variant = SettingsButtonVariant.DESTRUCTIVE_SOFT,
+                                        verticalPadding = 7.dp,
+                                        onClick = { showClearHistoryDialog = true }
                                     )
                                 }
-                            )
-                            HorizontalDivider(color = ClotubeStudioTokens.HairlineDivider, modifier = Modifier.padding(vertical = 12.dp))
-                            SettingsToggleRow(
-                                title = "Background Eco Mode",
-                                subtitle = "Freeze Compose render cycles and drop GPU usage when the app window is minimized.",
-                                checked = settings.backgroundEcoMode,
-                                onCheckedChange = {
-                                    DesktopAppSettings.update { copy(backgroundEcoMode = it) }
-                                }
-                            )
-                            HorizontalDivider(color = ClotubeStudioTokens.HairlineDivider, modifier = Modifier.padding(vertical = 12.dp))
-                            SettingsToggleRow(
-                                title = "Global Always-On-Top Miniplayer",
-                                subtitle = "When you click the miniplayer button, keep the video floating above other windows even while Clotube is minimized.",
-                                checked = settings.globalMiniplayerEnabled,
-                                onCheckedChange = {
-                                    DesktopAppSettings.update { copy(globalMiniplayerEnabled = it) }
-                                    showToast(
-                                        if (it) "Global miniplayer enabled"
-                                        else "Global miniplayer disabled (in-app only)"
-                                    )
-                                }
-                            )
-                            HorizontalDivider(color = ClotubeStudioTokens.HairlineDivider, modifier = Modifier.padding(vertical = 12.dp))
-                            SettingsToggleRow(
-                                title = "Battery Saver (Cap at 60 FPS)",
-                                subtitle = "Restrict Compose UI frame pacing to 60 FPS on high refresh displays (120Hz-165Hz+).",
-                                checked = settings.batterySaver60Fps,
-                                onCheckedChange = {
-                                    DesktopAppSettings.update { copy(batterySaver60Fps = it) }
-                                }
-                            )
-                            HorizontalDivider(color = ClotubeStudioTokens.HairlineDivider, modifier = Modifier.padding(vertical = 12.dp))
-                            SettingsToggleRow(
-                                title = "Group Movies by Language",
-                                subtitle = "Separate movies into OTT-style language shelves (Bengali, Hindi, English) across the Movies catalog.",
-                                checked = settings.groupMoviesByLanguage,
-                                onCheckedChange = {
-                                    DesktopAppSettings.update { copy(groupMoviesByLanguage = it) }
-                                    showToast(
-                                        if (it) "Grouping movies by language enabled"
-                                        else "Unified movies catalog enabled"
-                                    )
-                                }
-                            )
-                        }
-                    }
-
-                    SettingsTab.AUDIO_SUBS -> {
-                        SettingsCard {
-                            SettingsToggleRow(
-                                title = "Sticky Volume Persistence",
-                                subtitle = "Preserve the master volume across consecutive media items and app restarts.",
-                                checked = settings.rememberVolume,
-                                onCheckedChange = {
-                                    DesktopAppSettings.update { copy(rememberVolume = it) }
-                                    showToast(if (it) "Volume persistence enabled" else "Volume resets to 100% on start")
-                                }
-                            )
-                            HorizontalDivider(color = ClotubeStudioTokens.HairlineDivider, modifier = Modifier.padding(vertical = 12.dp))
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Column(modifier = Modifier.weight(1f).padding(end = 16.dp)) {
-                                    Text("Default Subtitles State", color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
-                                    Text("Initial subtitle track selection when starting playback.", color = Color(0xFF94A3B8), fontSize = 11.sp)
-                                }
-                                StudioSegmentedControl(
-                                    items = listOf("Off", "English", "Auto-Detect"),
-                                    selectedItem = settings.defaultSubtitleState,
-                                    onItemSelected = { opt ->
-                                        DesktopAppSettings.update { copy(defaultSubtitleState = opt) }
-                                        showToast("Default subtitles: $opt")
-                                    },
-                                    labelProvider = { it }
-                                )
                             }
-                            HorizontalDivider(color = ClotubeStudioTokens.HairlineDivider, modifier = Modifier.padding(vertical = 12.dp))
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Column(modifier = Modifier.weight(1f).padding(end = 16.dp)) {
+                        }
+
+                        SettingsTab.ABOUT -> {
+                            SoftwareUpdateSettingsCard()
+                            SettingsCard {
+                                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                    Text("Application Version", color = ClotubeStudioTokens.TextSecondary, fontSize = 12.sp)
                                     Text(
-                                        text = "Subtitle Size",
+                                        text = "Clotube Windows v${DesktopUpdateManager.getCurrentAppVersion()}",
                                         color = Color.White,
-                                        fontSize = 13.sp,
-                                        fontWeight = FontWeight.SemiBold
-                                    )
-                                    val scaleNote = if (settings.subtitleScalePercent !in listOf(50, 100, 150)) {
-                                        "Current: ${settings.subtitleScalePercent}% (adjusted via Ctrl + Scroll in player)."
-                                    } else {
-                                        "Small (50%), Normal (100%), or Large (150%). Fine-tune in player with Ctrl + Scroll."
-                                    }
-                                    Text(
-                                        text = scaleNote,
-                                        color = Color(0xFF94A3B8),
-                                        fontSize = 11.sp
-                                    )
-                                }
-                                StudioSegmentedControl(
-                                    items = listOf(50, 100, 150),
-                                    selectedItem = settings.subtitleScalePercent,
-                                    onItemSelected = { percent ->
-                                        DesktopAppSettings.update { copy(subtitleScalePercent = percent) }
-                                        val label = when (percent) {
-                                            50 -> "Small (50%)"
-                                            100 -> "Normal (100%)"
-                                            150 -> "Large (150%)"
-                                            else -> "$percent%"
-                                        }
-                                        showToast("Subtitle size set to $label")
-                                    },
-                                    labelProvider = { percent ->
-                                        when (percent) {
-                                            50 -> "Small"
-                                            100 -> "Normal"
-                                            150 -> "Large"
-                                            else -> "$percent%"
-                                        }
-                                    }
-                                )
-                            }
-                        }
-                    }
-
-                    SettingsTab.STORAGE -> {
-                        SettingsCard {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Column(modifier = Modifier.weight(1f).padding(end = 16.dp)) {
-                                    Text("Disk Cache Consumption", color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
-                                    val mb = "%.2f MB".format(cacheSizeBytes / (1024.0 * 1024.0))
-                                    Text(
-                                        text = "Local poster thumbnails and series episode data: $mb",
-                                        color = ClotubeStudioTokens.TextSecondary,
-                                        fontSize = 11.sp,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Bold,
                                         style = ClotubeStudioTokens.TabularNumericStyle
                                     )
                                 }
-                                val canClearCache = !isCacheClearing && cacheSizeBytes > 0L
-                                Surface(
+                                HorizontalDivider(color = SettingsGlassPalette.Divider, modifier = Modifier.padding(vertical = 10.dp))
+                                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                    Text("Decoding Engine", color = ClotubeStudioTokens.TextSecondary, fontSize = 12.sp)
+                                    val engineText = if (settings.hardwareAcceleration) {
+                                        "GPU Hardware Accelerated (D3D11VA / DXVA2)"
+                                    } else {
+                                        "CPU Multi-threaded Software (avcodec)"
+                                    }
+                                    Text(
+                                        text = engineText,
+                                        color = if (settings.hardwareAcceleration) ClotubeStudioTokens.SoftIce else SettingsGlassPalette.WarningAmber,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                }
+                                HorizontalDivider(color = SettingsGlassPalette.Divider, modifier = Modifier.padding(vertical = 10.dp))
+                                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                    Text("UI Pipeline", color = ClotubeStudioTokens.TextSecondary, fontSize = 12.sp)
+                                    Text(
+                                        text = "Jetpack Compose Multiplatform (Skia D3D)",
+                                        color = Color.White,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                }
+                                HorizontalDivider(color = SettingsGlassPalette.Divider, modifier = Modifier.padding(vertical = 10.dp))
+                                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                    Text("Local Stream Daemon", color = ClotubeStudioTokens.TextSecondary, fontSize = 12.sp)
+                                    Text(
+                                        text = "127.0.0.1 (LocalStreamServer)",
+                                        color = ClotubeStudioTokens.SoftIce,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        style = ClotubeStudioTokens.TabularNumericStyle
+                                    )
+                                }
+                                HorizontalDivider(color = SettingsGlassPalette.Divider, modifier = Modifier.padding(vertical = 12.dp))
+                                Row(
                                     modifier = Modifier
-                                        .clip(RoundedCornerShape(8.dp))
-                                        .clickable(enabled = canClearCache) {
-                                            showClearCacheDialog = true
-                                        }
-                                        .pointerHoverIcon(if (canClearCache) PointerIcon.Hand else PointerIcon.Default),
-                                    shape = RoundedCornerShape(8.dp),
-                                    color = if (canClearCache) ClotubeStudioTokens.ElevatedHover else ClotubeStudioTokens.RecessedChrome
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(12.dp))
+                                        .background(SettingsGlassPalette.TrackFill.copy(alpha = 0.72f))
+                                        .border(
+                                            width = 1.dp,
+                                            brush = Brush.verticalGradient(
+                                                colors = listOf(
+                                                    Color.White.copy(alpha = 0.10f * glassConfig.rimIntensity),
+                                                    Color.White.copy(alpha = 0.03f * glassConfig.rimIntensity)
+                                                )
+                                            ),
+                                            shape = RoundedCornerShape(12.dp)
+                                        )
+                                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
                                 ) {
                                     Row(
-                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
                                         verticalAlignment = Alignment.CenterVertically,
                                         horizontalArrangement = Arrangement.spacedBy(6.dp)
                                     ) {
-                                        Icon(
-                                            imageVector = Icons.Rounded.DeleteSweep,
-                                            contentDescription = null,
-                                            tint = if (canClearCache) Color(0xFF94A3B8) else Color(0xFF475569),
-                                            modifier = Modifier.size(14.dp)
-                                        )
                                         Text(
-                                            text = if (isCacheClearing) "Purging..." else "Clear Image Cache",
-                                            color = if (canClearCache) Color(0xFFCBD5E1) else Color(0xFF64748B),
+                                            text = "Made by",
+                                            color = ClotubeStudioTokens.TextSecondary,
                                             fontSize = 12.sp,
                                             fontWeight = FontWeight.Medium
                                         )
+                                        Text(
+                                            text = "Angshuman Mondal",
+                                            color = Color.White,
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.SemiBold
+                                        )
                                     }
-                                }
-                            }
-                            HorizontalDivider(color = ClotubeStudioTokens.HairlineDivider, modifier = Modifier.padding(vertical = 12.dp))
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Column(modifier = Modifier.weight(1f).padding(end = 16.dp)) {
-                                    Text("Local Playback History", color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
-                                    Text("Erase local resume marks from this device without affecting Google Drive.", color = Color(0xFF94A3B8), fontSize = 11.sp)
-                                }
-                                Surface(
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(8.dp))
-                                        .clickable { showClearHistoryDialog = true }
-                                        .pointerHoverIcon(PointerIcon.Hand),
-                                    shape = RoundedCornerShape(8.dp),
-                                    color = Color(0x1AE11D48),
-                                    border = BorderStroke(1.dp, Color(0x33E11D48))
-                                ) {
-                                    Text(
-                                        text = "Clear History",
-                                        color = Color(0xFFFB7185),
-                                        fontSize = 12.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp)
-                                    )
-                                }
-                            }
-                        }
-                    }
 
-                    SettingsTab.ABOUT -> {
-                        SoftwareUpdateSettingsCard()
-                        SettingsCard {
-                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                                Text("Application Version", color = ClotubeStudioTokens.TextSecondary, fontSize = 12.sp)
-                                Text(
-                                    text = "Clotube Windows v${DesktopUpdateManager.getCurrentAppVersion()}",
-                                    color = Color.White,
-                                    fontSize = 12.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    style = ClotubeStudioTokens.TabularNumericStyle
-                                )
-                            }
-                            HorizontalDivider(color = ClotubeStudioTokens.HairlineDivider, modifier = Modifier.padding(vertical = 10.dp))
-                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                                Text("Decoding Engine", color = ClotubeStudioTokens.TextSecondary, fontSize = 12.sp)
-                                val engineText = if (settings.hardwareAcceleration) {
-                                    "GPU Hardware Accelerated (D3D11VA / DXVA2)"
-                                } else {
-                                    "CPU Multi-threaded Software (avcodec)"
-                                }
-                                Text(
-                                    text = engineText,
-                                    color = if (settings.hardwareAcceleration) ClotubeStudioTokens.SoftIce else Color(0xFFF59E0B),
-                                    fontSize = 12.sp,
-                                    fontWeight = FontWeight.Bold
-                                )
-                            }
-                            HorizontalDivider(color = ClotubeStudioTokens.HairlineDivider, modifier = Modifier.padding(vertical = 10.dp))
-                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                                Text("UI Pipeline", color = ClotubeStudioTokens.TextSecondary, fontSize = 12.sp)
-                                Text("Jetpack Compose Multiplatform (Skia D3D)", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Bold)
-                            }
-                            HorizontalDivider(color = ClotubeStudioTokens.HairlineDivider, modifier = Modifier.padding(vertical = 10.dp))
-                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                                Text("Local Stream Daemon", color = ClotubeStudioTokens.TextSecondary, fontSize = 12.sp)
-                                Text(
-                                    text = "127.0.0.1 (LocalStreamServer)",
-                                    color = ClotubeStudioTokens.SoftIce,
-                                    fontSize = 12.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    style = ClotubeStudioTokens.TabularNumericStyle
-                                )
-                            }
-                            HorizontalDivider(color = ClotubeStudioTokens.HairlineDivider, modifier = Modifier.padding(vertical = 12.dp))
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clip(RoundedCornerShape(10.dp))
-                                    .background(ClotubeStudioTokens.RecessedChrome)
-                                    .padding(horizontal = 14.dp, vertical = 10.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween
-                            ) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                ) {
-                                    Text(
-                                        text = "Made by",
-                                        color = ClotubeStudioTokens.TextSecondary,
-                                        fontSize = 12.sp,
-                                        fontWeight = FontWeight.Medium
-                                    )
-                                    Text(
-                                        text = "Angshuman Mondal",
-                                        color = Color.White,
-                                        fontSize = 12.sp,
-                                        fontWeight = FontWeight.SemiBold
-                                    )
-                                }
-
-                                Row(
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(8.dp))
-                                        .background(ClotubeStudioTokens.ElevatedHover)
-                                        .clickable {
+                                    SettingsGlassActionButton(
+                                        label = "github.com/theagent36",
+                                        cornerRadius = 9.dp,
+                                        horizontalPadding = 10.dp,
+                                        verticalPadding = 5.dp,
+                                        fontSizeSp = 11.5f,
+                                        trailingContent = {
+                                            Icon(
+                                                imageVector = Icons.Rounded.OpenInNew,
+                                                contentDescription = "Open GitHub Profile",
+                                                tint = ClotubeStudioTokens.SoftIce,
+                                                modifier = Modifier.size(13.dp)
+                                            )
+                                        },
+                                        onClick = {
                                             runCatching {
                                                 if (java.awt.Desktop.isDesktopSupported()) {
                                                     java.awt.Desktop.getDesktop().browse(java.net.URI("https://github.com/theagent36"))
                                                 }
                                             }
                                         }
-                                        .pointerHoverIcon(PointerIcon.Hand)
-                                        .padding(horizontal = 10.dp, vertical = 5.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(5.dp)
-                                ) {
-                                    Text(
-                                        text = "github.com/theagent36",
-                                        color = ClotubeStudioTokens.SoftIce,
-                                        fontSize = 11.5.sp,
-                                        fontWeight = FontWeight.SemiBold
-                                    )
-                                    Icon(
-                                        imageVector = Icons.Rounded.OpenInNew,
-                                        contentDescription = "Open GitHub Profile",
-                                        tint = ClotubeStudioTokens.SoftIce,
-                                        modifier = Modifier.size(13.dp)
                                     )
                                 }
                             }
@@ -930,9 +1398,8 @@ fun DesktopSettingsScreen(
                 }
             }
         }
-    }
 
-        // FLOATING TOAST NOTIFICATION
+        // FLOATING TOAST NOTIFICATION (Frosted Liquid Glass Capsule)
         AnimatedVisibility(
             visible = toastMessage != null,
             enter = slideInVertically(
@@ -954,30 +1421,35 @@ fun DesktopSettingsScreen(
                 .padding(bottom = 24.dp)
                 .zIndex(35f)
         ) {
-            Surface(
-                shape = RoundedCornerShape(24.dp),
-                color = Color(0xE60E131C),
-                border = BorderStroke(1.dp, Brush.verticalGradient(listOf(Color(0xFF222B3D), Color(0xFF131824)))),
-                modifier = Modifier.shadow(16.dp, RoundedCornerShape(24.dp))
+            Row(
+                modifier = Modifier
+                    .settingsGlassSurface(
+                        cornerRadius = 999.dp,
+                        fillAlpha = 0.88f,
+                        sheenTopAlpha = 0.08f,
+                        sheenBottomAlpha = 0.03f,
+                        rimTopAlpha = 0.28f,
+                        rimMidAlpha = 0.10f,
+                        rimBottomAlpha = 0.20f,
+                        includeOuterHalo = true
+                    )
+                    .padding(horizontal = 20.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.CheckCircle,
-                        contentDescription = null,
-                        tint = ClotubeStudioTokens.CinemaCobalt,
-                        modifier = Modifier.size(16.dp)
-                    )
-                    Text(
-                        text = toastMessage ?: "",
-                        color = Color.White,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                }
+                Icon(
+                    imageVector = Icons.Rounded.CheckCircle,
+                    contentDescription = null,
+                    tint = ClotubeStudioTokens.CinemaCobalt,
+                    modifier = Modifier.size(16.dp)
+                )
+                Text(
+                    text = toastMessage ?: "",
+                    color = Color.White,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    style = ClotubeStudioTokens.TabularNumericStyle
+                )
             }
         }
 
@@ -1049,26 +1521,70 @@ fun StudioToggleSwitch(
     onCheckedChange: (Boolean) -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val thumbOffset by animateDpAsState(
-        targetValue = if (checked) 22.dp else 2.dp,
-        animationSpec = spring(dampingRatio = 0.82f, stiffness = 420f),
-        label = "switch_thumb_offset"
-    )
+    val glassConfig = LocalAmbientGlassConfig.current
+    val interaction = remember { MutableInteractionSource() }
+    val pressed by interaction.collectIsPressedAsState()
+    val hovered by interaction.collectIsHoveredAsState()
 
+    val thumbProgress by animateFloatAsState(
+        targetValue = if (checked) 1f else 0f,
+        animationSpec = spring(dampingRatio = 0.78f, stiffness = 420f),
+        label = "switch_thumb_progress"
+    )
+    val thumbScaleX by animateFloatAsState(
+        targetValue = if (pressed) 1.18f else 1f,
+        animationSpec = FluidMotionKit.TactilePress,
+        label = "switch_thumb_scale_x"
+    )
+    val thumbScaleY by animateFloatAsState(
+        targetValue = if (pressed) 0.90f else 1f,
+        animationSpec = FluidMotionKit.TactilePress,
+        label = "switch_thumb_scale_y"
+    )
     val trackColor by animateColorAsState(
-        targetValue = if (checked) ClotubeStudioTokens.CinemaCobalt else ClotubeStudioTokens.ElevatedHover,
-        animationSpec = tween(durationMillis = 200),
+        targetValue = when {
+            checked && hovered -> Color(0xFF6DA8FA)
+            checked -> ClotubeStudioTokens.CinemaCobalt.copy(alpha = 0.88f)
+            hovered -> Color.White.copy(alpha = 0.14f)
+            else -> Color.White.copy(alpha = 0.08f)
+        },
+        animationSpec = tween(durationMillis = 200, easing = FluidMotionKit.CinemaDecel),
         label = "switch_track_color"
     )
+    val borderTop by animateColorAsState(
+        targetValue = if (checked) {
+            Color.White.copy(alpha = 0.42f * glassConfig.rimIntensity)
+        } else {
+            Color.White.copy(alpha = 0.20f * glassConfig.rimIntensity)
+        },
+        animationSpec = tween(durationMillis = 200),
+        label = "switch_border_top"
+    )
+    val borderBottom by animateColorAsState(
+        targetValue = if (checked) {
+            ClotubeStudioTokens.SoftIce.copy(alpha = 0.34f * glassConfig.rimIntensity)
+        } else {
+            Color.White.copy(alpha = 0.06f * glassConfig.rimIntensity)
+        },
+        animationSpec = tween(durationMillis = 200),
+        label = "switch_border_bottom"
+    )
+    val trackShape = remember { RoundedCornerShape(999.dp) }
 
     Box(
         modifier = modifier
             .width(44.dp)
             .height(24.dp)
-            .clip(RoundedCornerShape(12.dp))
+            .clip(trackShape)
+            .background(SettingsGlassPalette.GlassBase.copy(alpha = 0.65f))
             .background(trackColor)
+            .border(
+                width = 1.dp,
+                brush = Brush.verticalGradient(listOf(borderTop, borderBottom)),
+                shape = trackShape
+            )
             .clickable(
-                interactionSource = remember { MutableInteractionSource() },
+                interactionSource = interaction,
                 indication = null
             ) { onCheckedChange(!checked) }
             .pointerHoverIcon(PointerIcon.Hand),
@@ -1076,11 +1592,20 @@ fun StudioToggleSwitch(
     ) {
         Box(
             modifier = Modifier
-                .offset(x = thumbOffset)
+                .padding(horizontal = 3.dp)
                 .size(18.dp)
+                .graphicsLayer {
+                    translationX = thumbProgress * 20.dp.toPx()
+                    scaleX = thumbScaleX
+                    scaleY = thumbScaleY
+                }
                 .shadow(elevation = 3.dp, shape = CircleShape)
                 .clip(CircleShape)
-                .background(Color.White)
+                .background(
+                    Brush.verticalGradient(
+                        listOf(Color.White, Color(0xFFE8EEF8))
+                    )
+                )
         )
     }
 }
@@ -1093,39 +1618,100 @@ fun <T> StudioSegmentedControl(
     labelProvider: (T) -> String,
     modifier: Modifier = Modifier
 ) {
-    Surface(
+    val glassConfig = LocalAmbientGlassConfig.current
+    val boundsState = remember { SlidingBoundsState() }
+    val selectedIndex = items.indexOf(selectedItem)
+    var hoveredIndex by remember { mutableIntStateOf(-1) }
+    val rimBoost = glassConfig.rimIntensity
+    val trackShape = remember { RoundedCornerShape(10.dp) }
+
+    Box(
         modifier = modifier
-            .clip(RoundedCornerShape(8.dp)),
-        shape = RoundedCornerShape(8.dp),
-        color = ClotubeStudioTokens.RecessedChrome
+            .clip(trackShape)
+            .background(SettingsGlassPalette.TrackFill.copy(alpha = 0.72f))
+            .border(
+                width = 1.dp,
+                brush = Brush.linearGradient(
+                    colors = listOf(
+                        Color.White.copy(alpha = (0.12f * rimBoost).coerceIn(0f, 1f)),
+                        Color.White.copy(alpha = (0.04f * rimBoost).coerceIn(0f, 1f)),
+                        ClotubeStudioTokens.SoftIce.copy(alpha = (0.08f * rimBoost).coerceIn(0f, 1f))
+                    )
+                ),
+                shape = trackShape
+            )
     ) {
         Row(
-            modifier = Modifier.padding(3.dp),
+            modifier = Modifier
+                .padding(3.dp)
+                .slidingGlassIndicator(
+                    boundsState = boundsState,
+                    selectedIndex = selectedIndex,
+                    hoveredIndex = hoveredIndex,
+                    cornerRadius = 7.dp,
+                    activeFillTop = Color.White.copy(alpha = 0.17f),
+                    activeFillBottom = ClotubeStudioTokens.CinemaCobalt.copy(alpha = 0.14f),
+                    activeRimTop = Color.White.copy(alpha = (0.42f * rimBoost).coerceIn(0f, 1f)),
+                    activeRimMid = Color.White.copy(alpha = (0.12f * rimBoost).coerceIn(0f, 1f)),
+                    activeRimBottom = ClotubeStudioTokens.SoftIce.copy(alpha = (0.30f * rimBoost).coerceIn(0f, 1f)),
+                    hoverFillColor = Color.White.copy(alpha = 0.055f),
+                    hoverRimColor = Color.White.copy(alpha = (0.16f * rimBoost).coerceIn(0f, 1f)),
+                    shadowColor = Color(0x52000000)
+                ),
             horizontalArrangement = Arrangement.spacedBy(4.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            items.forEach { item ->
-                val isSelected = item == selectedItem
+            items.forEachIndexed { index, item ->
+                val isSelected = index == selectedIndex
                 val interactionSource = remember { MutableInteractionSource() }
+                val isHovered by interactionSource.collectIsHoveredAsState()
 
-                Surface(
+                LaunchedEffect(isHovered) {
+                    if (isHovered) {
+                        hoveredIndex = index
+                    } else if (hoveredIndex == index) {
+                        hoveredIndex = -1
+                    }
+                }
+
+                val textColor by animateColorAsState(
+                    targetValue = when {
+                        isSelected -> Color.White
+                        isHovered -> Color(0xFFE2E8F0)
+                        else -> ClotubeStudioTokens.TextSecondary
+                    },
+                    animationSpec = tween(durationMillis = 180, easing = FluidMotionKit.CinemaDecel),
+                    label = "segmented_label_color"
+                )
+
+                Box(
                     modifier = Modifier
-                        .clip(RoundedCornerShape(6.dp))
+                        .onGloballyPositioned { coords ->
+                            val pos = coords.positionInParent()
+                            val sz = coords.size
+                            boundsState.itemRects[index] = Rect(
+                                left = pos.x,
+                                top = pos.y,
+                                right = pos.x + sz.width,
+                                bottom = pos.y + sz.height
+                            )
+                        }
+                        .clip(RoundedCornerShape(7.dp))
                         .clickable(
                             interactionSource = interactionSource,
                             indication = null
                         ) { onItemSelected(item) }
-                        .pointerHoverIcon(PointerIcon.Hand),
-                    shape = RoundedCornerShape(6.dp),
-                    color = if (isSelected) ClotubeStudioTokens.StudioWhite else ClotubeStudioTokens.ElevatedHover
+                        .pointerHoverIcon(PointerIcon.Hand)
+                        .padding(horizontal = 10.dp, vertical = 5.dp),
+                    contentAlignment = Alignment.Center
                 ) {
                     Text(
                         text = labelProvider(item),
-                        color = if (isSelected) ClotubeStudioTokens.StudioWhiteInk else ClotubeStudioTokens.TextSecondary,
+                        color = textColor,
                         fontSize = 11.sp,
                         fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
                         style = ClotubeStudioTokens.TabularNumericStyle,
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                        maxLines = 1
                     )
                 }
             }
@@ -1141,81 +1727,88 @@ private fun DestructiveConfirmationDialog(
     onConfirm: () -> Unit,
     onDismiss: () -> Unit
 ) {
-    Surface(
-        shape = RoundedCornerShape(14.dp),
-        color = Color(0xFF0E131E),
-        border = BorderStroke(1.dp, Brush.verticalGradient(listOf(Color(0xFF2B1D24), Color(0xFF191217)))),
+    val glassConfig = LocalAmbientGlassConfig.current
+    val rimBoost = glassConfig.rimIntensity
+    val destructiveRim = remember(rimBoost) {
+        Brush.linearGradient(
+            colors = listOf(
+                Color.White.copy(alpha = (0.22f * rimBoost).coerceIn(0f, 1f)),
+                Color(0xFFFDA4AF).copy(alpha = 0.24f),
+                Color(0xFFE11D48).copy(alpha = 0.34f)
+            )
+        )
+    }
+
+    Column(
         modifier = Modifier
-            .width(420.dp)
-            .shadow(24.dp, RoundedCornerShape(14.dp))
+            .width(428.dp)
+            .settingsGlassSurface(
+                cornerRadius = 18.dp,
+                fillAlpha = 0.96f,
+                sheenTopAlpha = 0.06f,
+                sheenBottomAlpha = 0.045f,
+                includeOuterHalo = true,
+                accentRimOverride = destructiveRim,
+                tintBottomColor = Color(0xFFE11D48)
+            )
+            .padding(24.dp),
+        verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
-        Column(
-            modifier = Modifier.padding(24.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp)
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(12.dp)
+            Box(
+                modifier = Modifier
+                    .size(38.dp)
+                    .clip(CircleShape)
+                    .background(Color(0x22E11D48))
+                    .border(1.dp, SettingsGlassPalette.DestructiveBorder, CircleShape),
+                contentAlignment = Alignment.Center
             ) {
-                Box(
-                    modifier = Modifier
-                        .size(36.dp)
-                        .clip(CircleShape)
-                        .background(Color(0x26E11D48)),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.WarningAmber,
-                        contentDescription = null,
-                        tint = Color(0xFFFB7185),
-                        modifier = Modifier.size(20.dp)
-                    )
-                }
-                Text(
-                    text = title,
-                    color = Color.White,
-                    fontSize = 16.sp,
-                    fontWeight = FontWeight.Bold
+                Icon(
+                    imageVector = Icons.Rounded.WarningAmber,
+                    contentDescription = null,
+                    tint = SettingsGlassPalette.DestructiveText,
+                    modifier = Modifier.size(20.dp)
                 )
             }
-
             Text(
-                text = description,
-                color = Color(0xFF94A3B8),
-                fontSize = 12.sp,
-                lineHeight = 18.sp
+                text = title,
+                color = Color.White,
+                fontSize = 16.sp,
+                fontWeight = FontWeight.Bold
             )
+        }
 
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.End,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                TextButton(
-                    onClick = onDismiss,
-                    modifier = Modifier.pointerHoverIcon(PointerIcon.Hand)
-                ) {
-                    Text("Cancel", color = Color(0xFF94A3B8), fontSize = 12.sp)
-                }
-                Spacer(modifier = Modifier.width(8.dp))
-                Surface(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(8.dp))
-                        .clickable { onConfirm() }
-                        .pointerHoverIcon(PointerIcon.Hand),
-                    shape = RoundedCornerShape(8.dp),
-                    color = Color(0xFFE11D48),
-                    border = BorderStroke(1.dp, Color(0xFFF43F5E))
-                ) {
-                    Text(
-                        text = confirmButtonText,
-                        color = Color.White,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Bold,
-                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp)
-                    )
-                }
-            }
+        Text(
+            text = description,
+            color = ClotubeStudioTokens.TextSecondary,
+            fontSize = 12.sp,
+            lineHeight = 18.sp,
+            style = ClotubeStudioTokens.TabularNumericStyle
+        )
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.End,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            SettingsGlassActionButton(
+                label = "Cancel",
+                variant = SettingsButtonVariant.SECONDARY_GLASS,
+                horizontalPadding = 14.dp,
+                verticalPadding = 8.dp,
+                onClick = onDismiss
+            )
+            Spacer(modifier = Modifier.width(10.dp))
+            SettingsGlassActionButton(
+                label = confirmButtonText,
+                variant = SettingsButtonVariant.DESTRUCTIVE_SOLID,
+                horizontalPadding = 14.dp,
+                verticalPadding = 8.dp,
+                onClick = onConfirm
+            )
         }
     }
 }
@@ -1251,8 +1844,13 @@ private fun TmdbApiKeySettingsCard(
     val sanitizedInput = remember(keyInput) { DesktopTmdbKeyManager.sanitizeCredential(keyInput) }
     val inputIsBearer = remember(sanitizedInput) { DesktopTmdbKeyManager.isBearerToken(sanitizedInput) }
     val testSpinAngle = rememberFocusGatedRotation(active = isTesting, periodMs = 850)
+    val focusProgress by animateFloatAsState(
+        targetValue = if (isInputFocused) 1f else 0f,
+        animationSpec = tween(durationMillis = 220, easing = FluidMotionKit.CinemaDecel),
+        label = "tmdb_input_focus_rim"
+    )
 
-    val cardShape = remember { RoundedCornerShape(14.dp) }
+    val cardShape = remember { RoundedCornerShape(16.dp) }
     val borderBrush = when {
         pulseGlow > 0.01f -> Brush.linearGradient(
             colors = listOf(
@@ -1268,13 +1866,7 @@ private fun TmdbApiKeySettingsCard(
                 TmdbGlassPalette.WarningBorder.copy(alpha = 0.55f)
             )
         )
-        else -> Brush.linearGradient(
-            colors = listOf(
-                Color.White.copy(alpha = 0.18f * glassConfig.rimIntensity),
-                Color.White.copy(alpha = 0.05f * glassConfig.rimIntensity),
-                TmdbGlassPalette.SoftIce.copy(alpha = 0.14f * glassConfig.rimIntensity)
-            )
-        )
+        else -> null
     }
 
     val (statusLabel, statusAccent) = when {
@@ -1301,21 +1893,18 @@ private fun TmdbApiKeySettingsCard(
                     Modifier
                 }
             )
-            .clip(cardShape)
-            .background(TmdbGlassPalette.GlassBase.copy(alpha = glassConfig.glassAlpha.coerceIn(0.84f, 0.94f)))
-            .background(
-                Brush.linearGradient(
-                    colors = listOf(
-                        Color.White.copy(alpha = 0.05f * glassConfig.rimIntensity),
-                        Color.Transparent,
-                        TmdbGlassPalette.CobaltEnd.copy(alpha = (0.04f + 0.06f * pulseGlow) * glassConfig.rimIntensity)
-                    )
-                )
-            )
-            .border(
-                width = (1f + 0.75f * pulseGlow).dp,
-                brush = borderBrush,
-                shape = cardShape
+            .settingsGlassSurface(
+                cornerRadius = 16.dp,
+                fillAlpha = 0.78f,
+                sheenTopAlpha = 0.055f,
+                sheenBottomAlpha = 0.035f + 0.05f * pulseGlow,
+                rimTopAlpha = 0.16f,
+                rimMidAlpha = 0.04f,
+                rimBottomAlpha = 0.10f,
+                includeOuterHalo = true,
+                accentRimOverride = borderBrush,
+                borderWidth = (1f + 0.75f * pulseGlow).dp,
+                tintBottomColor = ClotubeStudioTokens.CinemaCobalt
             )
             .padding(20.dp)
     ) {
@@ -1394,7 +1983,7 @@ private fun TmdbApiKeySettingsCard(
                     )
                     Text(
                         text = authError!!,
-                        color = Color(0xFFFDE68A),
+                        color = SettingsGlassPalette.WarningText,
                         fontSize = 12.sp,
                         lineHeight = 16.5.sp,
                         modifier = Modifier.weight(1f)
@@ -1402,27 +1991,26 @@ private fun TmdbApiKeySettingsCard(
                 }
             }
 
-            // 4. Masked input glass well
+            // 4. Masked input glass well with smooth animated Cobalt specular focus outline
             val inputShape = remember { RoundedCornerShape(13.dp) }
-            val inputBorderBrush = if (isInputFocused) {
-                Brush.linearGradient(
-                    colors = listOf(TmdbGlassPalette.CobaltStart, TmdbGlassPalette.SoftIce)
+            val inputBorderBrush = Brush.linearGradient(
+                colors = listOf(
+                    lerp(Color.White.copy(alpha = 0.16f), TmdbGlassPalette.CobaltStart, focusProgress),
+                    lerp(Color.White.copy(alpha = 0.08f), ClotubeStudioTokens.CinemaCobalt, focusProgress),
+                    lerp(Color.White.copy(alpha = 0.06f), ClotubeStudioTokens.SoftIce, focusProgress)
                 )
-            } else {
-                Brush.verticalGradient(
-                    colors = listOf(
-                        Color.White.copy(alpha = 0.16f),
-                        Color.White.copy(alpha = 0.06f)
-                    )
-                )
-            }
+            )
 
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .clip(inputShape)
-                    .background(Color(0xB3070A10))
-                    .border(width = 1.dp, brush = inputBorderBrush, shape = inputShape)
+                    .background(SettingsGlassPalette.TrackFill.copy(alpha = 0.82f))
+                    .border(
+                        width = (1f + 0.35f * focusProgress).dp,
+                        brush = inputBorderBrush,
+                        shape = inputShape
+                    )
                     .padding(horizontal = 14.dp, vertical = 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(10.dp)
@@ -1499,7 +2087,8 @@ private fun TmdbApiKeySettingsCard(
                             text = if (inputIsBearer) "Detected: v4 Bearer Token" else "Detected: v3 API Key",
                             color = TmdbGlassPalette.SoftIce,
                             fontSize = 11.sp,
-                            fontWeight = FontWeight.SemiBold
+                            fontWeight = FontWeight.SemiBold,
+                            style = ClotubeStudioTokens.TabularNumericStyle
                         )
                     }
                 }
@@ -1570,39 +2159,21 @@ private fun TmdbApiKeySettingsCard(
                 )
 
                 if (savedCred.isNotBlank()) {
-                    val clearInteraction = remember { MutableInteractionSource() }
-                    val clearHovered by clearInteraction.collectIsHoveredAsState()
-                    val clearShape = RoundedCornerShape(10.dp)
-                    Box(
-                        modifier = Modifier
-                            .clip(clearShape)
-                            .background(
-                                if (clearHovered) Color(0x28E11D48) else TmdbGlassPalette.RoseFill
-                            )
-                            .border(1.dp, TmdbGlassPalette.RoseBorder, clearShape)
-                            .clickable(
-                                interactionSource = clearInteraction,
-                                indication = null
-                            ) {
-                                DesktopTmdbKeyManager.clearCredential()
-                                keyInput = ""
-                                lastSyncedSavedCred = ""
-                                feedbackMessage = null
-                                keyBounceTrigger++
-                                onShowToast("TMDB API key cleared")
-                            }
-                            .pointerHoverIcon(PointerIcon.Hand)
-                            .padding(horizontal = 14.dp, vertical = 9.dp),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Text(
-                            text = "Clear",
-                            color = TmdbGlassPalette.RoseText,
-                            fontSize = 12.5.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 1
-                        )
-                    }
+                    SettingsGlassActionButton(
+                        label = "Clear",
+                        variant = SettingsButtonVariant.DESTRUCTIVE_SOFT,
+                        horizontalPadding = 14.dp,
+                        verticalPadding = 9.dp,
+                        fontSizeSp = 12.5f,
+                        onClick = {
+                            DesktopTmdbKeyManager.clearCredential()
+                            keyInput = ""
+                            lastSyncedSavedCred = ""
+                            feedbackMessage = null
+                            keyBounceTrigger++
+                            onShowToast("TMDB API key cleared")
+                        }
+                    )
                 }
             }
 
@@ -1613,10 +2184,10 @@ private fun TmdbApiKeySettingsCard(
                 exit = fadeOut(tween(150, easing = FastOutLinearInEasing))
             ) {
                 val msg = feedbackMessage.orEmpty()
-                val bg = if (feedbackIsSuccess) TmdbGlassPalette.EmeraldFill else TmdbGlassPalette.WarningFill
-                val border = if (feedbackIsSuccess) TmdbGlassPalette.EmeraldBorder else TmdbGlassPalette.WarningBorder
+                val bg = if (feedbackIsSuccess) SettingsGlassPalette.EmeraldFill else TmdbGlassPalette.WarningFill
+                val border = if (feedbackIsSuccess) SettingsGlassPalette.EmeraldBorder else TmdbGlassPalette.WarningBorder
                 val tint = if (feedbackIsSuccess) TmdbGlassPalette.Emerald else TmdbGlassPalette.WarningAmber
-                val textColor = if (feedbackIsSuccess) Color(0xFF6EE7B7) else Color(0xFFFDE68A)
+                val textColor = if (feedbackIsSuccess) SettingsGlassPalette.EmeraldText else SettingsGlassPalette.WarningText
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -1643,52 +2214,31 @@ private fun TmdbApiKeySettingsCard(
                 }
             }
 
-            HorizontalDivider(color = ClotubeStudioTokens.HairlineDivider)
+            HorizontalDivider(color = SettingsGlassPalette.Divider)
 
             // 8. Get key link & guidance
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 val tmdbKeyUrl = "https://www.themoviedb.org/settings/api"
-                val linkInteraction = remember { MutableInteractionSource() }
-                val linkHovered by linkInteraction.collectIsHoveredAsState()
-                val linkShape = RoundedCornerShape(9.dp)
-
-                Row(
-                    modifier = Modifier
-                        .clip(linkShape)
-                        .background(if (linkHovered) Color.White.copy(alpha = 0.11f) else Color.White.copy(alpha = 0.06f))
-                        .border(
-                            1.dp,
-                            if (linkHovered) TmdbGlassPalette.SoftIce.copy(alpha = 0.45f) else Color.White.copy(alpha = 0.12f),
-                            linkShape
-                        )
-                        .clickable(
-                            interactionSource = linkInteraction,
-                            indication = null
-                        ) {
-                            val opened = runCatching {
-                                if (java.awt.Desktop.isDesktopSupported()) {
-                                    java.awt.Desktop.getDesktop().browse(java.net.URI(tmdbKeyUrl))
-                                    true
-                                } else {
-                                    false
-                                }
-                            }.getOrDefault(false)
-                            if (!opened) {
-                                runCatching { uriHandler.openUri(tmdbKeyUrl) }
+                SettingsGlassActionButton(
+                    label = "Get a free TMDB API Key ↗",
+                    cornerRadius = 10.dp,
+                    horizontalPadding = 12.dp,
+                    verticalPadding = 7.dp,
+                    fontSizeSp = 12f,
+                    onClick = {
+                        val opened = runCatching {
+                            if (java.awt.Desktop.isDesktopSupported()) {
+                                java.awt.Desktop.getDesktop().browse(java.net.URI(tmdbKeyUrl))
+                                true
+                            } else {
+                                false
                             }
+                        }.getOrDefault(false)
+                        if (!opened) {
+                            runCatching { uriHandler.openUri(tmdbKeyUrl) }
                         }
-                        .pointerHoverIcon(PointerIcon.Hand)
-                        .padding(horizontal = 12.dp, vertical = 7.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    Text(
-                        text = "Get a free TMDB API Key ↗",
-                        color = TmdbGlassPalette.SoftIce,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                }
+                    }
+                )
 
                 Text(
                     text = "Free for personal non-commercial use. Verify your TMDB account email before generating a key.",
@@ -1709,10 +2259,19 @@ private fun TmdbApiKeySettingsCard(
 
 @Composable
 private fun SettingsCard(content: @Composable ColumnScope.() -> Unit) {
-    Surface(
-        modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(12.dp),
-        color = ClotubeStudioTokens.ElevatedSurface
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .settingsGlassSurface(
+                cornerRadius = 16.dp,
+                fillAlpha = 0.74f,
+                sheenTopAlpha = 0.055f,
+                sheenBottomAlpha = 0.015f,
+                rimTopAlpha = 0.16f,
+                rimMidAlpha = 0.04f,
+                rimBottomAlpha = 0.10f,
+                includeOuterHalo = true
+            )
     ) {
         Column(
             modifier = Modifier.padding(20.dp),
@@ -1736,7 +2295,7 @@ private fun SettingsToggleRow(
         Column(modifier = Modifier.weight(1f).padding(end = 16.dp)) {
             Text(text = title, color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
             Spacer(modifier = Modifier.height(2.dp))
-            Text(text = subtitle, color = Color(0xFF94A3B8), fontSize = 11.sp)
+            Text(text = subtitle, color = ClotubeStudioTokens.TextSecondary, fontSize = 11.sp)
         }
         StudioToggleSwitch(
             checked = checked,
@@ -1751,15 +2310,24 @@ fun SoftwareUpdateSettingsCard() {
     val statusMessage by DesktopUpdateManager.statusBannerMessage.collectAsState()
     val currentVersion = remember { DesktopUpdateManager.getCurrentAppVersion() }
 
-    Surface(
-        shape = RoundedCornerShape(12.dp),
-        color = ClotubeStudioTokens.ElevatedSurface,
-        modifier = Modifier.fillMaxWidth()
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .settingsGlassSurface(
+                cornerRadius = 16.dp,
+                fillAlpha = 0.76f,
+                sheenTopAlpha = 0.055f,
+                sheenBottomAlpha = 0.02f,
+                rimTopAlpha = 0.16f,
+                rimMidAlpha = 0.04f,
+                rimBottomAlpha = 0.10f,
+                includeOuterHalo = true
+            )
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(18.dp),
+                .padding(20.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             Row(
@@ -1784,41 +2352,23 @@ fun SoftwareUpdateSettingsCard() {
                     )
                 }
 
-                Button(
-                    onClick = { DesktopUpdateManager.checkForUpdatesManually() },
+                SettingsGlassActionButton(
+                    label = if (isChecking) "Checking…" else "Check for Updates",
+                    variant = SettingsButtonVariant.PRIMARY_STUDIO,
                     enabled = !isChecking,
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = ClotubeStudioTokens.StudioWhite,
-                        contentColor = ClotubeStudioTokens.StudioWhiteInk,
-                        disabledContainerColor = Color(0xFF1E293B),
-                        disabledContentColor = ClotubeStudioTokens.TextMuted
-                    ),
-                    shape = RoundedCornerShape(8.dp),
-                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 9.dp),
-                    modifier = Modifier.pointerHoverIcon(if (!isChecking) PointerIcon.Hand else PointerIcon.Default)
-                ) {
-                    if (isChecking) {
-                        PacedLoadingSpinner(
-                            color = Color(0xFF60A5FA),
-                            strokeWidth = 2.dp,
-                            size = 14.dp
-                        )
-                        Spacer(
-                            modifier = Modifier.width(8.dp)
-                        )
-                        Text(
-                            text = "Checking…",
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Bold
-                        )
-                    } else {
-                        Text(
-                            text = "Check for Updates",
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Bold
-                        )
-                    }
-                }
+                    horizontalPadding = 16.dp,
+                    verticalPadding = 9.dp,
+                    leadingContent = if (isChecking) {
+                        {
+                            PacedLoadingSpinner(
+                                color = ClotubeStudioTokens.CinemaCobalt,
+                                strokeWidth = 2.dp,
+                                size = 14.dp
+                            )
+                        }
+                    } else null,
+                    onClick = { DesktopUpdateManager.checkForUpdatesManually() }
+                )
             }
 
             if (!statusMessage.isNullOrBlank()) {
@@ -1826,16 +2376,16 @@ fun SoftwareUpdateSettingsCard() {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clip(RoundedCornerShape(8.dp))
+                        .clip(RoundedCornerShape(10.dp))
                         .background(
-                            if (isError) Color(0x1AE11D48)
-                            else Color(0x1410B981)
+                            if (isError) SettingsGlassPalette.DestructiveFill
+                            else SettingsGlassPalette.EmeraldFill
                         )
                         .border(
                             1.dp,
-                            if (isError) Color(0x40FB7185)
-                            else Color(0x3310B981),
-                            RoundedCornerShape(8.dp)
+                            if (isError) SettingsGlassPalette.DestructiveBorder
+                            else SettingsGlassPalette.EmeraldBorder,
+                            RoundedCornerShape(10.dp)
                         )
                         .padding(horizontal = 12.dp, vertical = 8.dp),
                     verticalAlignment = Alignment.CenterVertically
@@ -1843,13 +2393,14 @@ fun SoftwareUpdateSettingsCard() {
                     Text(
                         text = statusMessage!!,
                         color = if (isError) Color(0xFFFDA4AF)
-                                else Color(0xFF6EE7B7),
-                        fontSize = 12.sp
+                        else SettingsGlassPalette.EmeraldText,
+                        fontSize = 12.sp,
+                        style = ClotubeStudioTokens.TabularNumericStyle
                     )
                 }
             }
 
-            HorizontalDivider(color = ClotubeStudioTokens.HairlineDivider)
+            HorizontalDivider(color = SettingsGlassPalette.Divider)
 
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -1870,18 +2421,15 @@ fun SoftwareUpdateSettingsCard() {
                             fontSize = 14.sp,
                             fontWeight = FontWeight.SemiBold
                         )
-                        Surface(
-                            shape = RoundedCornerShape(6.dp),
-                            color = ClotubeStudioTokens.ElevatedHover
-                        ) {
+                        LiquidGlassPill(cornerRadius = 999.dp) {
                             Text(
                                 text = "v$currentVersion",
                                 color = ClotubeStudioTokens.SoftIce,
                                 fontSize = 10.sp,
                                 fontWeight = FontWeight.Bold,
-                                fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace,
+                                fontFamily = FontFamily.Monospace,
                                 style = ClotubeStudioTokens.TabularNumericStyle,
-                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
                             )
                         }
                     }
@@ -1892,40 +2440,20 @@ fun SoftwareUpdateSettingsCard() {
                     )
                 }
 
-                val whatsNewInteraction = remember { MutableInteractionSource() }
-                val isWhatsNewHovered by whatsNewInteraction.collectIsHoveredAsState()
-
-                Surface(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(8.dp))
-                        .clickable(
-                            interactionSource = whatsNewInteraction,
-                            indication = null,
-                            onClick = { DesktopUpdateManager.openReleaseNotes(currentVersion) }
-                        )
-                        .pointerHoverIcon(PointerIcon.Hand),
-                    shape = RoundedCornerShape(8.dp),
-                    color = if (isWhatsNewHovered) Color(0xFF1D2436) else ClotubeStudioTokens.ElevatedHover
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 9.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(7.dp)
-                    ) {
+                SettingsGlassActionButton(
+                    label = "What's New",
+                    horizontalPadding = 14.dp,
+                    verticalPadding = 9.dp,
+                    leadingContent = {
                         Icon(
                             imageVector = Icons.Rounded.AutoAwesome,
                             contentDescription = null,
                             tint = ClotubeStudioTokens.CinemaCobalt,
                             modifier = Modifier.size(15.dp)
                         )
-                        Text(
-                            text = "What's New",
-                            color = if (isWhatsNewHovered) Color.White else Color(0xFFCBD5E1),
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.SemiBold
-                        )
-                    }
-                }
+                    },
+                    onClick = { DesktopUpdateManager.openReleaseNotes(currentVersion) }
+                )
             }
         }
     }
@@ -2038,7 +2566,7 @@ private fun AnimatedSettingsModal(
                 }
             }
             .graphicsLayer { alpha = scrimAlpha.value }
-            .background(Color(0xC404060A))
+            .background(Color(0xB804060B))
             .clickable(
                 interactionSource = scrimInteraction,
                 indication = null,
@@ -2135,6 +2663,16 @@ private fun AnimatedSettingsPopover(
                 translationY = offsetYAnim.value * density
                 alpha = alphaAnim.value
             }
+            .settingsGlassSurface(
+                cornerRadius = 15.dp,
+                fillAlpha = 0.94f,
+                sheenTopAlpha = 0.065f,
+                sheenBottomAlpha = 0.025f,
+                rimTopAlpha = 0.24f,
+                rimMidAlpha = 0.08f,
+                rimBottomAlpha = 0.16f,
+                includeOuterHalo = true
+            )
     ) {
         content()
     }

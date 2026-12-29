@@ -62,6 +62,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
@@ -79,13 +80,16 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.layout.positionInParent
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.font.FontFamily
@@ -108,6 +112,7 @@ import kotlin.math.abs
 import kotlin.math.roundToInt
 import com.clotube.desktop.media.WatchPartySyncController
 import com.clotube.desktop.data.ContinueWatchingDisplayData
+import com.clotube.desktop.chat.WatchPartyChatManager
 import com.clotube.desktop.data.DesktopAppSettings
 import com.clotube.desktop.data.DesktopContinueWatchingItem
 import com.clotube.desktop.data.DesktopContinueWatchingSnapshotStore
@@ -145,6 +150,10 @@ import com.clotube.desktop.ui.components.resolveRelatedTitleToGlobalSearchResult
 import com.clotube.desktop.ui.state.HeroSlotState
 import com.clotube.desktop.ui.state.HeroSlotStateMachine
 import com.clotube.desktop.ui.components.DesktopFramePacer
+import com.clotube.desktop.ui.components.WatchPartyChatDrawer
+import com.clotube.desktop.ui.components.WatchPartyChatHostPanel
+import com.clotube.desktop.ui.components.WatchPartyChatMediaViewer
+import com.clotube.desktop.ui.components.WatchPartyHostClosedModal
 import com.clotube.desktop.ui.components.DesktopMoviePipOverlay
 import com.clotube.desktop.ui.components.GlobalPipWindowManager
 import com.clotube.desktop.ui.components.MoviePipSession
@@ -500,6 +509,7 @@ fun DesktopHomeScreen(
             }
             watchPartyEndedReason = safeReason
         }
+        WatchPartyChatManager.suppressHostClosedNotice()
     }
 
     fun dismissWatchPartyEndedModal() {
@@ -626,8 +636,9 @@ fun DesktopHomeScreen(
         if (activeHolder != null && activeHolder.player !== activePip?.player && activeHolder.player !== activeExpanded?.player) {
             teardownPipWatchPartyIfNeeded(activeHolder, isAppExitOrSignOut = true)
         }
-        // Always ensure any idle/lobby Host Watch Party stops cleanly on app exit or sign-out.
+        // Always ensure any idle/lobby Host Watch Party and decoupled Chat Server stop cleanly on app exit or sign-out.
         GlobalPipWindowManager.clear()
+        WatchPartyChatManager.shutdownOnExit()
         WatchPartyHostManager.stopHostSession("host_closed")
     }
 
@@ -2143,8 +2154,6 @@ fun DesktopHomeScreen(
         val activePip = pipSession
         val expandActivePip: (MoviePipSession) -> Unit = { target ->
             expandedPlayerSession = target
-            pipSession = null
-            pipOwnerHolder.player = null
             when {
                 target.isGuestWatchParty -> {
                     selectedMovieForPlayer = null
@@ -2162,6 +2171,8 @@ fun DesktopHomeScreen(
                     selectedMovieForPlayer = target.movie
                 }
             }
+            pipSession = null
+            pipOwnerHolder.player = null
         }
         LaunchedEffect(activePip, DesktopAppSettings.state.globalMiniplayerEnabled) {
             GlobalPipWindowManager.sync(
@@ -2204,10 +2215,10 @@ fun DesktopHomeScreen(
                 session = activePip,
                 pipWidth = activeWidthDp,
                 pipHeight = activeHeightDp,
+                unreadChatCount = WatchPartyChatManager.unreadCount,
+                onOpenChat = { WatchPartyChatManager.openDrawer() },
                 onExpand = {
                     expandedPlayerSession = activePip
-                    pipSession = null
-                    pipOwnerHolder.player = null
                     when {
                         activePip.isGuestWatchParty -> {
                             selectedMovieForPlayer = null
@@ -2225,6 +2236,8 @@ fun DesktopHomeScreen(
                             selectedMovieForPlayer = activePip.movie
                         }
                     }
+                    pipSession = null
+                    pipOwnerHolder.player = null
                 },
                 onClose = { closeAndReleasePip() },
                 onDragDelta = { delta ->
@@ -2345,6 +2358,132 @@ fun DesktopHomeScreen(
             }
         }
     )
+
+    // Single visibility truth: Chat button & drawer are visible strictly while hosting or joined to a Watch Party.
+    val isHostingWatchParty = WatchPartyHostManager.isActive
+    val isGuestWatchParty = activeGuestWatchPartySession != null || pipSession?.isGuestWatchParty == true
+    val isInWatchParty = isHostingWatchParty || isGuestWatchParty
+    var wasInWatchParty by remember { mutableStateOf(false) }
+
+    LaunchedEffect(watchPartyEndedReason) {
+        if (watchPartyEndedReason != null) {
+            WatchPartyChatManager.suppressHostClosedNotice()
+        }
+    }
+
+    LaunchedEffect(isInWatchParty) {
+        if (isInWatchParty) {
+            wasInWatchParty = true
+        } else {
+            if (WatchPartyChatManager.isDrawerOpen) {
+                WatchPartyChatManager.closeDrawer()
+            }
+            if (wasInWatchParty) {
+                // Cancellation-safe debounce so rapid movie/series/PiP handoffs never tear down active Chat.
+                delay(200L)
+                wasInWatchParty = false
+                WatchPartyChatManager.closeDrawer()
+                val suppressNotice = watchPartyEndedReason != null
+                withContext(Dispatchers.IO) {
+                    WatchPartyChatManager.shutdownForWatchPartyEnd(suppressHostClosedNotice = suppressNotice)
+                }
+            }
+        }
+    }
+
+    // Root-layered decoupled Watch Party Chat drawer, Host/Join panel, media lightbox, and non-player toggle.
+    // WatchPartyChatManager is intentionally outside MoviePipSession so MEDIA_SWITCH rebuilds never affect Chat.
+    // When inside Movie, Series, or Guest Watch Party players, the Chat button renders inline in the player top-right HUD.
+    val chatAccountUsername = userName.ifBlank { userEmail.substringBefore('@') }
+    val isInsideAnyPlayerView = activeGuestWatchPartySession != null ||
+        selectedMovieForPlayer != null ||
+        selectedSeriesForDetail != null
+    if (isInWatchParty && !WatchPartyChatManager.isDrawerOpen && !isInsideAnyPlayerView && !effectiveFullscreen) {
+        PlayerTopRightChatButton(
+            modifier = Modifier
+                .align(Alignment.TopEnd)
+                .padding(top = 74.dp, end = 24.dp)
+                .zIndex(39f)
+        )
+    }
+
+    val activeChatMediaTitle: String? = when {
+        selectedMovieForPlayer != null -> selectedMovieForPlayer!!.title.takeIf { it.isNotBlank() }
+        activeGuestWatchPartySession != null -> {
+            val guestTitle = activeMoviePlayerHolder.session?.watchPartyMetadata?.title
+                ?.takeIf { it.isNotBlank() && !WatchPartyMediaMetadata.isPlaceholderWatchPartyTitle(it) }
+                ?: expandedPlayerSession?.watchPartyMetadata?.title
+                    ?.takeIf { it.isNotBlank() && !WatchPartyMediaMetadata.isPlaceholderWatchPartyTitle(it) }
+            guestTitle ?: WatchPartyHostManager.activeMediaTitle.takeIf { it.isNotBlank() }
+        }
+        selectedSeriesForDetail != null -> {
+            val series = selectedSeriesForDetail!!
+            val epMeta = activeMoviePlayerHolder.session?.seriesMeta?.takeIf { it.seriesId == series.id }
+                ?: expandedPlayerSession?.seriesMeta?.takeIf { it.seriesId == series.id }
+            if (epMeta != null && epMeta.seasonNumber > 0 && epMeta.episodeNumber > 0) {
+                "${series.title} • S%02dE%02d".format(epMeta.seasonNumber, epMeta.episodeNumber)
+            } else {
+                series.title.takeIf { it.isNotBlank() }
+            }
+        }
+        pipSession != null -> {
+            val pip = pipSession!!
+            val epMeta = pip.seriesMeta
+            if (epMeta != null && epMeta.seasonNumber > 0 && epMeta.episodeNumber > 0) {
+                "${pip.movie.title} • S%02dE%02d".format(epMeta.seasonNumber, epMeta.episodeNumber)
+            } else {
+                pip.displayTitle.takeIf { it.isNotBlank() } ?: pip.movie.title.takeIf { it.isNotBlank() }
+            }
+        }
+        else -> null
+    }
+    LaunchedEffect(activeChatMediaTitle) {
+        WatchPartyChatManager.updateActiveMediaTitle(activeChatMediaTitle)
+    }
+
+    val hasActiveChatVideo = expandedPlayerSession != null || activeMoviePlayerHolder.session != null || pipSession != null
+    WatchPartyChatManager.activeFrameProvider = {
+        val activeP = expandedPlayerSession?.player ?: activeMoviePlayerHolder.session?.player ?: pipSession?.player
+        activeP?.currentFrame to activeP?.currentTimeMs
+    }
+    val isNormalDockedChat = !effectiveFullscreen &&
+        (selectedMovieForPlayer != null || activeGuestWatchPartySession != null || selectedSeriesForDetail != null)
+    if (!isNormalDockedChat) {
+        val overlayTopInset = when {
+            effectiveFullscreen -> 68.dp // Clears top padding (20.dp) + top bar row (38–42.dp) + 8.dp gap
+            else -> 64.dp // Clears DesktopTopBar on non-player Library views
+        }
+        val overlayBottomInset = when {
+            effectiveFullscreen -> 92.dp // Clears fullscreen transport bar + scrubber thumb + 12.dp breathing room
+            else -> 0.dp
+        }
+        WatchPartyChatDrawer(
+            visible = isInWatchParty && WatchPartyChatManager.isDrawerOpen,
+            isDocked = false,
+            showHostClosedModal = true,
+            hasActiveVideo = hasActiveChatVideo,
+            topInset = overlayTopInset,
+            bottomInset = overlayBottomInset,
+            currentMoviePosMsProvider = { activeMoviePlayerHolder.session?.player?.currentTimeMs },
+            onOpenHostPanel = { WatchPartyChatManager.isHostPanelOpen = true },
+            onClose = { WatchPartyChatManager.closeDrawer() },
+            modifier = Modifier.zIndex(40f)
+        )
+    } else {
+        // Keep the Host-closed modal root-layered even while Chat is docked inside Movie or Series players.
+        WatchPartyHostClosedModal(modifier = Modifier.zIndex(65f))
+    }
+
+    WatchPartyChatHostPanel(
+        visible = WatchPartyChatManager.isHostPanelOpen,
+        accountUsername = chatAccountUsername,
+        nickname = DesktopAppSettings.state.watchPartyNickname,
+        defaultRoomTitle = WatchPartyHostManager.activeMediaTitle.ifBlank { expandedPlayerSession?.displayTitle.orEmpty() },
+        onDismiss = { WatchPartyChatManager.isHostPanelOpen = false },
+        modifier = Modifier.fillMaxSize().zIndex(52f)
+    )
+
+    WatchPartyChatMediaViewer()
 
     // Root-layered iOS 27 Liquid Glass Morph popover anchored directly to the top-right Watch Party pill.
     // Kept mounted across exit so LiquidGlassMorphContainer finishes its full droplet drain animation.
@@ -3721,7 +3860,7 @@ private fun DesktopSlideInSidebarDrawer(
             )
         }
 
-        // Slide-In Obsidian Navigation Drawer
+        // Slide-In Frosted Liquid Glass Navigation Drawer
         AnimatedVisibility(
             visible = visible,
             enter = slideInHorizontally(
@@ -3732,6 +3871,37 @@ private fun DesktopSlideInSidebarDrawer(
             ) { -it } + fadeOut(tween(150)),
             modifier = Modifier.fillMaxHeight()
         ) {
+            val glassConfig = LocalAmbientGlassConfig.current
+            val rimBoost = glassConfig.rimIntensity
+            val navBaseColor = Color(0xFF101522)
+            val navBounds = remember { mutableStateMapOf<DesktopNavSection, Rect>() }
+            val activeX = remember { Animatable(0f) }
+            val activeY = remember { Animatable(0f) }
+            val activeW = remember { Animatable(0f) }
+            val activeH = remember { Animatable(0f) }
+            val activeAlpha = remember { Animatable(0f) }
+            var hasInitializedActive by remember { mutableStateOf(false) }
+
+            val activeRect = navBounds[activeSection]
+            LaunchedEffect(activeSection, activeRect) {
+                val target = activeRect ?: return@LaunchedEffect
+                if (!hasInitializedActive) {
+                    activeX.snapTo(target.left)
+                    activeY.snapTo(target.top)
+                    activeW.snapTo(target.width)
+                    activeH.snapTo(target.height)
+                    activeAlpha.snapTo(1f)
+                    hasInitializedActive = true
+                } else {
+                    val slideSpring = spring<Float>(dampingRatio = 0.78f, stiffness = 420f)
+                    launch { activeX.animateTo(target.left, slideSpring) }
+                    launch { activeY.animateTo(target.top, slideSpring) }
+                    launch { activeW.animateTo(target.width, slideSpring) }
+                    launch { activeH.animateTo(target.height, slideSpring) }
+                    launch { activeAlpha.animateTo(1f, tween(160, easing = FluidMotionKit.CinemaDecel)) }
+                }
+            }
+
             Row(
                 modifier = Modifier
                     .width(232.dp)
@@ -3745,7 +3915,23 @@ private fun DesktopSlideInSidebarDrawer(
                     modifier = Modifier
                         .weight(1f)
                         .fillMaxHeight()
-                        .background(ClotubeStudioTokens.RecessedChrome)
+                        .background(
+                            Brush.verticalGradient(
+                                colors = listOf(
+                                    navBaseColor.copy(alpha = 1f),
+                                    ClotubeStudioTokens.RecessedChrome.copy(alpha = 1f)
+                                )
+                            )
+                        )
+                        .background(
+                            Brush.verticalGradient(
+                                colors = listOf(
+                                    Color.White.copy(alpha = 0.045f * rimBoost),
+                                    Color.Transparent,
+                                    ClotubeStudioTokens.SoftIce.copy(alpha = 0.02f * rimBoost)
+                                )
+                            )
+                        )
                 ) {
                     // Drawer Top Header aligned pixel-for-pixel with DesktopFigmaTopBar (56.dp height, 16.dp start padding)
                     Box(
@@ -3761,12 +3947,91 @@ private fun DesktopSlideInSidebarDrawer(
                         )
                     }
 
-                    HorizontalDivider(color = ClotubeStudioTokens.HairlineDivider, thickness = 1.dp)
+                    HorizontalDivider(color = Color.White.copy(alpha = 0.08f * rimBoost), thickness = 1.dp)
 
                     Column(
                         modifier = Modifier
                             .fillMaxSize()
                             .padding(start = 12.dp, end = 12.dp, top = 14.dp, bottom = 24.dp)
+                            .drawWithContent {
+                                val a = activeAlpha.value.coerceIn(0f, 1f)
+                                if (a > 0.005f && activeW.value > 1f && activeH.value > 1f) {
+                                    val l = activeX.value
+                                    val t = activeY.value
+                                    val w = activeW.value
+                                    val h = activeH.value
+                                    val rPx = 10.dp.toPx().coerceAtMost(minOf(w, h) * 0.5f)
+                                    val corner = CornerRadius(rPx, rPx)
+                                    val topLeft = Offset(l, t)
+                                    val rectSize = Size(w, h)
+
+                                    // Crisp outer shadow halo
+                                    drawRoundRect(
+                                        color = Color(0x52000000).copy(alpha = 0.32f * a),
+                                        topLeft = Offset(l, t + 1.5.dp.toPx()),
+                                        size = rectSize,
+                                        cornerRadius = corner,
+                                        style = Stroke(width = 3.dp.toPx())
+                                    )
+                                    // Frosted glass active pill fill
+                                    drawRoundRect(
+                                        brush = Brush.verticalGradient(
+                                            colors = listOf(
+                                                Color.White.copy(alpha = 0.12f * a),
+                                                ClotubeStudioTokens.CinemaCobalt.copy(alpha = 0.09f * a)
+                                            ),
+                                            startY = t,
+                                            endY = t + h
+                                        ),
+                                        topLeft = topLeft,
+                                        size = rectSize,
+                                        cornerRadius = corner
+                                    )
+                                    // Faint inner top sheen
+                                    drawRoundRect(
+                                        brush = Brush.verticalGradient(
+                                            colors = listOf(
+                                                Color.White.copy(alpha = 0.08f * a),
+                                                Color.Transparent
+                                            ),
+                                            startY = t,
+                                            endY = t + h * 0.55f
+                                        ),
+                                        topLeft = topLeft,
+                                        size = rectSize,
+                                        cornerRadius = corner
+                                    )
+                                    // Specular hairline gradient rim
+                                    drawRoundRect(
+                                        brush = Brush.linearGradient(
+                                            colors = listOf(
+                                                Color.White.copy(alpha = (0.28f * rimBoost * a).coerceIn(0f, 1f)),
+                                                Color.White.copy(alpha = (0.08f * rimBoost * a).coerceIn(0f, 1f)),
+                                                ClotubeStudioTokens.SoftIce.copy(alpha = (0.22f * rimBoost * a).coerceIn(0f, 1f))
+                                            ),
+                                            start = Offset(l, t),
+                                            end = Offset(l + w, t + h)
+                                        ),
+                                        topLeft = topLeft,
+                                        size = rectSize,
+                                        cornerRadius = corner,
+                                        style = Stroke(width = 1.dp.toPx())
+                                    )
+                                    // Attached 3.dp CinemaCobalt left indicator bar gliding with the box
+                                    val barW = 3.dp.toPx()
+                                    val barH = 18.dp.toPx().coerceAtMost((h - 8.dp.toPx()).coerceAtLeast(4f))
+                                    val barX = l + 6.dp.toPx()
+                                    val barY = t + (h - barH) * 0.5f
+                                    drawRoundRect(
+                                        color = ClotubeStudioTokens.CinemaCobalt.copy(alpha = a),
+                                        topLeft = Offset(barX, barY),
+                                        size = Size(barW, barH),
+                                        cornerRadius = CornerRadius(barW * 0.5f, barW * 0.5f)
+                                    )
+                                }
+                                drawContent()
+                            },
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
                         val navItems = listOf(
                             DesktopNavSection.HOME,
@@ -3777,14 +4042,17 @@ private fun DesktopSlideInSidebarDrawer(
                             DesktopNavSection.RECENTS
                         )
 
-                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            navItems.forEach { section ->
-                                DrawerNavItemRow(
-                                    section = section,
-                                    isSelected = activeSection == section,
-                                    onClick = { onSelectSection(section) }
-                                )
-                            }
+                        navItems.forEach { section ->
+                            DrawerNavItemRow(
+                                section = section,
+                                isSelected = activeSection == section,
+                                onClick = { onSelectSection(section) },
+                                modifier = Modifier.onGloballyPositioned { coords ->
+                                    val pos = coords.positionInParent()
+                                    val sz = coords.size
+                                    navBounds[section] = Rect(pos.x, pos.y, pos.x + sz.width, pos.y + sz.height)
+                                }
+                            )
                         }
 
                         Spacer(modifier = Modifier.weight(1f))
@@ -3793,17 +4061,31 @@ private fun DesktopSlideInSidebarDrawer(
                         DrawerNavItemRow(
                             section = DesktopNavSection.SETTINGS,
                             isSelected = activeSection == DesktopNavSection.SETTINGS,
-                            onClick = { onSelectSection(DesktopNavSection.SETTINGS) }
+                            onClick = { onSelectSection(DesktopNavSection.SETTINGS) },
+                            modifier = Modifier.onGloballyPositioned { coords ->
+                                val pos = coords.positionInParent()
+                                val sz = coords.size
+                                navBounds[DesktopNavSection.SETTINGS] = Rect(pos.x, pos.y, pos.x + sz.width, pos.y + sz.height)
+                            }
                         )
                     }
                 }
 
-                // Right-edge 1.dp hairline border
+                // Right-edge 1.dp translucent specular hairline divider
                 Box(
                     modifier = Modifier
                         .width(1.dp)
                         .fillMaxHeight()
-                        .background(ClotubeStudioTokens.HairlineDivider)
+                        .background(
+                            Brush.verticalGradient(
+                                colors = listOf(
+                                    Color.White.copy(alpha = 0.05f * rimBoost),
+                                    Color.White.copy(alpha = 0.16f * rimBoost),
+                                    ClotubeStudioTokens.SoftIce.copy(alpha = 0.09f * rimBoost),
+                                    Color.White.copy(alpha = 0.04f * rimBoost)
+                                )
+                            )
+                        )
                 )
             }
         }
@@ -3814,44 +4096,38 @@ private fun DesktopSlideInSidebarDrawer(
 private fun DrawerNavItemRow(
     section: DesktopNavSection,
     isSelected: Boolean,
-    onClick: () -> Unit
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
 ) {
+    val rimBoost = LocalAmbientGlassConfig.current.rimIntensity
     val interactionSource = remember { MutableInteractionSource() }
     val isHovered by interactionSource.collectIsHoveredAsState()
+    val shape = remember { RoundedCornerShape(10.dp) }
 
-    Surface(
-        modifier = Modifier
+    Box(
+        modifier = modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(10.dp))
+            .clip(shape)
+            // Instant hover box & outline (zero sliding delay or fade trail); active pill slides smoothly on click
+            .background(if (!isSelected && isHovered) Color.White.copy(alpha = 0.06f) else Color.Transparent)
+            .border(
+                width = 1.dp,
+                color = if (!isSelected && isHovered) Color.White.copy(alpha = 0.15f * rimBoost) else Color.Transparent,
+                shape = shape
+            )
             .clickable(
                 interactionSource = interactionSource,
                 indication = null,
                 onClick = onClick
             )
-            .pointerHoverIcon(PointerIcon.Hand),
-        shape = RoundedCornerShape(10.dp),
-        color = when {
-            isSelected -> ClotubeStudioTokens.ElevatedSurface
-            isHovered -> ClotubeStudioTokens.ElevatedHover
-            else -> Color.Transparent
-        }
+            .pointerHoverIcon(PointerIcon.Hand)
     ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(vertical = 10.dp),
+                .padding(start = 18.dp, end = 12.dp, top = 10.dp, bottom = 10.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Box(
-                modifier = Modifier
-                    .width(3.dp)
-                    .height(16.dp)
-                    .clip(RoundedCornerShape(2.dp))
-                    .background(if (isSelected) ClotubeStudioTokens.CinemaCobalt else Color.Transparent)
-            )
-
-            Spacer(modifier = Modifier.width(9.dp))
-
             val itemIcon = if (section == DesktopNavSection.WATCHLIST) {
                 if (isSelected) Icons.Rounded.Bookmarks else Icons.Rounded.BookmarkBorder
             } else {
@@ -3879,7 +4155,8 @@ private fun DrawerNavItemRow(
                     else -> ClotubeStudioTokens.TextSecondary
                 },
                 fontSize = 13.sp,
-                fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium
+                fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
+                maxLines = 1
             )
         }
     }

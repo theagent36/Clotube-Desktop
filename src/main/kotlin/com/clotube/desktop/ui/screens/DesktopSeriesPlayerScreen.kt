@@ -78,6 +78,7 @@ import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
+import com.clotube.desktop.chat.WatchPartyChatManager
 import com.clotube.desktop.data.DesktopAppSettings
 import com.clotube.desktop.data.DesktopOnlineMetadataResolver
 import com.clotube.desktop.data.PauseScreenMetadata
@@ -379,6 +380,15 @@ private fun DesktopSeriesPlayerContent(
     modifier: Modifier = Modifier
 ) {
     val latestIsPlayerOwnedByPip by rememberUpdatedState(isPlayerOwnedByPip)
+    val latestSeriesViewerNotificationState by rememberUpdatedState(viewerNotificationState)
+    androidx.compose.runtime.DisposableEffect(viewerNotificationState) {
+        val unregister = WatchPartyChatManager.addChatToastListener { sender, preview ->
+            latestSeriesViewerNotificationState?.enqueueChatMessage(sender, preview) {
+                WatchPartyChatManager.openDrawer()
+            }
+        }
+        onDispose { unregister() }
+    }
     val boundId = player?.boundMediaId ?: ""
     val currentEpisode = currentEpisode ?: remember(boundId, seriesTitle, episodeTitle, seasonNumber, episodeNumber) {
         DesktopEpisode(
@@ -785,7 +795,7 @@ private fun DesktopSeriesPlayerContent(
     DisposableEffect(player, areControlsReady, isFullscreen, showSettingsMenu, hasNextEpisode, hasPreviousEpisode, seekStepMs) {
         val dispatcher = KeyEventDispatcher { e ->
             val activeP = player
-            if (activeP != null && latestIsPlayerOwnedByPip(activeP)) {
+            if ((activeP != null && latestIsPlayerOwnedByPip(activeP)) || WatchPartyChatManager.isComposerFocused) {
                 return@KeyEventDispatcher false
             }
             if (e.id == KeyEvent.KEY_PRESSED) {
@@ -1067,17 +1077,21 @@ private fun DesktopSeriesPlayerContent(
             modifier = Modifier.fillMaxSize()
         ) {
             Box(modifier = Modifier.fillMaxSize()) {
-                // Top Cinema Header (Title & Episode Info)
-                Row(
+                // Top Cinema Header (Title, Episode Info & Top-Right Chat Toggle)
+                Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 24.dp, vertical = 20.dp)
-                        .align(Alignment.TopCenter),
-                    horizontalArrangement = if (isFullscreen) Arrangement.Center else Arrangement.Start,
-                    verticalAlignment = Alignment.CenterVertically
+                        .padding(horizontal = 24.dp, vertical = if (isFullscreen) 20.dp else 16.dp)
+                        .align(Alignment.TopCenter)
                 ) {
                     Column(
-                        horizontalAlignment = if (isFullscreen) Alignment.CenterHorizontally else Alignment.Start
+                        horizontalAlignment = if (isFullscreen) Alignment.CenterHorizontally else Alignment.Start,
+                        modifier = Modifier
+                            .align(if (isFullscreen) Alignment.Center else Alignment.CenterStart)
+                            .padding(
+                                start = if (isFullscreen) 96.dp else 0.dp,
+                                end = 96.dp
+                            )
                     ) {
                         Text(
                             text = seriesTitle,
@@ -1101,6 +1115,12 @@ private fun DesktopSeriesPlayerContent(
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                             style = ClotubeStudioTokens.TabularNumericStyle
+                        )
+                    }
+
+                    if (isFullscreen && (watchPartyActive || isGuestWatchParty)) {
+                        PlayerTopRightChatButton(
+                            modifier = Modifier.align(Alignment.CenterEnd)
                         )
                     }
                 }
@@ -1482,19 +1502,46 @@ private fun DesktopSeriesPlayerContent(
                 .padding(top = 28.dp, end = 32.dp)
         )
 
+        val isInWatchPartySeriesFs = watchPartyActive || isGuestWatchParty
+        val showSeriesChatWhenHidden = isFullscreen &&
+            isInWatchPartySeriesFs &&
+            (WatchPartyChatManager.isDrawerOpen || WatchPartyChatManager.unreadCount > 0) &&
+            !(controlsVisible || isScrubbing || showSettingsMenu)
+        if (showSeriesChatWhenHidden) {
+            PlayerTopRightChatButton(
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(top = 20.dp, end = 24.dp)
+                    .zIndex(13f)
+            )
+        }
+
         if (viewerNotificationState != null && !isInitialOverlayActive) {
             val topRightDarkScrim = when {
                 showPauseOverlay -> 0.53f
                 controlsVisible || isScrubbing || showSettingsMenu -> 0.62f
                 else -> 0f
             }
+            val seriesChatRowVisible = isFullscreen && (
+                controlsVisible || isScrubbing || showSettingsMenu ||
+                    (isInWatchPartySeriesFs && (WatchPartyChatManager.isDrawerOpen || WatchPartyChatManager.unreadCount > 0))
+                )
+            val seriesToastTopPadding by animateDpAsState(
+                targetValue = when {
+                    seriesChatRowVisible -> 60.dp
+                    isFullscreen -> 24.dp
+                    else -> 16.dp
+                },
+                animationSpec = tween(durationMillis = 180),
+                label = "SeriesToastTopPadding"
+            )
             WatchPartyViewerNotificationOverlay(
                 state = viewerNotificationState,
                 player = player,
                 viewportSize = videoViewportSize,
                 darkScrimAlpha = topRightDarkScrim,
-                topPadding = if (isFullscreen) 29.dp else 20.dp,
-                endPadding = if (isFullscreen) 24.dp else 18.dp,
+                topPadding = seriesToastTopPadding,
+                endPadding = if (isFullscreen && isInWatchPartySeriesFs && WatchPartyChatManager.isDrawerOpen) 364.dp else if (isFullscreen) 24.dp else 18.dp,
                 fontSize = if (isFullscreen) 15.sp else 13.sp,
                 modifier = Modifier
                     .align(Alignment.TopEnd)

@@ -25,7 +25,7 @@ object DesktopUpdateManager {
         "https://api.github.com/repos/theagent36/Clotube-Desktop/releases/latest"
 
     // Fallback version used only when running via `.\gradlew.bat run` (where jpackage.app-version is null)
-    private const val DEV_FALLBACK_VERSION = "2.4.8"
+    private const val DEV_FALLBACK_VERSION = "3.0.0"
 
     private const val MAX_DOWNLOAD_ATTEMPTS = 5
     private const val CONNECT_TIMEOUT_SEC = 30L
@@ -72,23 +72,53 @@ object DesktopUpdateManager {
     }
 
     private fun getEmbeddedLatestRelease(version: String): CachedReleaseNoteEntry {
-        val targetVersion = if (version.isBlank() || version in listOf("2.0.9", "2.1.1", "2.1.2", "2.1.3", "2.1.4", "2.1.5", "2.1.6", "2.1.7", "2.1.8", "2.2.0", "2.2.1", "2.2.2", "2.2.3", "2.3.0", "2.3.1", "2.4.0", "2.4.1", "2.4.2", "2.4.3", "2.4.4", "2.4.5", "2.4.6", "2.4.7", "2.4.8")) "2.4.8" else version
-        val title = if (targetVersion == "2.4.8") {
-            "Watch Party Play/Pause & Miniplayer Sync Hotfix"
+        val targetVersion = if (version.isBlank() || version in listOf("2.0.9", "2.1.1", "2.1.2", "2.1.3", "2.1.4", "2.1.5", "2.1.6", "2.1.7", "2.1.8", "2.2.0", "2.2.1", "2.2.2", "2.2.3", "2.3.0", "2.3.1", "2.4.0", "2.4.1", "2.4.2", "2.4.3", "2.4.4", "2.4.5", "2.4.6", "2.4.7", "2.4.8", "2.4.9", "2.4.10", "2.4.11", "3.0.0")) "3.0.0" else version
+        val title = if (targetVersion == "3.0.0") {
+            "Watch Party Chat, True E2EE & Liquid Glass Overhaul"
         } else {
             "What's New in Clotube v$targetVersion"
         }
 
         val body = """
-### Hotfix Summary
-- **Fixed Intermittent Host Play/Pause Sync Failures:** Resolved stale `WatchPartySyncController` captures in movie player video tap (`pointerInput`) and keyboard (`Space` / arrow key) handlers (`DesktopMoviePlayerScreen`), plus snapshot provider and series seek key handlers, so starting or reconfiguring a Watch Party mid-playback always broadcasts `PLAY`, `PAUSE`, `SEEK`, and live `"<user> paused"` / `"<user> played"` notifications.
-- **Hardened Watch Party Play-State Ordering & Heartbeats:** Enqueued `PLAY`/`PAUSE` broadcasts inside `playStateLock` to strictly preserve monotonic `playStateSeq` ordering, and refreshed `canonicalIsPlaying` from the live player on `HEARTBEAT`, echo replies, and `REQUEST_SYNC` before the first explicit toggle.
-- **Synced Miniplayer Controls with Watch Party:** Wired both the in-app and global always-on-top miniplayer (`DesktopMoviePipOverlay`) to send Watch Party `PLAY`, `PAUSE`, and `SEEK` updates for both Viewers and Hosts (with `rememberUpdatedState` guards on `PipProgressBar` gestures), preserved Watch Party session bindings across `MEDIA_SWITCH` and auto-PiP (including Host Series and post-start Watch Parties), and enforced unconditional `play()`/`pause()` updates when remote actions arrive while minimized.
+## What's New in Clotube Desktop v3.0.0
+
+A major milestone release introducing decoupled **Watch Party Chat** with end-to-end encryption, rich media sharing, and a full **Liquid Glass** UI overhaul across Settings, modals, and navigation — alongside all Watch Party play/pause and miniplayer sync fixes introduced since `v2.4.7`.
+
+### Decoupled Watch Party Chat Engine (`Stream Host ≠ Chat Host`)
+- **Independent Out-of-Process Chat Server:** Any Watch Party participant (Stream Host or Viewer) can host the encrypted Chat Server on its own ephemeral port (`/chat` WebSocket, `POST /chat/upload`, `GET/HEAD /chat/media/<id>`, `/chat/thumb/<id>`) with an isolated `ChatServerMain` child JVM (`-Xmx<capMB>m` presets: `128 / 256 / 500 / 768 / 1024 MB`) — keeping the main Clotube process capped at `-Xmx768m` with zero new Gradle dependencies.
+- **Bundled JVM Launchers & Safe Lifecycle:** Packages `javaw.exe` and `java.exe` directly inside `runtime/bin` with a parent-EOF watchdog and in-process fallback so zero orphan child JVMs remain after exit.
+- **Indexed Disk Spillover & Optional Archives:** Soft-spills hot messages to `segments/msg_<start>_<end>.jsonl` + `segments/index.jsonl` at `70%` (hard backpressure at `85%`) under monotonic `synchronized(chatStateLock)` ordering. Optional **Keep history on exit** and **Also keep shared media** settings persist archives under `%APPDATA%\Clotube\chat-history\<roomArchiveId>\` with **Resume Saved Room** (`lastSeq + 1`) and **Delete**.
+- **Accurate Memory Reporting & Text/Emoji Compression:** Clearly separates **Chat Data Size** (in KB) from **Child JVM Process Heap** baseline and applies bounded client-side DEFLATE compression to UTF-8 text and emoji payloads before encryption.
+
+### End-to-End Encryption, Zero-Trace Deletion & Security
+- **Dual-Layer Pure JDK 21 E2EE:** Combines transport-layer **X25519 + HKDF-SHA256 + AES-256-GCM** with client-side Layer-2 room encryption so messages, metadata, full media (`*.enc`), and `320px` thumbnails remain opaque ciphertext on disk — keeping the Host server blind after chat closes with sensitive keys zeroized in RAM (never written to disk archives, logs, or tokens).
+- **Strict Sender-Only Hard Delete:** Only a message's author can delete it (not even the Chat Host can delete someone else's message). Deleting a text, image, or video physically purges hot RAM, spilled disk segments, `index.jsonl`, reply previews, pin references, stored media, thumbnails, and client `ChatImageCache` entries while keeping `lastSeq + 1` intact.
+- **LAN & Moderation Hardening:** Private RFC 1918 / Tailscale CGNAT (`100.64/10`) bind guard (never `0.0.0.0`), optional 4–6 digit PIN, **Knock-to-Join** approval queue, `reconnectKey` drop recovery, per-peer rate limits, `5 fails/30s → 5-min` IP auto-ban, `Mute` / `Kick` / `Ban IP`, and bounded 200-entry Security Alert log.
+
+### Rich Media, Native Picker, In-App Player & Snapshots
+- **Native Windows 11 Dark File Picker & Drag-and-Drop:** Uses the native dark Explorer `IFileOpenDialog` for picking chat media plus drag-and-drop directly onto the open chat drawer alongside `Ctrl+V` clipboard image paste.
+- **Smart 10 MB Handling:** Automatically compresses shared images larger than `10 MB` client-side before encryption (no error popup), while strictly blocking videos over `10 MB` (`413`).
+- **Image Zoom/Pan Lightbox & In-App Native Video Player:** Smooth `1x–5x` cursor-centered wheel zoom, double-click `1x ↔ 2.5x`, clamped panning, and inline clip playback powered by whichever engine (`LibVLC` or `libmpv`) is currently idle — with deterministic `release()` and instant temp clip cleanup.
+- **Share Snapshot:** One-click camera pill directly above the composer sends the currently playing frame safely with preview, passive timestamp badge, and zero playback stutter.
+
+### Watch Party Chat UI, Layout Parity & Smart Visibility
+- **Watch Party–Gated Visibility & Auto-Teardown:** The **Chat** button stays hidden across **Home**, **Movies**, **Series**, **Watchlist**, **Discover**, **Recents**, **Settings**, and players until hosting or joining a Watch Party, and automatically shuts down / disconnects the Chat Server/Client (without double-popup stacking) when the Watch Party ends.
+- **Movie & Series Layout Parity:** Normal mode docks Chat cleanly inside the right `0.32f` column with smooth collapsible slide-down lists (**Movies in the Drive** on Movies; **Episode List** beside **Intro Skipper** on Series). Fullscreen mode anchors the translucent shadow-gradient overlay strictly below the top-right **Chat** button and above the blue scrubber & transport controls with zero click blocking.
+- **Dynamic Header, Notifications & Polish:** Live client-side header title tracks the currently playing Movie, Series episode (`SxxExx`), or minimized PiP session across media switches. Includes a center-rotating **Gear** control button, GPU-only send/receive/delete animations, Host-closed modal resetting cleanly to the Host/Join chooser, top-right message notifications reusing the telemetry overlay, and `isComposerFocused` keyboard shortcut protection.
+
+### Liquid Glass Overhaul, Sliding Controls & Instant Hover
+- **Matched Liquid Glass System:** Upgraded **Settings**, **What's New**, **Watch Party Chat** (**Join** & **Host** modals), and the **Main Left Sidebar** to the live **Liquid Glass** palette (frosted fills, dual dark outer halos, inner sheen, specular `White → SoftIce` rims, zero leftover neon cyan).
+- **Opaque Left Sidebar:** Solid 100% opaque sidebar backing prevents background headings and hero artwork from bleeding through while keeping the glass sheen and hairline divider crisp.
+- **Sliding Selection Boxes & Instant Hover:** Single physically sliding frosted-glass box + specular outline glides smoothly on confirmed clicks across Settings tabs, segmented controls, presets, popovers, Chat modal toggles, and the main sidebar — while hover highlights snap **instantaneously** under the cursor with zero lag.
+
+### Watch Party Play/Pause & Miniplayer Sync Hotfix (since `v2.4.7`)
+- **Strict Monotonic Ordering:** Enqueued Host `PLAY`/`PAUSE` broadcasts inside `synchronized(playStateLock)` and refreshed `canonicalIsPlaying` from the live player on `HEARTBEAT`, echoes, and `REQUEST_SYNC`.
+- **Synced Miniplayer Controls:** Wired both in-app and Global Always-On-Top Miniplayer controls (`performPipTogglePlayPause`, `performPipSeek`, `rememberUpdatedState` guards, and unread-chat indicator dot handoff) plus stale-closure fixes across Movie and Series players.
         """.trimIndent()
 
         return CachedReleaseNoteEntry(
             version = targetVersion,
-            tagName = if (targetVersion == "2.4.8") "v2.4.8" else "v$targetVersion",
+            tagName = if (targetVersion == "3.0.0") "v3.0.0" else "v$targetVersion",
             title = title,
             body = body
         )

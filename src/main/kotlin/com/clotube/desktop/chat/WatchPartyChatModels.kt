@@ -1,0 +1,445 @@
+package com.clotube.desktop.chat
+
+import com.clotube.desktop.media.WatchPartySyncController
+import java.net.URI
+
+/**
+ * Shared protocol constants, DTOs (v1), and invite URL helpers for Clotube's decoupled
+ * Watch Party Chat server and client.
+ *
+ * Design invariants:
+ * - Zero Compose/AWT imports so `ChatServerMain` runs headlessly in a dedicated child JVM.
+ * - `senderAccountUsername` is ALWAYS the canonical real Clotube username stamped by the
+ *   server and persisted in disk spillover archives; `senderDisplayName` is optional nickname
+ *   text used for live UI rendering only.
+ */
+object ChatProtocolConstants {
+    const val PROTOCOL_VERSION = 1
+
+    const val DEFAULT_HEAP_CAP_MB = 500
+    val HEAP_CAP_PRESETS_MB = listOf(128, 256, 500, 768, 1024)
+    const val SOFT_SPILL_RATIO = 0.70
+    const val HARD_BACKPRESSURE_RATIO = 0.85
+
+    const val DEFAULT_MEDIA_QUOTA_MB = 100
+    val MEDIA_QUOTA_PRESETS_MB = listOf(50, 100, 250, 500)
+    const val MAX_UPLOAD_BYTES = 10L * 1024L * 1024L
+    const val STREAM_CHUNK_BYTES = 64 * 1024
+
+    const val MAX_MESSAGE_CHARS = 2_000
+    const val MAX_ROOM_TITLE_CHARS = 80
+    const val MAX_PIN_LENGTH = 6
+    const val MIN_PIN_LENGTH = 4
+    const val DEFAULT_HISTORY_PAGE_SIZE = 50
+    const val MAX_HISTORY_PAGE_SIZE = 100
+    const val INITIAL_TAIL_SIZE = 60
+
+    const val MSG_RATE_MAX_TOKENS = 5.0
+    const val MSG_RATE_WINDOW_MS = 2_000L
+    const val TYPING_MIN_INTERVAL_MS = 2_000L
+    const val MAX_CONCURRENT_HANDSHAKES = 4
+    const val HANDSHAKE_TIMEOUT_MS = 5_000L
+    const val AUTH_FAIL_BAN_THRESHOLD = 5
+    const val AUTH_FAIL_WINDOW_MS = 30_000L
+    const val IP_BAN_DURATION_MS = 5L * 60L * 1_000L
+    const val MEDIA_AUTH_CLOCK_SKEW_MS = 60_000L
+
+    const val WS_PATH = "/chat"
+    const val UPLOAD_PATH = "/chat/upload"
+    const val MEDIA_PATH_PREFIX = "/chat/media/"
+    const val THUMB_PATH_PREFIX = "/chat/thumb/"
+    const val INVITE_PATH = "/chat-join"
+
+    const val TYPE_HELLO = "HELLO"
+    const val TYPE_AUTH = "AUTH"
+    const val TYPE_AUTH_OK = "AUTH_OK"
+    const val TYPE_AUTH_PENDING = "AUTH_PENDING"
+    const val TYPE_AUTH_ERROR = "AUTH_ERROR"
+
+    const val TYPE_MSG_SEND = "MSG_SEND"
+    const val TYPE_MSG_BROADCAST = "MSG_BROADCAST"
+    const val TYPE_MSG_EDIT = "MSG_EDIT"
+    const val TYPE_MSG_DELETE = "MSG_DELETE"
+    const val TYPE_REACTION_TOGGLE = "REACTION_TOGGLE"
+    const val TYPE_PIN_TOGGLE = "PIN_TOGGLE"
+    const val TYPE_TYPING = "TYPING"
+    const val TYPE_HISTORY_PAGE_REQUEST = "HISTORY_PAGE_REQUEST"
+    const val TYPE_HISTORY_PAGE_RESPONSE = "HISTORY_PAGE_RESPONSE"
+    const val TYPE_PARTICIPANTS = "PARTICIPANTS"
+    const val TYPE_SYSTEM_EVENT = "SYSTEM_EVENT"
+    const val TYPE_ERROR = "ERROR"
+    const val TYPE_PING = "PING"
+    const val TYPE_PONG = "PONG"
+    const val TYPE_KICKED = "KICKED"
+    const val TYPE_SESSION_ENDED = "SESSION_ENDED"
+
+    const val RECORD_MESSAGE = "MSG"
+    const val RECORD_EDIT = "EDIT"
+    const val RECORD_DELETE = "DELETE"
+    const val RECORD_REACTION = "REACTION"
+    const val RECORD_PIN = "PIN"
+    const val RECORD_SYSTEM = "SYSTEM"
+
+    fun clampHeapCapMb(rawMb: Int): Int {
+        val systemMaxMb = try {
+            val os = java.lang.management.ManagementFactory.getOperatingSystemMXBean()
+            if (os is com.sun.management.OperatingSystemMXBean) {
+                val physMb = (os.totalMemorySize / (1024L * 1024L)).toInt()
+                (physMb / 4).coerceIn(256, 2048)
+            } else {
+                1024
+            }
+        } catch (_: Throwable) {
+            1024
+        }
+        return rawMb.coerceIn(128, maxOf(128, minOf(1024, systemMaxMb)))
+    }
+
+    fun clampMediaQuotaMb(rawMb: Int): Int = rawMb.coerceIn(50, 500)
+
+    fun sanitizeRoomTitle(raw: String, fallback: String = "Watch Party Chat"): String {
+        val cleaned = raw.replace(Regex("[\\p{Cntrl}]"), " ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+            .take(MAX_ROOM_TITLE_CHARS)
+            .trim()
+        return cleaned.ifEmpty { fallback }
+    }
+
+    fun sanitizeMessageText(raw: String): String {
+        val normalized = raw.replace("\r\n", "\n").replace('\r', '\n')
+        val filtered = buildString(normalized.length) {
+            for (ch in normalized) {
+                if (ch == '\n' || ch == '\t' || !ch.isISOControl()) {
+                    append(ch)
+                }
+            }
+        }
+        return filtered.trim().take(MAX_MESSAGE_CHARS)
+    }
+
+    fun sanitizePin(raw: String): String {
+        return raw.filter { it.isDigit() }.take(MAX_PIN_LENGTH)
+    }
+
+    fun sanitizeAccountUsername(raw: String, fallback: String = "Viewer"): String {
+        return WatchPartySyncController.sanitizeViewerName(raw, fallback = fallback)
+    }
+
+    fun resolveDisplayName(nickname: String, accountUsername: String, fallback: String = "Viewer"): String {
+        return WatchPartySyncController.resolveDisplayName(nickname, accountUsername, fallback = fallback)
+    }
+
+    fun buildInviteUrl(
+        hostIp: String,
+        port: Int,
+        token: String,
+        requirePin: Boolean = false,
+        roomKeyB64: String? = null
+    ): String {
+        val parts = mutableListOf(token)
+        if (!roomKeyB64.isNullOrBlank()) parts.add("rk=$roomKeyB64")
+        if (requirePin) parts.add("pin=1")
+        return "http://$hostIp:$port$INVITE_PATH#${parts.joinToString("&")}"
+    }
+
+    data class ParsedChatInvite(
+        val host: String,
+        val port: Int,
+        val token: String,
+        val expectsPin: Boolean = false,
+        val roomKeyB64: String? = null
+    )
+
+    fun parseInviteUrl(rawInput: String): ParsedChatInvite? {
+        val trimmed = rawInput.trim()
+        if (trimmed.isEmpty()) return null
+        return try {
+            val normalized = if (trimmed.contains("://")) trimmed else "http://$trimmed"
+            val uri = URI(normalized)
+            val host = uri.host?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+            val port = uri.port
+            if (port !in 1..65535) return null
+
+            val fragment = uri.fragment.orEmpty()
+            val query = uri.rawQuery.orEmpty()
+            val token = when {
+                fragment.isNotEmpty() -> fragment.substringBefore('&').trim()
+                query.contains("token=") -> query.split('&')
+                    .firstOrNull { it.startsWith("token=") }
+                    ?.substringAfter('=')
+                    ?.trim()
+                    .orEmpty()
+                uri.path.startsWith("$INVITE_PATH/") -> uri.path.removePrefix("$INVITE_PATH/").trim()
+                else -> ""
+            }
+            if (token.length < 16 || token.any { !it.isLetterOrDigit() && it != '-' && it != '_' }) {
+                return null
+            }
+            val roomKeyB64 = fragment.split('&')
+                .firstOrNull { it.startsWith("rk=") }
+                ?.substringAfter('=')
+                ?.trim()
+                ?.takeIf { it.isNotEmpty() }
+            val expectsPin = fragment.contains("pin=1") || query.contains("pin=1")
+            ParsedChatInvite(host = host, port = port, token = token, expectsPin = expectsPin, roomKeyB64 = roomKeyB64)
+        } catch (_: Exception) {
+            null
+        }
+    }
+}
+
+data class ChatAttachment(
+    val mediaId: String = "",
+    val fileName: String = "",
+    val mimeType: String = "",
+    val kind: String = "image", // "image" | "video"
+    val sizeBytes: Long = 0L,
+    val width: Int = 0,
+    val height: Int = 0,
+    val hasThumb: Boolean = false,
+    val expired: Boolean = false,
+    /**
+     * Per-media AES-256-GCM content key (URL-safe Base64). Present ONLY inside decrypted
+     * Layer-2 client-side objects — NEVER transmitted to or stored outside Layer 2 on the server.
+     */
+    val mediaEncKeyB64: String? = null
+)
+
+/**
+ * Decrypted Layer-2 content payload encrypted client-side with `roomContentKey`.
+ * The server stores and relays this strictly as opaque ciphertext (`e2eePayload`).
+ */
+data class ChatE2eeContentPayload(
+    val displayName: String = "",
+    val text: String = "",
+    val moviePosMs: Long? = null,
+    val replyToMsgId: String? = null,
+    val replyToDisplayName: String? = null,
+    val replyToSnippet: String? = null,
+    val attachment: ChatAttachment? = null,
+    val editedAtMs: Long? = null,
+    val reactionEmoji: String? = null,
+    val reactionAdded: Boolean? = null
+)
+
+data class ChatMessageRecord(
+    val recordType: String = ChatProtocolConstants.RECORD_MESSAGE,
+    val msgSeq: Long = 0L,
+    val msgId: String = "",
+    val senderPeerId: String = "",
+    /**
+     * Canonical real Clotube username stamped by the server for sender-only hard delete &
+     * moderation routing. Always kept separate from user-visible nicknames.
+     */
+    val senderAccountUsername: String = "",
+    /**
+     * Live UI display name (populated ONLY client-side after Layer-2 decryption; blank on server disk).
+     */
+    val senderDisplayName: String = "",
+    val sentAtMs: Long = 0L,
+    val moviePosMs: Long? = null,
+    val text: String = "",
+    val replyToMsgId: String? = null,
+    val replyToDisplayName: String? = null,
+    val replyToSnippet: String? = null,
+    val attachment: ChatAttachment? = null,
+    val reactions: Map<String, List<String>> = emptyMap(), // emoji -> list of peerIds
+    val editedAtMs: Long? = null,
+    val deleted: Boolean = false,
+    val pinned: Boolean = false,
+    val targetMsgId: String? = null,
+    val reactionEmoji: String? = null,
+    val reactionAdded: Boolean? = null,
+    val reactionPeerId: String? = null,
+    // Layer-2 E2EE opaque ciphertext envelope (zero plaintext persisted on Host disk)
+    val e2eeVersion: Int = 0,
+    val e2eeIv: String? = null,
+    val e2eePayload: String? = null,
+    val e2eeAad: String? = null
+) {
+    fun estimatedHeapBytes(): Long {
+        var bytes = 240L
+        bytes += (text.length + senderAccountUsername.length + senderDisplayName.length + msgId.length) * 2L
+        bytes += ((replyToSnippet?.length ?: 0) + (replyToDisplayName?.length ?: 0)) * 2L
+        bytes += ((e2eePayload?.length ?: 0) + (e2eeIv?.length ?: 0) + (e2eeAad?.length ?: 0)) * 2L
+        attachment?.let { a ->
+            bytes += 160L + (a.fileName.length + a.mimeType.length + a.mediaId.length) * 2L
+        }
+        for ((k, v) in reactions) {
+            bytes += k.length * 2L + v.size * 48L
+        }
+        return bytes
+    }
+}
+
+data class ChatSegmentIndexEntry(
+    val fileName: String = "",
+    val firstSeq: Long = 0L,
+    val lastSeq: Long = 0L,
+    val firstTimestampMs: Long = 0L,
+    val lastTimestampMs: Long = 0L,
+    val senderAccountUsernames: List<String> = emptyList(),
+    val senderPeerIds: List<String> = emptyList(),
+    val byteSize: Long = 0L,
+    val recordCount: Int = 0
+)
+
+data class ChatSavedRoomMeta(
+    val roomArchiveId: String = "",
+    val roomTitle: String = "Watch Party Chat",
+    val createdAtMs: Long = 0L,
+    val lastSavedAtMs: Long = 0L,
+    val lastSeq: Long = 0L,
+    val totalMessages: Long = 0L,
+    val keepMedia: Boolean = false,
+    val segmentCount: Int = 0,
+    val diskBytes: Long = 0L
+)
+
+data class ChatParticipant(
+    val peerId: String = "",
+    val accountUsername: String = "",
+    val displayName: String = "",
+    val isHost: Boolean = false,
+    val isMuted: Boolean = false,
+    val remoteIp: String = "",
+    val connectedAtMs: Long = 0L
+)
+
+data class ChatKnockRequest(
+    val knockId: String = "",
+    val remoteIp: String = "",
+    val accountUsername: String = "",
+    val displayName: String = "",
+    val requestedAtMs: Long = 0L
+)
+
+data class ChatSecurityAlert(
+    val id: Long = 0L,
+    val timestampMs: Long = 0L,
+    val severity: String = "WARN", // INFO | WARN | BLOCK
+    val sourceIp: String = "",
+    val peerLabel: String = "",
+    val message: String = ""
+)
+
+data class ChatHeapStats(
+    val capMb: Int = ChatProtocolConstants.DEFAULT_HEAP_CAP_MB,
+    val usedBytes: Long = 0L,
+    val maxBytes: Long = ChatProtocolConstants.DEFAULT_HEAP_CAP_MB * 1024L * 1024L,
+    val hotRecordCount: Int = 0,
+    val hotEstimatedBytes: Long = 0L,
+    val spilledSegmentCount: Int = 0,
+    val spilledDiskBytes: Long = 0L,
+    val mediaDiskBytes: Long = 0L,
+    val mediaQuotaMb: Int = ChatProtocolConstants.DEFAULT_MEDIA_QUOTA_MB,
+    val lastSeq: Long = 0L,
+    val backpressureActive: Boolean = false,
+    val mode: String = "child-jvm" // "child-jvm" | "in-process-fallback"
+)
+
+data class ChatServerStartConfig(
+    val bindAddress: String = "",
+    val port: Int = 0,
+    val sessionToken: String = "",
+    val roomTitle: String = "Watch Party Chat",
+    val hostAccountUsername: String = "Host",
+    val hostDisplayName: String = "Host",
+    val pin: String = "",
+    val requireApproval: Boolean = true,
+    val heapCapMb: Int = ChatProtocolConstants.DEFAULT_HEAP_CAP_MB,
+    val mediaQuotaMb: Int = ChatProtocolConstants.DEFAULT_MEDIA_QUOTA_MB,
+    val keepHistoryOnExit: Boolean = false,
+    val keepMediaOnExit: Boolean = false,
+    val tempRootDir: String = "",
+    val historyRootDir: String = "",
+    val resumeRoomArchiveId: String? = null,
+    val hostBootstrapSecret: String = ""
+)
+
+data class ChatEnvelope(
+    val v: Int = ChatProtocolConstants.PROTOCOL_VERSION,
+    val type: String = "",
+    val reqId: String? = null,
+    // Handshake fields
+    val serverX25519Pub: String? = null,
+    val clientX25519Pub: String? = null,
+    val ciphertext: String? = null,
+    val iv: String? = null,
+    val requirePin: Boolean? = null,
+    val requireApproval: Boolean? = null,
+    val roomId: String? = null,
+    val roomTitle: String? = null,
+    val maxUploadBytes: Long? = null,
+    val mediaQuotaBytes: Long? = null,
+    val heapCapMb: Int? = null,
+    // Auth payloads (inside encrypted envelope)
+    val token: String? = null,
+    val pin: String? = null,
+    val accountUsername: String? = null,
+    val displayName: String? = null,
+    val reconnectKey: String? = null,
+    val peerId: String? = null,
+    val isHost: Boolean? = null,
+    val knockId: String? = null,
+    val code: String? = null,
+    val error: String? = null,
+    // Messaging fields
+    val message: ChatMessageRecord? = null,
+    val messages: List<ChatMessageRecord>? = null,
+    val text: String? = null,
+    val moviePosMs: Long? = null,
+    val replyToMsgId: String? = null,
+    val attachment: ChatAttachment? = null,
+    val targetMsgId: String? = null,
+    val emoji: String? = null,
+    val isTyping: Boolean? = null,
+    // Layer-2 E2EE opaque payload (relayed blindly by server)
+    val e2eeVersion: Int? = null,
+    val e2eeIv: String? = null,
+    val e2eePayload: String? = null,
+    val e2eeAad: String? = null,
+    // History pagination
+    val beforeSeq: Long? = null,
+    val limit: Int? = null,
+    val filterSenderAccount: String? = null,
+    val beforeTimestampMs: Long? = null,
+    val hasMore: Boolean? = null,
+    val oldestSeq: Long? = null,
+    val lastSeq: Long? = null,
+    val pinnedMsgIds: List<String>? = null,
+    // Presence & system
+    val participants: List<ChatParticipant>? = null,
+    val timestampMs: Long? = null,
+    val reason: String? = null
+)
+
+data class ChatControlCommand(
+    val cmd: String = "",
+    val pin: String? = null,
+    val requireApproval: Boolean? = null,
+    val knockId: String? = null,
+    val peerId: String? = null,
+    val ip: String? = null,
+    val muted: Boolean? = null,
+    val keepHistoryOnExit: Boolean? = null,
+    val keepMediaOnExit: Boolean? = null,
+    val mediaQuotaMb: Int? = null,
+    val reason: String? = null
+)
+
+data class ChatControlEvent(
+    val event: String = "",
+    val bindAddress: String? = null,
+    val port: Int? = null,
+    val inviteUrl: String? = null,
+    val roomArchiveId: String? = null,
+    val heapStats: ChatHeapStats? = null,
+    val participants: List<ChatParticipant>? = null,
+    val pendingKnocks: List<ChatKnockRequest>? = null,
+    val securityAlert: ChatSecurityAlert? = null,
+    val error: String? = null,
+    val savedArchiveId: String? = null,
+    val savedMessageCount: Long? = null
+)

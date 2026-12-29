@@ -28,6 +28,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.ChatBubble
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.OpenInFull
 import androidx.compose.material.icons.rounded.Pause
@@ -261,9 +262,12 @@ fun DesktopMoviePipOverlay(
     pipWidth: Dp = 320.dp,
     pipHeight: Dp = 180.dp,
     useScreenSpaceDrag: Boolean = false,
+    unreadChatCount: Int = 0,
+    onOpenChat: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val currentSession by rememberUpdatedState(session)
+    val currentOnOpenChat by rememberUpdatedState(onOpenChat)
     val player = session.player
     val pipShape = RoundedCornerShape(14.dp)
     val interactionSource = remember { MutableInteractionSource() }
@@ -474,6 +478,28 @@ fun DesktopMoviePipOverlay(
                             modifier = Modifier.weight(1f)
                         )
                         Spacer(modifier = Modifier.width(6.dp))
+                        if (currentOnOpenChat != null && unreadChatCount > 0 && (session.isWatchPartyHost || session.isGuestWatchParty)) {
+                            Box(
+                                modifier = Modifier.pointerHoverIcon(PointerIcon.Hand)
+                            ) {
+                                PipHeaderIconButton(onClick = { currentOnOpenChat?.invoke() }) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.ChatBubble,
+                                        contentDescription = "Open Watch Party Chat",
+                                        tint = Color(0xFF5B9BF8),
+                                        modifier = Modifier.size(12.dp)
+                                    )
+                                }
+                                Box(
+                                    modifier = Modifier
+                                        .align(Alignment.TopEnd)
+                                        .size(7.dp)
+                                        .clip(CircleShape)
+                                        .background(Color(0xFF5B9BF8))
+                                )
+                            }
+                            Spacer(modifier = Modifier.width(4.dp))
+                        }
                         PipHeaderIconButton(
                             onClick = onExpand
                         ) {

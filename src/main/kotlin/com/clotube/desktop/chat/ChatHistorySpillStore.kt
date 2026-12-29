@@ -1,0 +1,970 @@
+package com.clotube.desktop.chat
+
+import com.google.gson.Gson
+import java.io.File
+import java.io.FileOutputStream
+import java.io.RandomAccessFile
+import java.nio.charset.StandardCharsets
+import java.nio.file.AtomicMoveNotSupportedException
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
+import java.util.UUID
+import java.util.zip.Deflater
+import java.util.zip.Inflater
+
+/**
+ * Memory-bounded hot/cold chat history store with indexed JSONL disk spillover.
+ *
+ * Concurrency invariant (mirrors v2.4.8 WatchPartySyncController.playStateLock fix):
+ * - Allocating `msgSeq`, appending to the hot RAM tier, triggering spillover, and invoking
+ *   `onCommitted` broadcast enqueue all happen inside one `synchronized(chatStateLock)` block
+ *   so concurrent senders, edits, deletes, and `HISTORY_PAGE` reads never observe out-of-order
+ *   sequence numbers.
+ *
+ * Identity invariant:
+ * - Every persisted record stores canonical `senderAccountUsername` (never the nickname).
+ */
+class ChatHistorySpillStore(
+    val roomArchiveId: String,
+    val roomTitle: String,
+    val sessionRootDir: File,
+    val historyRootDir: File,
+    val heapCapMb: Int = ChatProtocolConstants.DEFAULT_HEAP_CAP_MB,
+    private val spillTriggerBytesOverride: Long? = null,
+    private val spillTargetRecordCountOverride: Int? = null,
+    private val runtimeUsedBytesProvider: () -> Long = {
+        val rt = Runtime.getRuntime()
+        rt.totalMemory() - rt.freeMemory()
+    }
+) {
+    private val gson = Gson()
+    private val chatStateLock = Any()
+
+    private val segmentsDir: File = File(sessionRootDir, "segments").apply { mkdirs() }
+    private val indexFile: File = File(segmentsDir, "index.jsonl")
+    private val metaFile: File = File(sessionRootDir, "meta.json")
+
+    private val hotRecords = ArrayDeque<ChatMessageRecord>()
+    private val indexEntries = mutableListOf<ChatSegmentIndexEntry>()
+    private val pinnedMsgIds = linkedSetOf<String>()
+
+    private var lastSeq: Long = 0L
+    private var totalMessageCount: Long = 0L
+    private var hotEstimatedBytes: Long = 0L
+    private var createdAtMs: Long = System.currentTimeMillis()
+    private var spilledDiskBytes: Long = 0L
+
+    private val capBytes: Long = heapCapMb.coerceAtLeast(1) * 1024L * 1024L
+    private val softSpillBytes: Long = spillTriggerBytesOverride ?: (capBytes * ChatProtocolConstants.SOFT_SPILL_RATIO).toLong()
+    private val hardBackpressureBytes: Long = (capBytes * ChatProtocolConstants.HARD_BACKPRESSURE_RATIO).toLong()
+
+    init {
+        loadExistingIndexIfPresent()
+    }
+
+    /**
+     * Copies a previously saved archive from `%APPDATA%\Clotube\chat-history\<roomArchiveId>`
+     * into the active session directory and hydrates `lastSeq` from `index.jsonl` so resumed
+     * rooms continue strictly at `lastSeq + 1`.
+     */
+    private fun loadExistingIndexIfPresent() {
+        synchronized(chatStateLock) {
+            if (metaFile.exists() && metaFile.length() > 0L) {
+                try {
+                    val meta = gson.fromJson(metaFile.readText(StandardCharsets.UTF_8), ChatSavedRoomMeta::class.java)
+                    if (meta != null) {
+                        createdAtMs = meta.createdAtMs.takeIf { it > 0L } ?: createdAtMs
+                        lastSeq = maxOf(lastSeq, meta.lastSeq)
+                        totalMessageCount = maxOf(totalMessageCount, meta.totalMessages)
+                    }
+                } catch (_: Exception) {}
+            }
+            if (indexFile.exists() && indexFile.length() > 0L) {
+                indexEntries.clear()
+                spilledDiskBytes = 0L
+                indexFile.forEachLine(StandardCharsets.UTF_8) { line ->
+                    val trimmed = line.trim()
+                    if (trimmed.isEmpty()) return@forEachLine
+                    try {
+                        val entry = gson.fromJson(trimmed, ChatSegmentIndexEntry::class.java) ?: return@forEachLine
+                        indexEntries.add(entry)
+                        spilledDiskBytes += entry.byteSize
+                        if (entry.lastSeq > lastSeq) lastSeq = entry.lastSeq
+                    } catch (_: Exception) {}
+                }
+            }
+        }
+    }
+
+    fun currentLastSeq(): Long = synchronized(chatStateLock) { lastSeq }
+
+    fun currentPinnedIds(): List<String> = synchronized(chatStateLock) { pinnedMsgIds.toList() }
+
+    fun isBackpressureActive(): Boolean {
+        val runtimeUsed = runtimeUsedBytesProvider().coerceAtLeast(0L)
+        return hotEstimatedBytes >= hardBackpressureBytes || runtimeUsed >= hardBackpressureBytes
+    }
+
+    fun heapStats(mediaDiskBytes: Long, mediaQuotaMb: Int, mode: String): ChatHeapStats {
+        synchronized(chatStateLock) {
+            val runtimeUsed = runtimeUsedBytesProvider().coerceAtLeast(0L)
+            return ChatHeapStats(
+                capMb = heapCapMb,
+                // Process JVM baseline heap (~15-25 MB on JDK 21) — reported separately from Chat Data Size.
+                usedBytes = runtimeUsed,
+                maxBytes = capBytes,
+                hotRecordCount = hotRecords.size,
+                // Exact accounted bytes of active chat messages/ciphertext (a few KB for short chats).
+                hotEstimatedBytes = hotEstimatedBytes,
+                spilledSegmentCount = indexEntries.size,
+                spilledDiskBytes = spilledDiskBytes,
+                mediaDiskBytes = mediaDiskBytes,
+                mediaQuotaMb = mediaQuotaMb,
+                lastSeq = lastSeq,
+                backpressureActive = hotEstimatedBytes >= hardBackpressureBytes || runtimeUsed >= hardBackpressureBytes,
+                mode = mode
+            )
+        }
+    }
+
+    /**
+     * Atomically assigns `msgSeq`, stores the record in the hot RAM tier, spills oldest records
+     * to an indexed JSONL segment when crossing the soft threshold, and invokes [onCommitted]
+     * inside the same lock to strictly preserve broadcast ordering.
+     */
+    fun appendRecord(
+        builder: (seq: Long) -> ChatMessageRecord,
+        onCommitted: ((ChatMessageRecord) -> Unit)? = null
+    ): ChatMessageRecord {
+        synchronized(chatStateLock) {
+            val seq = lastSeq + 1L
+            val record = builder(seq)
+            lastSeq = seq
+            hotRecords.addLast(record)
+            hotEstimatedBytes += accountedRecordBytes(record)
+
+            if (record.recordType == ChatProtocolConstants.RECORD_MESSAGE) {
+                totalMessageCount += 1L
+            } else if (record.recordType == ChatProtocolConstants.RECORD_PIN && !record.targetMsgId.isNullOrBlank()) {
+                if (record.pinned) pinnedMsgIds.add(record.targetMsgId) else pinnedMsgIds.remove(record.targetMsgId)
+            }
+
+            maybeSpillOldestLocked()
+            onCommitted?.invoke(record)
+            return record
+        }
+    }
+
+    fun recentMaterializedMessages(limit: Int = ChatProtocolConstants.INITIAL_TAIL_SIZE): Pair<List<ChatMessageRecord>, Boolean> {
+        val page = queryHistoryPage(beforeSeq = null, limit = limit)
+        return page.messages to page.hasMore
+    }
+
+    /**
+     * Lazily returns a page of materialized message objects strictly older than [beforeSeq]
+     * (or the latest messages when [beforeSeq] is null), reading ONLY matching JSONL segment(s)
+     * from disk and overlaying append-only edit/delete/reaction/pin tombstones.
+     */
+    fun queryHistoryPage(
+        beforeSeq: Long?,
+        limit: Int = ChatProtocolConstants.DEFAULT_HISTORY_PAGE_SIZE,
+        filterSenderAccount: String? = null,
+        beforeTimestampMs: Long? = null
+    ): HistoryPageResult {
+        val safeLimit = limit.coerceIn(1, ChatProtocolConstants.MAX_HISTORY_PAGE_SIZE)
+        val senderFilter = filterSenderAccount?.trim()?.takeIf { it.isNotEmpty() }
+
+        synchronized(chatStateLock) {
+            // Collect base message records and overlay events from hot RAM + only relevant disk segments.
+            val baseMessages = LinkedHashMap<String, ChatMessageRecord>()
+            val overlayRecords = ArrayList<ChatMessageRecord>()
+
+            val neededSegments = indexEntries.filter { entry ->
+                val seqMatch = beforeSeq == null || entry.firstSeq < beforeSeq
+                val tsMatch = beforeTimestampMs == null || entry.firstTimestampMs <= beforeTimestampMs
+                val senderMatch = senderFilter == null || entry.senderAccountUsernames.any {
+                    it.equals(senderFilter, ignoreCase = true)
+                }
+                seqMatch && tsMatch && senderMatch
+            }
+
+            // Read segments from newest to oldest so we can stop once we satisfy `safeLimit + 1` messages
+            // (always scanning overlays newer than the oldest loaded base message).
+            val chosenBaseById = LinkedHashMap<String, ChatMessageRecord>()
+            var scannedAllMatchingSegments = true
+            var earliestNeededSeq = Long.MAX_VALUE
+
+            // First gather all base messages in hot RAM that match filters.
+            val hotMatching = mutableListOf<ChatMessageRecord>()
+            for (rec in hotRecords) {
+                when (rec.recordType) {
+                    ChatProtocolConstants.RECORD_MESSAGE, ChatProtocolConstants.RECORD_SYSTEM -> {
+                        val seqOk = beforeSeq == null || rec.msgSeq < beforeSeq
+                        val tsOk = beforeTimestampMs == null || rec.sentAtMs <= beforeTimestampMs
+                        val senderOk = senderFilter == null || rec.senderAccountUsername.equals(senderFilter, ignoreCase = true)
+                        if (seqOk && tsOk && senderOk) {
+                            hotMatching.add(rec)
+                        }
+                    }
+                    else -> overlayRecords.add(rec)
+                }
+            }
+            for (m in hotMatching.asReversed()) {
+                chosenBaseById[m.msgId] = m
+                if (m.msgSeq < earliestNeededSeq) earliestNeededSeq = m.msgSeq
+            }
+
+            // Scan spilled segments newest-first until we have > safeLimit base messages (to compute hasMore accurately).
+            val loadedOverlaySegments = mutableSetOf<String>()
+            for (segIdx in neededSegments.size - 1 downTo 0) {
+                val entry = neededSegments[segIdx]
+                if (chosenBaseById.size >= safeLimit + 1) {
+                    scannedAllMatchingSegments = false
+                    break
+                }
+                val recs = readSegment(entry.fileName)
+                loadedOverlaySegments.add(entry.fileName)
+                for (i in recs.size - 1 downTo 0) {
+                    val rec = recs[i]
+                    when (rec.recordType) {
+                        ChatProtocolConstants.RECORD_MESSAGE, ChatProtocolConstants.RECORD_SYSTEM -> {
+                            val seqOk = beforeSeq == null || rec.msgSeq < beforeSeq
+                            val tsOk = beforeTimestampMs == null || rec.sentAtMs <= beforeTimestampMs
+                            val senderOk = senderFilter == null || rec.senderAccountUsername.equals(senderFilter, ignoreCase = true)
+                            if (seqOk && tsOk && senderOk && !chosenBaseById.containsKey(rec.msgId)) {
+                                chosenBaseById[rec.msgId] = rec
+                                if (rec.msgSeq < earliestNeededSeq) earliestNeededSeq = rec.msgSeq
+                            }
+                        }
+                        else -> overlayRecords.add(rec)
+                    }
+                }
+            }
+
+            val hasMoreFromExtra = chosenBaseById.size > safeLimit
+            val pageBases = chosenBaseById.values
+                .sortedBy { it.msgSeq }
+                .takeLast(safeLimit)
+            val pageMsgIds = pageBases.map { it.msgId }.toSet()
+            val pageMinSeq = pageBases.minOfOrNull { it.msgSeq } ?: Long.MAX_VALUE
+
+            // Also scan any newer spilled segments not yet loaded that may hold edit/delete/reaction tombstones
+            // targeting messages in `pageMsgIds`.
+            if (pageMsgIds.isNotEmpty()) {
+                for (entry in indexEntries) {
+                    if (entry.fileName in loadedOverlaySegments) continue
+                    if (entry.lastSeq < pageMinSeq) continue
+                    val recs = readSegment(entry.fileName)
+                    for (rec in recs) {
+                        if (rec.recordType != ChatProtocolConstants.RECORD_MESSAGE &&
+                            rec.recordType != ChatProtocolConstants.RECORD_SYSTEM &&
+                            rec.targetMsgId in pageMsgIds
+                        ) {
+                            overlayRecords.add(rec)
+                        }
+                    }
+                }
+            }
+
+            for (m in pageBases) {
+                baseMessages[m.msgId] = m
+            }
+
+            // Apply overlay mutations in strict chronological msgSeq order.
+            overlayRecords.sortedBy { it.msgSeq }.forEach { op ->
+                val targetId = op.targetMsgId ?: return@forEach
+                val existing = baseMessages[targetId] ?: return@forEach
+                baseMessages[targetId] = applyOverlay(existing, op)
+            }
+
+            val sorted = baseMessages.values.sortedBy { it.msgSeq }
+            val oldest = sorted.minOfOrNull { it.msgSeq } ?: beforeSeq ?: 0L
+            val hasMore = hasMoreFromExtra || !scannedAllMatchingSegments
+            return HistoryPageResult(
+                messages = sorted,
+                hasMore = hasMore,
+                oldestSeq = oldest,
+                lastSeq = lastSeq
+            )
+        }
+    }
+
+    /**
+     * Forces a flush of every remaining hot-RAM record into an indexed JSONL segment on disk.
+     * Used during graceful shutdown when `Keep history on exit` is enabled.
+     */
+    fun flushHotTailToDisk(): Int {
+        synchronized(chatStateLock) {
+            if (hotRecords.isEmpty()) {
+                writeMetaLocked(keepMedia = false)
+                return 0
+            }
+            val batch = ArrayList<ChatMessageRecord>(hotRecords.size)
+            while (hotRecords.isNotEmpty()) {
+                batch.add(hotRecords.removeFirst())
+            }
+            hotEstimatedBytes = 0L
+            writeSegmentLocked(batch)
+            writeMetaLocked(keepMedia = false)
+            return batch.size
+        }
+    }
+
+    /**
+     * Copies flushed JSONL segments, `index.jsonl`, and `meta.json` (plus optional media files)
+     * into `%APPDATA%\Clotube\chat-history\<roomArchiveId>\` so the Chat Host can resume later.
+     * Never writes invite tokens, PIN hashes, or ephemeral encryption keys.
+     */
+    fun persistArchiveToHistoryDir(keepMedia: Boolean, mediaSourceDir: File? = null): ChatSavedRoomMeta {
+        synchronized(chatStateLock) {
+            flushHotTailToDisk()
+            val targetDir = File(historyRootDir, safeArchiveId(roomArchiveId)).apply { mkdirs() }
+            val targetSegDir = File(targetDir, "segments").apply { mkdirs() }
+            val activeJsonlNames = segmentsDir.listFiles()
+                ?.filter { it.isFile && it.name.endsWith(".jsonl") }
+                ?.map { it.name }
+                ?.toSet()
+                .orEmpty()
+            // Remove stale archive segments that were purged during hard-delete.
+            targetSegDir.listFiles()?.forEach { existing ->
+                if (existing.isFile && existing.name.endsWith(".jsonl") && existing.name !in activeJsonlNames) {
+                    existing.delete()
+                }
+            }
+            segmentsDir.listFiles()?.forEach { src ->
+                if (src.isFile && src.name.endsWith(".jsonl")) {
+                    src.copyTo(File(targetSegDir, src.name), overwrite = true)
+                }
+            }
+            if (keepMedia && mediaSourceDir != null && mediaSourceDir.exists()) {
+                val targetMediaDir = File(targetDir, "media").apply { mkdirs() }
+                mediaSourceDir.listFiles()?.forEach { src ->
+                    if (src.isFile) {
+                        src.copyTo(File(targetMediaDir, src.name), overwrite = true)
+                    }
+                }
+            }
+            val meta = buildMetaLocked(keepMedia = keepMedia, rootForSize = targetDir)
+            File(targetDir, "meta.json").writeText(gson.toJson(meta), StandardCharsets.UTF_8)
+            return meta
+        }
+    }
+
+    /**
+     * Zero-trace physical purge of a message across hot RAM, pending reply/pin references,
+     * spilled JSONL segments, `index.jsonl`, and any existing saved archive directory.
+     *
+     * Preserves `lastSeq` monotonically so subsequent messages continue cleanly at `lastSeq + 1`.
+     * Invokes [onDeleted] inside `synchronized(chatStateLock)` to keep broadcast ordering atomic.
+     */
+    fun hardDeleteMessage(
+        targetMsgId: String,
+        onDeleted: ((HardDeleteResult) -> Unit)? = null
+    ): HardDeleteResult? {
+        if (targetMsgId.isBlank()) return null
+        synchronized(chatStateLock) {
+            var removedSeq = 0L
+            var removedMediaId: String? = null
+            var foundBase = false
+
+            // 1. Purge target, its overlay ops, and scrub reply quotes in hot RAM.
+            val keptHot = ArrayDeque<ChatMessageRecord>(hotRecords.size)
+            var nextHotBytes = 0L
+            for (rec in hotRecords) {
+                when {
+                    rec.msgId == targetMsgId -> {
+                        if (rec.recordType == ChatProtocolConstants.RECORD_MESSAGE || rec.recordType == ChatProtocolConstants.RECORD_SYSTEM) {
+                            foundBase = true
+                            removedSeq = rec.msgSeq
+                            removedMediaId = rec.attachment?.mediaId?.takeIf { it.isNotBlank() } ?: removedMediaId
+                        }
+                    }
+                    rec.targetMsgId == targetMsgId -> {
+                        // Drop old EDIT/DELETE/REACTION/PIN records targeting the deleted message.
+                    }
+                    rec.replyToMsgId == targetMsgId -> {
+                        val scrubbed = rec.copy(replyToMsgId = null, replyToDisplayName = null, replyToSnippet = null)
+                        keptHot.addLast(scrubbed)
+                        nextHotBytes += accountedRecordBytes(scrubbed)
+                    }
+                    else -> {
+                        keptHot.addLast(rec)
+                        nextHotBytes += accountedRecordBytes(rec)
+                    }
+                }
+            }
+            hotRecords.clear()
+            hotRecords.addAll(keptHot)
+            hotEstimatedBytes = nextHotBytes
+
+            // 2. Purge target, its overlay ops, and scrub reply quotes across spilled JSONL segments.
+            var indexChanged = false
+            val updatedIndex = mutableListOf<ChatSegmentIndexEntry>()
+            var nextSpilledBytes = 0L
+
+            for (entry in indexEntries) {
+                val recs = readSegment(entry.fileName)
+                if (recs.isEmpty()) {
+                    File(segmentsDir, File(entry.fileName).name).delete()
+                    indexChanged = true
+                    continue
+                }
+                var segDirty = false
+                val kept = ArrayList<ChatMessageRecord>(recs.size)
+                for (rec in recs) {
+                    when {
+                        rec.msgId == targetMsgId -> {
+                            segDirty = true
+                            if (rec.recordType == ChatProtocolConstants.RECORD_MESSAGE || rec.recordType == ChatProtocolConstants.RECORD_SYSTEM) {
+                                foundBase = true
+                                removedSeq = rec.msgSeq
+                                removedMediaId = rec.attachment?.mediaId?.takeIf { it.isNotBlank() } ?: removedMediaId
+                            }
+                        }
+                        rec.targetMsgId == targetMsgId -> {
+                            segDirty = true
+                        }
+                        rec.replyToMsgId == targetMsgId -> {
+                            segDirty = true
+                            kept.add(rec.copy(replyToMsgId = null, replyToDisplayName = null, replyToSnippet = null))
+                        }
+                        else -> kept.add(rec)
+                    }
+                }
+
+                if (!segDirty) {
+                    updatedIndex.add(entry)
+                    nextSpilledBytes += entry.byteSize
+                } else {
+                    indexChanged = true
+                    val safeName = File(entry.fileName).name
+                    val segFile = File(segmentsDir, safeName)
+                    if (kept.isEmpty()) {
+                        segFile.delete()
+                    } else {
+                        val rewritten = rewriteSegmentFileAtomicLocked(segFile, kept)
+                        updatedIndex.add(rewritten)
+                        nextSpilledBytes += rewritten.byteSize
+                    }
+                }
+            }
+
+            if (indexChanged) {
+                indexEntries.clear()
+                indexEntries.addAll(updatedIndex)
+                spilledDiskBytes = nextSpilledBytes
+                rewriteIndexFileAtomicLocked()
+            }
+
+            if (!foundBase) {
+                return null
+            }
+
+            pinnedMsgIds.remove(targetMsgId)
+            totalMessageCount = (totalMessageCount - 1L).coerceAtLeast(0L)
+            writeMetaLocked(keepMedia = false)
+
+            // 3. Also purge from any previously persisted saved archive directory for this roomArchiveId.
+            purgeSavedArchiveDirLocked(targetMsgId)
+
+            val result = HardDeleteResult(
+                msgId = targetMsgId,
+                msgSeq = removedSeq,
+                mediaId = removedMediaId,
+                pinnedMsgIds = pinnedMsgIds.toList()
+            )
+            onDeleted?.invoke(result)
+            return result
+        }
+    }
+
+    private fun rewriteSegmentFileAtomicLocked(segFile: File, records: List<ChatMessageRecord>): ChatSegmentIndexEntry {
+        val accounts = linkedSetOf<String>()
+        val peerIds = linkedSetOf<String>()
+        var firstSeq = Long.MAX_VALUE
+        var lastSegSeq = 0L
+        var firstTs = Long.MAX_VALUE
+        var lastTs = 0L
+
+        val content = buildString(records.size * 180) {
+            for (rec in records) {
+                if (rec.senderAccountUsername.isNotBlank()) accounts.add(rec.senderAccountUsername)
+                if (rec.senderPeerId.isNotBlank()) peerIds.add(rec.senderPeerId)
+                if (rec.msgSeq < firstSeq) firstSeq = rec.msgSeq
+                if (rec.msgSeq > lastSegSeq) lastSegSeq = rec.msgSeq
+                if (rec.sentAtMs in 1 until firstTs) firstTs = rec.sentAtMs
+                if (rec.sentAtMs > lastTs) lastTs = rec.sentAtMs
+                append(gson.toJson(rec))
+                append('\n')
+            }
+        }
+        val bytes = content.toByteArray(StandardCharsets.UTF_8)
+        try {
+            atomicWriteBytes(segFile, bytes)
+        } finally {
+            bytes.fill(0)
+        }
+        return ChatSegmentIndexEntry(
+            fileName = segFile.name,
+            firstSeq = if (firstSeq == Long.MAX_VALUE) 0L else firstSeq,
+            lastSeq = lastSegSeq,
+            firstTimestampMs = if (firstTs == Long.MAX_VALUE) 0L else firstTs,
+            lastTimestampMs = lastTs,
+            senderAccountUsernames = accounts.toList(),
+            senderPeerIds = peerIds.toList(),
+            byteSize = segFile.length(),
+            recordCount = records.size
+        )
+    }
+
+    private fun rewriteIndexFileAtomicLocked() {
+        val content = buildString(indexEntries.size * 160) {
+            for (entry in indexEntries) {
+                append(gson.toJson(entry))
+                append('\n')
+            }
+        }
+        val bytes = content.toByteArray(StandardCharsets.UTF_8)
+        try {
+            atomicWriteBytes(indexFile, bytes)
+        } finally {
+            bytes.fill(0)
+        }
+    }
+
+    private fun purgeSavedArchiveDirLocked(targetMsgId: String) {
+        val archiveDir = File(historyRootDir, safeArchiveId(roomArchiveId))
+        val archiveSegDir = File(archiveDir, "segments")
+        if (!archiveSegDir.exists() || !archiveSegDir.isDirectory) return
+        val archiveIndex = File(archiveSegDir, "index.jsonl")
+        val keptEntries = mutableListOf<ChatSegmentIndexEntry>()
+
+        if (archiveIndex.exists()) {
+            archiveIndex.forEachLine(StandardCharsets.UTF_8) { line ->
+                val trimmed = line.trim()
+                if (trimmed.isEmpty()) return@forEachLine
+                val entry = try { gson.fromJson(trimmed, ChatSegmentIndexEntry::class.java) } catch (_: Exception) { null } ?: return@forEachLine
+                val segFile = File(archiveSegDir, File(entry.fileName).name)
+                if (!segFile.exists()) return@forEachLine
+                val recs = mutableListOf<ChatMessageRecord>()
+                segFile.forEachLine(StandardCharsets.UTF_8) { recLine ->
+                    val rt = recLine.trim()
+                    if (rt.isEmpty()) return@forEachLine
+                    try { gson.fromJson(rt, ChatMessageRecord::class.java)?.let { recs.add(it) } } catch (_: Exception) {}
+                }
+                var dirty = false
+                val kept = ArrayList<ChatMessageRecord>(recs.size)
+                for (rec in recs) {
+                    when {
+                        rec.msgId == targetMsgId || rec.targetMsgId == targetMsgId -> dirty = true
+                        rec.replyToMsgId == targetMsgId -> {
+                            dirty = true
+                            kept.add(rec.copy(replyToMsgId = null, replyToDisplayName = null, replyToSnippet = null))
+                        }
+                        else -> kept.add(rec)
+                    }
+                }
+                if (!dirty) {
+                    keptEntries.add(entry)
+                } else if (kept.isEmpty()) {
+                    segFile.delete()
+                } else {
+                    keptEntries.add(rewriteSegmentFileAtomicLocked(segFile, kept))
+                }
+            }
+            val idxBytes = buildString {
+                keptEntries.forEach { append(gson.toJson(it)); append('\n') }
+            }.toByteArray(StandardCharsets.UTF_8)
+            try {
+                atomicWriteBytes(archiveIndex, idxBytes)
+            } finally {
+                idxBytes.fill(0)
+            }
+        }
+        val archiveMetaFile = File(archiveDir, "meta.json")
+        if (archiveMetaFile.exists()) {
+            try {
+                val existing = gson.fromJson(archiveMetaFile.readText(StandardCharsets.UTF_8), ChatSavedRoomMeta::class.java)
+                val updatedMeta = buildMetaLocked(keepMedia = existing?.keepMedia ?: false, rootForSize = archiveDir)
+                archiveMetaFile.writeText(gson.toJson(updatedMeta), StandardCharsets.UTF_8)
+            } catch (_: Exception) {}
+        }
+    }
+
+    private fun atomicWriteBytes(target: File, bytes: ByteArray) {
+        val tmpFile = File(target.parentFile, "${target.name}.tmp")
+        FileOutputStream(tmpFile).use { fos ->
+            fos.write(bytes)
+            fos.flush()
+            fos.fd.sync()
+        }
+        try {
+            Files.move(tmpFile.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
+        } catch (_: AtomicMoveNotSupportedException) {
+            Files.move(tmpFile.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING)
+        }
+    }
+
+    data class HardDeleteResult(
+        val msgId: String,
+        val msgSeq: Long,
+        val mediaId: String?,
+        val pinnedMsgIds: List<String>
+    )
+
+    /**
+     * Force-spills records for tests or manual pressure relief.
+     */
+    fun forceSpillBatch(count: Int): Int {
+        synchronized(chatStateLock) {
+            val n = minOf(count, hotRecords.size)
+            if (n <= 0) return 0
+            val batch = ArrayList<ChatMessageRecord>(n)
+            repeat(n) {
+                val r = hotRecords.removeFirst()
+                hotEstimatedBytes = (hotEstimatedBytes - accountedRecordBytes(r)).coerceAtLeast(0L)
+                batch.add(r)
+            }
+            writeSegmentLocked(batch)
+            return batch.size
+        }
+    }
+
+    private fun maybeSpillOldestLocked() {
+        // Trigger spillover on real chat data hitting 70% cap OR genuine JVM heap pressure at 85% cap
+        // (never false-triggering from JDK 21's ~15-25 MB baseline heap warmup).
+        val runtimeUsed = runtimeUsedBytesProvider().coerceAtLeast(0L)
+        val thresholdHit = (hotEstimatedBytes >= softSpillBytes) || (runtimeUsed >= hardBackpressureBytes)
+        val countOverrideHit = spillTargetRecordCountOverride != null && hotRecords.size >= spillTargetRecordCountOverride
+        if (!thresholdHit && !countOverrideHit) return
+        if (hotRecords.isEmpty()) return
+
+        // Spill oldest ~25% of hot records (at least 1, capped at 250 per flush) so spillover stays fast & non-blocking.
+        val spillCount = (hotRecords.size / 4).coerceIn(1, minOf(250, hotRecords.size))
+        val batch = ArrayList<ChatMessageRecord>(spillCount)
+        repeat(spillCount) {
+            val rec = hotRecords.removeFirst()
+            hotEstimatedBytes = (hotEstimatedBytes - accountedRecordBytes(rec)).coerceAtLeast(0L)
+            batch.add(rec)
+        }
+        writeSegmentLocked(batch)
+    }
+
+    private fun writeSegmentLocked(batch: List<ChatMessageRecord>) {
+        if (batch.isEmpty()) return
+        val firstSeq = batch.first().msgSeq
+        val lastBatchSeq = batch.last().msgSeq
+        val fileName = "msg_${firstSeq}_${lastBatchSeq}_${UUID.randomUUID().toString().take(6)}.jsonl"
+        val segFile = File(segmentsDir, fileName)
+        val tmpFile = File(segmentsDir, "$fileName.tmp")
+
+        val accounts = linkedSetOf<String>()
+        val peerIds = linkedSetOf<String>()
+        var firstTs = Long.MAX_VALUE
+        var lastTs = 0L
+
+        val content = buildString(batch.size * 180) {
+            for (rec in batch) {
+                if (rec.senderAccountUsername.isNotBlank()) accounts.add(rec.senderAccountUsername)
+                if (rec.senderPeerId.isNotBlank()) peerIds.add(rec.senderPeerId)
+                if (rec.sentAtMs in 1 until firstTs) firstTs = rec.sentAtMs
+                if (rec.sentAtMs > lastTs) lastTs = rec.sentAtMs
+                append(gson.toJson(rec))
+                append('\n')
+            }
+        }
+        val bytes = content.toByteArray(StandardCharsets.UTF_8)
+        try {
+            atomicWriteBytes(segFile, bytes)
+        } finally {
+            bytes.fill(0)
+        }
+
+        val entry = ChatSegmentIndexEntry(
+            fileName = fileName,
+            firstSeq = firstSeq,
+            lastSeq = lastBatchSeq,
+            firstTimestampMs = if (firstTs == Long.MAX_VALUE) 0L else firstTs,
+            lastTimestampMs = lastTs,
+            senderAccountUsernames = accounts.toList(),
+            senderPeerIds = peerIds.toList(),
+            byteSize = segFile.length(),
+            recordCount = batch.size
+        )
+        indexEntries.add(entry)
+        spilledDiskBytes += entry.byteSize
+
+        val idxLine = gson.toJson(entry) + "\n"
+        RandomAccessFile(indexFile, "rw").use { raf ->
+            raf.seek(raf.length())
+            raf.write(idxLine.toByteArray(StandardCharsets.UTF_8))
+        }
+    }
+
+    private fun readSegment(fileName: String): List<ChatMessageRecord> {
+        // Strict basename guard prevents any path traversal if index.jsonl is corrupted.
+        val safeName = File(fileName).name
+        val segFile = File(segmentsDir, safeName)
+        if (!segFile.exists() || !segFile.isFile) return emptyList()
+        val out = mutableListOf<ChatMessageRecord>()
+        try {
+            segFile.forEachLine(StandardCharsets.UTF_8) { line ->
+                val trimmed = line.trim()
+                if (trimmed.isEmpty()) return@forEachLine
+                try {
+                    gson.fromJson(trimmed, ChatMessageRecord::class.java)?.let { out.add(it) }
+                } catch (_: Exception) {}
+            }
+        } catch (_: Exception) {}
+        return out
+    }
+
+    private fun applyOverlay(base: ChatMessageRecord, op: ChatMessageRecord): ChatMessageRecord {
+        return when (op.recordType) {
+            ChatProtocolConstants.RECORD_EDIT -> {
+                if (base.deleted) base
+                else if (!op.e2eePayload.isNullOrBlank()) {
+                    // Blind server relay: keep latest opaque Layer-2 edit payload for clients to decrypt.
+                    base.copy(
+                        text = "",
+                        editedAtMs = op.editedAtMs ?: op.sentAtMs,
+                        e2eeVersion = op.e2eeVersion,
+                        e2eeIv = op.e2eeIv,
+                        e2eePayload = op.e2eePayload,
+                        e2eeAad = op.e2eeAad
+                    )
+                } else {
+                    base.copy(text = op.text, editedAtMs = op.editedAtMs ?: op.sentAtMs)
+                }
+            }
+            ChatProtocolConstants.RECORD_DELETE -> {
+                base.copy(text = "", attachment = null, deleted = true, editedAtMs = op.editedAtMs ?: op.sentAtMs)
+            }
+            ChatProtocolConstants.RECORD_PIN -> {
+                base.copy(pinned = op.pinned)
+            }
+            ChatProtocolConstants.RECORD_REACTION -> {
+                val emoji = op.reactionEmoji ?: return base
+                val actor = op.reactionPeerId ?: op.senderPeerId
+                if (actor.isBlank()) return base
+                val mutable = base.reactions.mapValues { it.value.toMutableList() }.toMutableMap()
+                val list = mutable.getOrPut(emoji) { mutableListOf() }
+                if (op.reactionAdded == true) {
+                    if (!list.contains(actor)) list.add(actor)
+                } else {
+                    list.remove(actor)
+                }
+                if (list.isEmpty()) mutable.remove(emoji)
+                base.copy(reactions = mutable.mapValues { it.value.toList() })
+            }
+            else -> base
+        }
+    }
+
+    private fun buildMetaLocked(keepMedia: Boolean, rootForSize: File): ChatSavedRoomMeta {
+        val bytes = try {
+            rootForSize.walkTopDown().filter { it.isFile }.sumOf { it.length() }
+        } catch (_: Exception) {
+            spilledDiskBytes
+        }
+        return ChatSavedRoomMeta(
+            roomArchiveId = roomArchiveId,
+            roomTitle = roomTitle,
+            createdAtMs = createdAtMs,
+            lastSavedAtMs = System.currentTimeMillis(),
+            lastSeq = lastSeq,
+            totalMessages = totalMessageCount,
+            keepMedia = keepMedia,
+            segmentCount = indexEntries.size,
+            diskBytes = bytes
+        )
+    }
+
+    private fun writeMetaLocked(keepMedia: Boolean) {
+        try {
+            metaFile.writeText(gson.toJson(buildMetaLocked(keepMedia, sessionRootDir)), StandardCharsets.UTF_8)
+        } catch (_: Exception) {}
+    }
+
+    data class HistoryPageResult(
+        val messages: List<ChatMessageRecord>,
+        val hasMore: Boolean,
+        val oldestSeq: Long,
+        val lastSeq: Long
+    )
+
+    companion object {
+        private val ARCHIVE_ID_REGEX = Regex("[^a-zA-Z0-9_-]")
+        const val PAYLOAD_FLAG_RAW: Byte = 0x00
+        const val PAYLOAD_FLAG_DEFLATE: Byte = 0x01
+        const val COMPRESS_MIN_BYTES = 64
+        const val MAX_DECOMPRESSED_PAYLOAD_BYTES = 16 * 1024
+
+        /**
+         * Tight UTF-8 byte accounting of actual chat record data (avoids inflated UTF-16 estimates).
+         */
+        fun accountedRecordBytes(rec: ChatMessageRecord): Long {
+            var bytes = 64L
+            bytes += rec.msgId.length.toLong()
+            bytes += rec.senderPeerId.length.toLong()
+            bytes += rec.senderAccountUsername.length.toLong()
+            if (rec.senderDisplayName.isNotEmpty()) bytes += rec.senderDisplayName.toByteArray(StandardCharsets.UTF_8).size
+            if (rec.text.isNotEmpty()) bytes += rec.text.toByteArray(StandardCharsets.UTF_8).size
+            if (!rec.e2eePayload.isNullOrEmpty()) bytes += rec.e2eePayload.length.toLong()
+            if (!rec.e2eeIv.isNullOrEmpty()) bytes += rec.e2eeIv.length.toLong()
+            if (!rec.e2eeAad.isNullOrEmpty()) bytes += rec.e2eeAad.length.toLong()
+            if (!rec.replyToSnippet.isNullOrEmpty()) bytes += rec.replyToSnippet.toByteArray(StandardCharsets.UTF_8).size
+            rec.attachment?.let { a ->
+                bytes += 24L + a.mediaId.length + a.fileName.length + a.mimeType.length
+            }
+            return bytes
+        }
+
+        /**
+         * Pure JDK 21 raw DEFLATE compression applied client-side BEFORE Layer-2 AES-256-GCM
+         * encryption (since ciphertext itself is high-entropy and incompressible).
+         * Keeps whichever of `[0x00] + raw` or `[0x01] + deflated` is strictly smaller.
+         */
+        fun compressPayload(plainUtf8: ByteArray): ByteArray {
+            if (plainUtf8.size < COMPRESS_MIN_BYTES) {
+                return ByteArray(1 + plainUtf8.size).also { out ->
+                    out[0] = PAYLOAD_FLAG_RAW
+                    System.arraycopy(plainUtf8, 0, out, 1, plainUtf8.size)
+                }
+            }
+            val deflater = Deflater(Deflater.BEST_COMPRESSION, true)
+            val baos = java.io.ByteArrayOutputStream(plainUtf8.size)
+            val buf = ByteArray(1024)
+            return try {
+                deflater.setInput(plainUtf8)
+                deflater.finish()
+                while (!deflater.finished()) {
+                    val count = deflater.deflate(buf)
+                    if (count <= 0) break
+                    baos.write(buf, 0, count)
+                }
+                val compressed = baos.toByteArray()
+                if (compressed.size < plainUtf8.size) {
+                    ByteArray(1 + compressed.size).also { out ->
+                        out[0] = PAYLOAD_FLAG_DEFLATE
+                        System.arraycopy(compressed, 0, out, 1, compressed.size)
+                    }
+                } else {
+                    ByteArray(1 + plainUtf8.size).also { out ->
+                        out[0] = PAYLOAD_FLAG_RAW
+                        System.arraycopy(plainUtf8, 0, out, 1, plainUtf8.size)
+                    }
+                }
+            } finally {
+                deflater.end()
+                buf.fill(0)
+            }
+        }
+
+        /**
+         * Bounded decompression preventing zip bombs with a strict [maxBytes] cap.
+         * Accepts legacy uncompressed JSON beginning with `'{'` (`0x7B`) seamlessly.
+         */
+        fun decompressPayload(framed: ByteArray, maxBytes: Int = MAX_DECOMPRESSED_PAYLOAD_BYTES): ByteArray {
+            if (framed.isEmpty()) return ByteArray(0)
+            val flag = framed[0]
+            if (flag == '{'.code.toByte()) {
+                if (framed.size > maxBytes) throw java.io.IOException("Payload exceeds max size: ${framed.size}")
+                return framed.copyOf()
+            }
+            return when (flag) {
+                PAYLOAD_FLAG_RAW -> {
+                    val len = framed.size - 1
+                    if (len > maxBytes) throw java.io.IOException("Payload exceeds max size: $len")
+                    framed.copyOfRange(1, framed.size)
+                }
+                PAYLOAD_FLAG_DEFLATE -> {
+                    val inflater = Inflater(true)
+                    val out = java.io.ByteArrayOutputStream(minOf(maxBytes, framed.size * 3))
+                    val buf = ByteArray(1024)
+                    var total = 0
+                    try {
+                        inflater.setInput(framed, 1, framed.size - 1)
+                        while (!inflater.finished()) {
+                            val count = inflater.inflate(buf)
+                            if (count == 0) {
+                                if (inflater.needsInput() || inflater.needsDictionary()) break
+                                continue
+                            }
+                            total += count
+                            if (total > maxBytes) {
+                                throw java.io.IOException("Decompressed chat payload exceeded $maxBytes-byte safety cap")
+                            }
+                            out.write(buf, 0, count)
+                        }
+                        out.toByteArray()
+                    } finally {
+                        inflater.end()
+                        buf.fill(0)
+                    }
+                }
+                else -> throw java.io.IOException("Unknown payload compression flag: $flag")
+            }
+        }
+
+        fun safeArchiveId(raw: String): String {
+            return raw.trim().replace(ARCHIVE_ID_REGEX, "_").take(64).ifEmpty {
+                "room_${System.currentTimeMillis()}"
+            }
+        }
+
+        fun generateArchiveId(): String = "room_${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(8)}"
+
+        fun copySavedArchiveIntoSession(historyRootDir: File, roomArchiveId: String, sessionRootDir: File): Boolean {
+            val sourceDir = File(historyRootDir, safeArchiveId(roomArchiveId))
+            if (!sourceDir.exists() || !sourceDir.isDirectory) return false
+            val srcSeg = File(sourceDir, "segments")
+            val dstSeg = File(sessionRootDir, "segments").apply { mkdirs() }
+            if (srcSeg.exists()) {
+                srcSeg.listFiles()?.forEach { f ->
+                    if (f.isFile && f.name.endsWith(".jsonl")) {
+                        f.copyTo(File(dstSeg, f.name), overwrite = true)
+                    }
+                }
+            }
+            val srcMeta = File(sourceDir, "meta.json")
+            if (srcMeta.exists()) {
+                srcMeta.copyTo(File(sessionRootDir, "meta.json"), overwrite = true)
+            }
+            val srcMedia = File(sourceDir, "media")
+            if (srcMedia.exists()) {
+                val dstMedia = File(sessionRootDir, "media").apply { mkdirs() }
+                srcMedia.listFiles()?.forEach { f ->
+                    if (f.isFile) {
+                        f.copyTo(File(dstMedia, f.name), overwrite = true)
+                    }
+                }
+            }
+            return true
+        }
+
+        fun listSavedArchives(historyRootDir: File): List<ChatSavedRoomMeta> {
+            if (!historyRootDir.exists()) return emptyList()
+            val gson = Gson()
+            return historyRootDir.listFiles()
+                ?.filter { it.isDirectory }
+                ?.mapNotNull { dir ->
+                    val metaFile = File(dir, "meta.json")
+                    if (!metaFile.exists()) return@mapNotNull null
+                    try {
+                        gson.fromJson(metaFile.readText(StandardCharsets.UTF_8), ChatSavedRoomMeta::class.java)
+                    } catch (_: Exception) {
+                        null
+                    }
+                }
+                ?.sortedByDescending { it.lastSavedAtMs }
+                .orEmpty()
+        }
+
+        fun deleteSavedArchive(historyRootDir: File, roomArchiveId: String): Boolean {
+            val dir = File(historyRootDir, safeArchiveId(roomArchiveId))
+            if (!dir.exists()) return false
+            return dir.deleteRecursively()
+        }
+    }
+}

@@ -67,7 +67,7 @@ compose.desktop {
                 org.jetbrains.compose.desktop.application.dsl.TargetFormat.Msi
             )
             packageName = "Clotube"
-            packageVersion = "2.4.8"
+            packageVersion = "3.0.0"
             description = "Clotube OTT Cloud Media Client for Google Drive"
             copyright = "© 2026 Clotube. All rights reserved."
             vendor = "Clotube"
@@ -108,6 +108,30 @@ tasks.withType<Test>().configureEach {
     doFirst {
         dir.deleteRecursively()
         dir.mkdirs()
+    }
+}
+
+// Ensure jpackage MSI retains headless Java launchers (javaw.exe/java.exe) inside runtime/bin
+// so Clotube's decoupled Watch Party Chat Server can spawn a true OS-enforced -Xmx<capMB>m child JVM.
+tasks.matching { it.name == "createRuntimeImage" }.configureEach {
+    doLast {
+        val runtimeBin = layout.buildDirectory.dir("compose/tmp/main/runtime/bin").get().asFile
+        if (!runtimeBin.exists()) return@doLast
+        val jdkLauncher = javaToolchains.launcherFor {
+            languageVersion.set(JavaLanguageVersion.of(21))
+        }.get()
+        val jdkBin = jdkLauncher.metadata.installationPath.dir("bin").asFile
+        val isWin = System.getProperty("os.name").startsWith("Windows", ignoreCase = true)
+        val binaries = if (isWin) listOf("javaw.exe", "java.exe") else listOf("java")
+        binaries.forEach { name ->
+            val src = jdkBin.resolve(name)
+            val dst = runtimeBin.resolve(name)
+            if (src.exists() && !dst.exists()) {
+                src.copyTo(dst, overwrite = true)
+                dst.setExecutable(true)
+                logger.lifecycle("Bundled $name into MSI runtime image for Watch Party Chat Server child JVM.")
+            }
+        }
     }
 }
 

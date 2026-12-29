@@ -46,7 +46,15 @@ data class ClotubeSettings(
     val preferredAudioLanguage: String = "Original",
 
     // 5. Watch Party
-    val watchPartyNickname: String = ""
+    val watchPartyNickname: String = "",
+
+    // 6. Watch Party Chat
+    val chatHeapCapMb: Int = 500,
+    val chatMediaQuotaMb: Int = 100,
+    val chatKeepHistoryOnExit: Boolean = false,
+    val chatKeepMediaOnExit: Boolean = false,
+    val chatSoundMuted: Boolean = false,
+    val chatNotificationsEnabled: Boolean = true
 )
 
 object DesktopAppSettings {
@@ -101,12 +109,26 @@ object DesktopAppSettings {
                     ?.asString
                     .orEmpty()
 
+                val resolvedChatHeap = if (jsonObj.has("chatHeapCapMb")) {
+                    jsonObj.get("chatHeapCapMb").asInt.coerceIn(128, 1024)
+                } else 500
+                val resolvedChatQuota = if (jsonObj.has("chatMediaQuotaMb")) {
+                    jsonObj.get("chatMediaQuotaMb").asInt.coerceIn(50, 500)
+                } else 100
+
+                val resolvedChatNotifications = if (jsonObj.has("chatNotificationsEnabled")) {
+                    jsonObj.get("chatNotificationsEnabled").asBoolean
+                } else true
+
                 parsed.copy(
                     videoEngine = resolvedEngine,
                     subtitleScalePercent = migratedScale,
                     ambientModeEnabled = ambientEnabled,
                     globalMiniplayerEnabled = globalMiniplayerEnabled,
-                    watchPartyNickname = resolvedNickname
+                    watchPartyNickname = resolvedNickname,
+                    chatHeapCapMb = resolvedChatHeap,
+                    chatMediaQuotaMb = resolvedChatQuota,
+                    chatNotificationsEnabled = resolvedChatNotifications
                 )
             } else {
                 ClotubeSettings()

@@ -83,9 +83,11 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import com.clotube.desktop.ui.components.PacedLoadingSpinner
+import com.clotube.desktop.ui.components.WatchPartyChatDrawer
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.zIndex
+import com.clotube.desktop.chat.WatchPartyChatManager
 import com.clotube.desktop.data.DesktopAppSettings
 import com.clotube.desktop.data.DesktopDriveScanner
 import com.clotube.desktop.data.DesktopSeriesCache
@@ -1832,6 +1834,10 @@ fun DesktopSeriesDetailScreen(
                                     )
                                 }
                             }
+
+                            if (isWatchPartyHostActive || isGuestMode) {
+                                PlayerTopRightChatButton()
+                            }
                         }
                     }
                 }
@@ -2090,15 +2096,36 @@ fun DesktopSeriesDetailScreen(
                     )
                 }
 
-                Box(
+                val isSeriesChatOpen = (isWatchPartyHostActive || isGuestMode) && WatchPartyChatManager.isDrawerOpen
+                var episodesTrayExpanded by remember { mutableStateOf(false) }
+                LaunchedEffect(isSeriesChatOpen) {
+                    if (isSeriesChatOpen) episodesTrayExpanded = false
+                }
+                val seriesChatPresence by animateFloatAsState(
+                    targetValue = if (isSeriesChatOpen) 1f else 0f,
+                    animationSpec = FluidMotionKit.SilkSpring,
+                    label = "series_docked_chat_presence"
+                )
+                val episodesTrayWeight by animateFloatAsState(
+                    targetValue = when {
+                        !isSeriesChatOpen -> 1f
+                        episodesTrayExpanded -> 0.42f
+                        else -> 0.001f
+                    },
+                    animationSpec = FluidMotionKit.SilkSpring,
+                    label = "series_episodes_rail_weight"
+                )
+                val episodesHandleChevronRotation by animateFloatAsState(
+                    targetValue = if (episodesTrayExpanded) 180f else 0f,
+                    animationSpec = FluidMotionKit.SilkSpring,
+                    label = "series_episodes_handle_chevron"
+                )
+
+                Column(
                     modifier = Modifier
                         .weight(0.33f)
                         .height(episodePanelHeight)
-                        .clip(panelShape)
-                        .background(panelFillBrush)
-                        .background(panelSpecularWash)
-                        .border(1.dp, panelRimBrush, panelShape)
-                        // Absorb nested scroll boundary deltas
+                        // Absorb nested scroll boundary deltas across both docked Chat and Episode List
                         .nestedScroll(episodeListScrollConnection)
                         // Consume mouse wheel events on Main pass after inner LazyColumn processes them
                         .pointerInput(Unit) {
@@ -2110,34 +2137,129 @@ fun DesktopSeriesDetailScreen(
                                     }
                                 }
                             }
-                        }
+                        },
+                    verticalArrangement = Arrangement.spacedBy(if (isSeriesChatOpen) 8.dp else 0.dp)
                 ) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .padding(16.dp)
-                    ) {
+                    if (isSeriesChatOpen || seriesChatPresence > 0.01f) {
+                        val chatWeight = (1f - episodesTrayWeight).coerceAtLeast(0.001f)
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .weight(if (isSeriesChatOpen) chatWeight else seriesChatPresence.coerceAtLeast(0.001f))
+                        ) {
+                            WatchPartyChatDrawer(
+                                visible = isSeriesChatOpen,
+                                isDocked = true,
+                                showHostClosedModal = false,
+                                hasActiveVideo = player != null,
+                                topInset = 0.dp,
+                                bottomInset = 0.dp,
+                                currentMoviePosMsProvider = { player?.currentTimeMs },
+                                onOpenHostPanel = { WatchPartyChatManager.isHostPanelOpen = true },
+                                onClose = { WatchPartyChatManager.closeDrawer() },
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        }
+                    }
+
+                    if (isSeriesChatOpen) {
+                        // Compact collapsible handle mirroring Movies' "Movies in the Drive • Show Movies" bar.
                         Row(
-                            modifier = Modifier.fillMaxWidth(),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(Color(0x9910141E))
+                                .border(0.5.dp, Color(0x1FFFFFFF), RoundedCornerShape(12.dp))
+                                .pointerHoverIcon(PointerIcon.Hand)
+                                .clickable { episodesTrayExpanded = !episodesTrayExpanded }
+                                .padding(horizontal = 12.dp, vertical = 8.dp),
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Column {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
                                 Text(
-                                    text = "EPISODE LIST",
+                                    text = "Episode List",
+                                    color = Color(0xFFE2E8F0),
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                                Text(
+                                    text = "${seasonEpisodes.size}",
+                                    color = ClotubeStudioTokens.TextMuted,
+                                    fontSize = 10.sp,
+                                    style = ClotubeStudioTokens.TabularNumericStyle
+                                )
+                            }
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(3.dp)
+                            ) {
+                                Text(
+                                    text = if (episodesTrayExpanded) "Hide" else "Show Episodes",
                                     color = ClotubeStudioTokens.SoftIce,
                                     fontSize = 10.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    letterSpacing = 1.5.sp
+                                    fontWeight = FontWeight.SemiBold
                                 )
-                                Spacer(modifier = Modifier.height(2.dp))
-                                Text(
-                                    text = "${seasonEpisodes.size} episodes",
-                                    color = Color.White,
-                                    fontSize = 18.sp,
-                                    fontWeight = FontWeight.ExtraBold,
-                                    letterSpacing = (-0.2).sp,
-                                    style = ClotubeStudioTokens.TabularNumericStyle
+                                Icon(
+                                    imageVector = Icons.Rounded.KeyboardArrowUp,
+                                    contentDescription = if (episodesTrayExpanded) "Collapse Episode list" else "Expand Episode list",
+                                    tint = ClotubeStudioTokens.SoftIce,
+                                    modifier = Modifier
+                                        .size(16.dp)
+                                        .graphicsLayer {
+                                            transformOrigin = TransformOrigin.Center
+                                            rotationZ = episodesHandleChevronRotation
+                                        }
+                                )
+                            }
+                        }
+                    }
+
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .weight(episodesTrayWeight.coerceAtLeast(0.001f))
+                            .graphicsLayer {
+                                val collapsed = isSeriesChatOpen && !episodesTrayExpanded
+                                translationY = if (collapsed) 24.dp.toPx() else 0f
+                                alpha = if (collapsed) 0f else 1f
+                            }
+                            .clip(panelShape)
+                            .background(panelFillBrush)
+                            .background(panelSpecularWash)
+                            .border(1.dp, panelRimBrush, panelShape)
+                    ) {
+                        if (!isSeriesChatOpen || episodesTrayExpanded || episodesTrayWeight > 0.08f) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(if (isSeriesChatOpen) 10.dp else 16.dp)
+                        ) {
+                            if (!isSeriesChatOpen) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column {
+                                    Text(
+                                        text = "EPISODE LIST",
+                                        color = ClotubeStudioTokens.SoftIce,
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        letterSpacing = 1.5.sp
+                                    )
+                                    Spacer(modifier = Modifier.height(2.dp))
+                                    Text(
+                                        text = "${seasonEpisodes.size} episodes",
+                                        color = Color.White,
+                                        fontSize = 18.sp,
+                                        fontWeight = FontWeight.ExtraBold,
+                                        letterSpacing = (-0.2).sp,
+                                        style = ClotubeStudioTokens.TabularNumericStyle
                                 )
                             }
 
@@ -2303,6 +2425,7 @@ fun DesktopSeriesDetailScreen(
                                 .background(panelDividerBrush)
                         )
                         Spacer(modifier = Modifier.height(10.dp))
+                        }
 
                         // Direction-aware animated episode list when switching seasons
                         AnimatedContent(
@@ -2722,6 +2845,7 @@ fun DesktopSeriesDetailScreen(
                             }
                         }
 
+                        if (!isSeriesChatOpen) {
                         Spacer(modifier = Modifier.height(10.dp))
                         Box(
                             modifier = Modifier
@@ -2745,6 +2869,9 @@ fun DesktopSeriesDetailScreen(
                                 color = ClotubeStudioTokens.TextMuted,
                                 fontSize = 10.5.sp
                             )
+                        }
+                        }
+                        }
                         }
                     }
                 }
