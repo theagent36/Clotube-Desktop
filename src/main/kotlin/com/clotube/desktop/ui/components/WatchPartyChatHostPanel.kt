@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
@@ -39,13 +40,16 @@ import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.PersonOff
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Security
+import androidx.compose.material.icons.rounded.SwapHoriz
 import androidx.compose.material.icons.rounded.VolumeOff
 import androidx.compose.material.icons.rounded.VolumeUp
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
@@ -76,6 +80,8 @@ import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInParent
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -90,8 +96,11 @@ import com.clotube.desktop.ui.motion.LiquidGlassPill
 import com.clotube.desktop.ui.motion.LocalAmbientGlassConfig
 import com.clotube.desktop.ui.theme.ClotubeStudioTokens
 import kotlinx.coroutines.launch
+import java.awt.KeyEventDispatcher
+import java.awt.KeyboardFocusManager
 import java.awt.Toolkit
 import java.awt.datatransfer.StringSelection
+import java.awt.event.KeyEvent as AwtKeyEvent
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -370,6 +379,12 @@ fun WatchPartyChatHostPanel(
             WatchPartyChatManager.refreshSavedArchives()
         }
     }
+
+    val incomingOffer by WatchPartyChatManager.incomingTransferOffer.collectAsState()
+    IncomingTransferConsentModal(
+        offer = incomingOffer,
+        modifier = modifier.zIndex(52f)
+    )
 
     if (!visible) return
 
@@ -678,6 +693,8 @@ private fun ChatHostSetupTabContent(
     var selectedQuotaMb by remember(settings.chatMediaQuotaMb) { mutableIntStateOf(settings.chatMediaQuotaMb) }
     var keepHistory by remember(settings.chatKeepHistoryOnExit) { mutableStateOf(settings.chatKeepHistoryOnExit) }
     var keepMedia by remember(settings.chatKeepMediaOnExit) { mutableStateOf(settings.chatKeepMediaOnExit) }
+    var backupPassphrase by remember { mutableStateOf("") }
+    var rememberKeyWithDpapi by remember { mutableStateOf(WatchPartyChatManager.isDpapiAvailable) }
 
     PanelInputField(
         label = "ROOM TITLE",
@@ -839,6 +856,47 @@ private fun ChatHostSetupTabContent(
                 DesktopAppSettings.update { copy(chatKeepMediaOnExit = keepMedia) }
             }
         )
+
+        val unlockShape = remember { RoundedCornerShape(10.dp) }
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(unlockShape)
+                .background(ChatGlassPalette.NestedCardFill)
+                .border(1.dp, Color.White.copy(alpha = 0.10f * rimBoost), unlockShape)
+                .padding(10.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Text(
+                "ARCHIVE UNLOCK",
+                color = ClotubeStudioTokens.CinemaCobalt,
+                fontSize = 10.sp,
+                fontWeight = FontWeight.Bold,
+                letterSpacing = 0.8.sp
+            )
+            PanelInputField(
+                label = "BACKUP PASSPHRASE (OPTIONAL)",
+                value = backupPassphrase,
+                placeholder = "Optional — required to resume saved chat",
+                isPassword = true,
+                onValueChange = { backupPassphrase = it }
+            )
+            if (backupPassphrase.isBlank() && WatchPartyChatManager.isDpapiAvailable) {
+                PanelToggleRow(
+                    label = "Remember unlock key on this PC (Windows DPAPI)",
+                    subtitle = "Seals key to your Windows user profile outside chat-history/. Raw archive files stay encrypted. Turn OFF for strict passphrase/recovery-key-only zero-knowledge mode.",
+                    checked = rememberKeyWithDpapi,
+                    onToggle = { rememberKeyWithDpapi = !rememberKeyWithDpapi }
+                )
+            } else if (backupPassphrase.isBlank()) {
+                Text(
+                    "A copyable Recovery Key will be generated when the server starts — save it to resume this chat later.",
+                    color = ChatGlassPalette.StatusAmber,
+                    fontSize = 10.sp,
+                    lineHeight = 14.sp
+                )
+            }
+        }
     }
 
     if (WatchPartyChatManager.hostError.isNotBlank()) {
@@ -861,9 +919,13 @@ private fun ChatHostSetupTabContent(
                 heapCapMb = selectedHeapMb,
                 mediaQuotaMb = selectedQuotaMb,
                 keepHistoryOnExit = keepHistory,
-                keepMediaOnExit = keepMedia
+                keepMediaOnExit = keepMedia,
+                backupPassphrase = backupPassphrase,
+                rememberKeyWithDpapi = rememberKeyWithDpapi,
+                onStartResult = { ok ->
+                    if (ok) WatchPartyChatManager.openDrawer()
+                }
             )
-            WatchPartyChatManager.openDrawer()
         }
     )
 
@@ -882,6 +944,8 @@ private fun ChatSavedArchivesList(
     val archives = WatchPartyChatManager.savedArchives
     if (archives.isEmpty()) return
     val rimBoost = LocalAmbientGlassConfig.current.rimIntensity
+    var unlockingArchiveId by remember { mutableStateOf<String?>(null) }
+    var unlockSecretDraft by remember { mutableStateOf("") }
     HorizontalDivider(color = ChatGlassPalette.Divider)
     Text(
         "SAVED CHAT ARCHIVES",
@@ -892,89 +956,228 @@ private fun ChatSavedArchivesList(
     )
     archives.take(5).forEach { archive ->
         val shape = remember { RoundedCornerShape(10.dp) }
-        Row(
+        val isLegacy = archive.isLegacyUnrecoverable
+        val canAutoUnlock = !isLegacy && WatchPartyChatManager.canAutoUnlockArchive(archive)
+        val isPromptOpen = unlockingArchiveId == archive.roomArchiveId
+
+        Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .clip(shape)
-                .background(ChatGlassPalette.NestedCardFill)
+                .background(if (isLegacy) Color(0x18FBBF24) else ChatGlassPalette.NestedCardFill)
                 .border(
                     width = 1.dp,
-                    brush = Brush.linearGradient(
-                        listOf(
-                            Color.White.copy(alpha = 0.13f * rimBoost),
-                            Color.White.copy(alpha = 0.04f * rimBoost),
-                            ClotubeStudioTokens.SoftIce.copy(alpha = 0.08f * rimBoost)
+                    brush = if (isLegacy) {
+                        SolidColor(Color(0x44FBBF24))
+                    } else {
+                        Brush.linearGradient(
+                            listOf(
+                                Color.White.copy(alpha = 0.13f * rimBoost),
+                                Color.White.copy(alpha = 0.04f * rimBoost),
+                                ClotubeStudioTokens.SoftIce.copy(alpha = 0.08f * rimBoost)
+                            )
                         )
-                    ),
+                    },
                     shape = shape
                 )
                 .padding(horizontal = 10.dp, vertical = 7.dp),
-            verticalAlignment = Alignment.CenterVertically
+            verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
-            Icon(
-                Icons.Rounded.History,
-                contentDescription = null,
-                tint = ClotubeStudioTokens.CinemaCobalt,
-                modifier = Modifier.size(14.dp)
-            )
-            Spacer(modifier = Modifier.width(8.dp))
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    archive.roomTitle,
-                    color = Color.White,
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(
+                    if (isLegacy) Icons.Rounded.Lock else Icons.Rounded.History,
+                    contentDescription = null,
+                    tint = if (isLegacy) ChatGlassPalette.StatusAmber else ClotubeStudioTokens.CinemaCobalt,
+                    modifier = Modifier.size(14.dp)
                 )
-                Text(
-                    "${archive.totalMessages} msgs • ${formatChatBytes(archive.diskBytes)}",
-                    color = ClotubeStudioTokens.TextMuted,
-                    fontSize = 10.sp,
-                    style = ClotubeStudioTokens.TabularNumericStyle
-                )
-            }
-            ChatGlassButton(
-                label = "Resume",
-                variant = ChatButtonVariant.GLASS,
-                height = 26.dp,
-                cornerRadius = 7.dp,
-                horizontalPadding = 8.dp,
-                fontSizeSp = 10f,
-                leadingContent = {
-                    Icon(
-                        Icons.Rounded.PlayArrow,
-                        contentDescription = null,
-                        tint = ClotubeStudioTokens.SoftIce,
-                        modifier = Modifier.size(12.dp)
+                Spacer(modifier = Modifier.width(8.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        archive.roomTitle,
+                        color = Color.White,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
-                },
-                onClick = {
-                    WatchPartyChatManager.startHosting(
-                        roomTitle = archive.roomTitle,
-                        accountUsername = accountUsername,
-                        nickname = nickname,
-                        pin = hostPinDraft,
-                        requireApproval = requireApprovalDraft,
-                        heapCapMb = selectedHeapMb,
-                        mediaQuotaMb = selectedQuotaMb,
-                        keepHistoryOnExit = true,
-                        keepMediaOnExit = archive.keepMedia,
-                        resumeRoomArchiveId = archive.roomArchiveId
+                    Text(
+                        "${archive.totalMessages} msgs • ${formatChatBytes(archive.diskBytes)}" + when {
+                            isLegacy -> " • Legacy"
+                            canAutoUnlock -> " • Auto-unlock"
+                            archive.keyMode == "PASSPHRASE" -> " • Passphrase"
+                            else -> " • Recovery key"
+                        },
+                        color = if (isLegacy) ChatGlassPalette.StatusAmber else ClotubeStudioTokens.TextMuted,
+                        fontSize = 10.sp,
+                        style = ClotubeStudioTokens.TabularNumericStyle
                     )
-                    WatchPartyChatManager.openDrawer()
                 }
-            )
-            Spacer(modifier = Modifier.width(6.dp))
-            Icon(
-                imageVector = Icons.Rounded.Delete,
-                contentDescription = "Delete Archive",
-                tint = ChatGlassPalette.StatusRed,
-                modifier = Modifier
-                    .size(16.dp)
-                    .pointerHoverIcon(PointerIcon.Hand)
-                    .clickable { WatchPartyChatManager.deleteSavedArchive(archive.roomArchiveId) }
-            )
+                if (!isLegacy) {
+                    ChatGlassButton(
+                        label = "Resume",
+                        variant = ChatButtonVariant.GLASS,
+                        height = 26.dp,
+                        cornerRadius = 7.dp,
+                        horizontalPadding = 8.dp,
+                        fontSizeSp = 10f,
+                        leadingContent = {
+                            Icon(
+                                Icons.Rounded.PlayArrow,
+                                contentDescription = null,
+                                tint = ClotubeStudioTokens.SoftIce,
+                                modifier = Modifier.size(12.dp)
+                            )
+                        },
+                        onClick = {
+                            WatchPartyChatManager.clearResumeUnlockError()
+                            if (canAutoUnlock) {
+                                WatchPartyChatManager.startHosting(
+                                    roomTitle = archive.roomTitle,
+                                    accountUsername = accountUsername,
+                                    nickname = nickname,
+                                    pin = hostPinDraft,
+                                    requireApproval = requireApprovalDraft,
+                                    heapCapMb = selectedHeapMb,
+                                    mediaQuotaMb = selectedQuotaMb,
+                                    keepHistoryOnExit = true,
+                                    keepMediaOnExit = archive.keepMedia,
+                                    resumeRoomArchiveId = archive.roomArchiveId,
+                                    onStartResult = { ok ->
+                                        if (ok) WatchPartyChatManager.openDrawer()
+                                    }
+                                )
+                            } else {
+                                unlockingArchiveId = if (isPromptOpen) null else archive.roomArchiveId
+                                unlockSecretDraft = ""
+                            }
+                        }
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Icon(
+                        imageVector = Icons.Rounded.Delete,
+                        contentDescription = "Delete Archive",
+                        tint = ChatGlassPalette.StatusRed,
+                        modifier = Modifier
+                            .size(16.dp)
+                            .pointerHoverIcon(PointerIcon.Hand)
+                            .clickable {
+                                if (isPromptOpen) unlockingArchiveId = null
+                                WatchPartyChatManager.deleteSavedArchive(archive.roomArchiveId)
+                            }
+                    )
+                }
+            }
+
+            if (isLegacy) {
+                Text(
+                    "Legacy encrypted archive (original key was wiped on close — cannot be decrypted)",
+                    color = ChatGlassPalette.StatusAmber,
+                    fontSize = 10.sp,
+                    lineHeight = 13.sp
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+                    ChatGlassButton(
+                        label = "Start Fresh Room",
+                        variant = ChatButtonVariant.GLASS,
+                        height = 26.dp,
+                        cornerRadius = 7.dp,
+                        horizontalPadding = 8.dp,
+                        fontSizeSp = 10f,
+                        modifier = Modifier.weight(1f),
+                        onClick = {
+                            WatchPartyChatManager.startHosting(
+                                roomTitle = archive.roomTitle,
+                                accountUsername = accountUsername,
+                                nickname = nickname,
+                                pin = hostPinDraft,
+                                requireApproval = requireApprovalDraft,
+                                heapCapMb = selectedHeapMb,
+                                mediaQuotaMb = selectedQuotaMb,
+                                keepHistoryOnExit = DesktopAppSettings.state.chatKeepHistoryOnExit,
+                                keepMediaOnExit = DesktopAppSettings.state.chatKeepMediaOnExit,
+                                rememberKeyWithDpapi = WatchPartyChatManager.isDpapiAvailable,
+                                onStartResult = { ok ->
+                                    if (ok) WatchPartyChatManager.openDrawer()
+                                }
+                            )
+                        }
+                    )
+                    ChatGlassButton(
+                        label = "Delete Archive",
+                        variant = ChatButtonVariant.DESTRUCTIVE_SOFT,
+                        height = 26.dp,
+                        cornerRadius = 7.dp,
+                        horizontalPadding = 8.dp,
+                        fontSizeSp = 10f,
+                        modifier = Modifier.weight(1f),
+                        onClick = { WatchPartyChatManager.deleteSavedArchive(archive.roomArchiveId) }
+                    )
+                }
+            } else if (isPromptOpen) {
+                PanelInputField(
+                    label = "BACKUP PASSPHRASE / RECOVERY KEY",
+                    value = unlockSecretDraft,
+                    placeholder = "Enter passphrase or recovery key",
+                    isPassword = true,
+                    onValueChange = {
+                        unlockSecretDraft = it
+                        WatchPartyChatManager.clearResumeUnlockError()
+                    }
+                )
+                if (WatchPartyChatManager.resumeUnlockError.isNotBlank()) {
+                    Text(
+                        WatchPartyChatManager.resumeUnlockError,
+                        color = ChatGlassPalette.StatusRed,
+                        fontSize = 10.sp
+                    )
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+                    ChatGlassButton(
+                        label = "Unlock & Resume",
+                        variant = ChatButtonVariant.COBALT,
+                        height = 28.dp,
+                        cornerRadius = 7.dp,
+                        horizontalPadding = 10.dp,
+                        fontSizeSp = 10f,
+                        modifier = Modifier.weight(1f),
+                        onClick = {
+                            WatchPartyChatManager.startHosting(
+                                roomTitle = archive.roomTitle,
+                                accountUsername = accountUsername,
+                                nickname = nickname,
+                                pin = hostPinDraft,
+                                requireApproval = requireApprovalDraft,
+                                heapCapMb = selectedHeapMb,
+                                mediaQuotaMb = selectedQuotaMb,
+                                keepHistoryOnExit = true,
+                                keepMediaOnExit = archive.keepMedia,
+                                resumeRoomArchiveId = archive.roomArchiveId,
+                                resumeSecretInput = unlockSecretDraft,
+                                onStartResult = { ok ->
+                                    if (ok) {
+                                        unlockingArchiveId = null
+                                        unlockSecretDraft = ""
+                                        WatchPartyChatManager.openDrawer()
+                                    }
+                                }
+                            )
+                        }
+                    )
+                    ChatGlassButton(
+                        label = "Cancel",
+                        variant = ChatButtonVariant.GLASS,
+                        height = 28.dp,
+                        cornerRadius = 7.dp,
+                        horizontalPadding = 10.dp,
+                        fontSizeSp = 10f,
+                        onClick = {
+                            unlockingArchiveId = null
+                            unlockSecretDraft = ""
+                            WatchPartyChatManager.clearResumeUnlockError()
+                        }
+                    )
+                }
+            }
         }
     }
 }
@@ -1050,6 +1253,57 @@ private fun ChatActiveHostDashboard() {
                     }
                 }
             )
+        }
+    }
+
+    val recoveryKey = WatchPartyChatManager.lastGeneratedRecoveryKey
+    if (recoveryKey.isNotBlank()) {
+        var copiedRecovery by remember(recoveryKey) { mutableStateOf(false) }
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(cardShape)
+                .background(Color(0x18FBBF24))
+                .border(1.dp, Color(0x44FBBF24), cardShape)
+                .padding(11.dp),
+            verticalArrangement = Arrangement.spacedBy(5.dp)
+        ) {
+            Text(
+                "ARCHIVE RECOVERY KEY (SAVE TO RESUME WITHOUT DPAPI)",
+                color = ChatGlassPalette.StatusAmber,
+                fontSize = 9.5.sp,
+                fontWeight = FontWeight.Bold,
+                letterSpacing = 0.6.sp
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text(
+                    text = recoveryKey,
+                    color = Color.White,
+                    fontSize = 10.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    style = ClotubeStudioTokens.TabularNumericStyle,
+                    modifier = Modifier.weight(1f)
+                )
+                ChatGlassButton(
+                    label = if (copiedRecovery) "Copied" else "Copy",
+                    variant = ChatButtonVariant.GLASS,
+                    height = 24.dp,
+                    cornerRadius = 6.dp,
+                    horizontalPadding = 8.dp,
+                    fontSizeSp = 9.5f,
+                    onClick = {
+                        try {
+                            Toolkit.getDefaultToolkit().systemClipboard.setContents(StringSelection(recoveryKey), null)
+                            copiedRecovery = true
+                        } catch (_: Exception) {}
+                    }
+                )
+            }
         }
     }
 
@@ -1215,7 +1469,18 @@ private fun ChatPendingKnocksSection() {
 @Composable
 private fun ChatParticipantsAndAlertsSection() {
     val peers = WatchPartyChatManager.participants
+    val eligibleIds by WatchPartyChatManager.eligibleTransferPeerIds.collectAsState()
+    val transferState by WatchPartyChatManager.activeTransferState.collectAsState()
+    val transferBusy by WatchPartyChatManager.isTransferInProgress.collectAsState()
     val rimBoost = LocalAmbientGlassConfig.current.rimIntensity
+    var confirmingPeerId by remember { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(transferBusy) {
+        if (transferBusy) confirmingPeerId = null
+    }
+
+    ChatTransferStatusBanner(transferState = transferState, isBusy = transferBusy)
+
     Text(
         "PARTICIPANTS (${peers.size})",
         color = ClotubeStudioTokens.TextMuted,
@@ -1225,53 +1490,81 @@ private fun ChatParticipantsAndAlertsSection() {
     )
     peers.forEach { p ->
         val rowShape = remember { RoundedCornerShape(10.dp) }
-        Row(
+        val isEligible = !p.isHost && p.peerId != WatchPartyChatManager.myPeerId && p.peerId in eligibleIds
+        val isConfirming = confirmingPeerId == p.peerId
+        Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .clip(rowShape)
                 .background(ChatGlassPalette.NestedCardFill)
                 .border(1.dp, Color.White.copy(alpha = 0.08f * rimBoost), rowShape)
                 .padding(horizontal = 10.dp, vertical = 7.dp),
-            verticalAlignment = Alignment.CenterVertically
+            verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
-            Column(modifier = Modifier.weight(1f)) {
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                    Text(p.displayName, color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
-                    if (p.isHost) {
-                        Text("HOST", color = ClotubeStudioTokens.CinemaCobalt, fontSize = 9.sp, fontWeight = FontWeight.Bold)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                        Text(p.displayName, color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                        if (p.isHost) {
+                            Text("HOST", color = ClotubeStudioTokens.CinemaCobalt, fontSize = 9.sp, fontWeight = FontWeight.Bold)
+                        }
+                        if (p.isMuted) {
+                            Text("MUTED", color = ChatGlassPalette.StatusAmber, fontSize = 9.sp, fontWeight = FontWeight.Bold)
+                        }
                     }
-                    if (p.isMuted) {
-                        Text("MUTED", color = ChatGlassPalette.StatusAmber, fontSize = 9.sp, fontWeight = FontWeight.Bold)
-                    }
+                    Text("${p.accountUsername} • ${p.remoteIp}", color = ClotubeStudioTokens.TextMuted, fontSize = 10.sp)
                 }
-                Text("${p.accountUsername} • ${p.remoteIp}", color = ClotubeStudioTokens.TextMuted, fontSize = 10.sp)
+                if (isEligible && !transferBusy) {
+                    ChatTransferHostPillButton(
+                        active = isConfirming,
+                        onClick = { confirmingPeerId = if (isConfirming) null else p.peerId }
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                }
+                if (!p.isHost) {
+                    Icon(
+                        imageVector = if (p.isMuted) Icons.Rounded.VolumeUp else Icons.Rounded.VolumeOff,
+                        contentDescription = "Mute/Unmute",
+                        tint = if (p.isMuted) ChatGlassPalette.StatusAmber else ClotubeStudioTokens.TextSecondary,
+                        modifier = Modifier.size(16.dp).pointerHoverIcon(PointerIcon.Hand).clickable {
+                            WatchPartyChatManager.toggleMutePeer(p.peerId, p.isMuted)
+                        }
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Icon(
+                        imageVector = Icons.Rounded.PersonOff,
+                        contentDescription = "Kick",
+                        tint = ChatGlassPalette.StatusRed,
+                        modifier = Modifier.size(16.dp).pointerHoverIcon(PointerIcon.Hand).clickable {
+                            WatchPartyChatManager.kickPeer(p.peerId)
+                        }
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Icon(
+                        imageVector = Icons.Rounded.Block,
+                        contentDescription = "Ban IP",
+                        tint = ChatGlassPalette.StatusRed,
+                        modifier = Modifier.size(15.dp).pointerHoverIcon(PointerIcon.Hand).clickable {
+                            WatchPartyChatManager.banIp(p.remoteIp)
+                        }
+                    )
+                }
             }
-            if (!p.isHost) {
-                Icon(
-                    imageVector = if (p.isMuted) Icons.Rounded.VolumeUp else Icons.Rounded.VolumeOff,
-                    contentDescription = "Mute/Unmute",
-                    tint = if (p.isMuted) ChatGlassPalette.StatusAmber else ClotubeStudioTokens.TextSecondary,
-                    modifier = Modifier.size(16.dp).pointerHoverIcon(PointerIcon.Hand).clickable {
-                        WatchPartyChatManager.toggleMutePeer(p.peerId, p.isMuted)
-                    }
-                )
-                Spacer(modifier = Modifier.width(8.dp))
-                Icon(
-                    imageVector = Icons.Rounded.PersonOff,
-                    contentDescription = "Kick",
-                    tint = ChatGlassPalette.StatusRed,
-                    modifier = Modifier.size(16.dp).pointerHoverIcon(PointerIcon.Hand).clickable {
-                        WatchPartyChatManager.kickPeer(p.peerId)
-                    }
-                )
-                Spacer(modifier = Modifier.width(8.dp))
-                Icon(
-                    imageVector = Icons.Rounded.Block,
-                    contentDescription = "Ban IP",
-                    tint = ChatGlassPalette.StatusRed,
-                    modifier = Modifier.size(15.dp).pointerHoverIcon(PointerIcon.Hand).clickable {
-                        WatchPartyChatManager.banIp(p.remoteIp)
-                    }
+            if (isConfirming && isEligible && !transferBusy) {
+                ChatTransferConfirmRow(
+                    targetDisplayName = p.displayName.ifBlank { "Member" },
+                    onTransferStay = {
+                        confirmingPeerId = null
+                        WatchPartyChatManager.initiateHostTransfer(p.peerId, leaveAfterTransfer = false)
+                    },
+                    onTransferAndLeave = {
+                        confirmingPeerId = null
+                        WatchPartyChatManager.initiateHostTransfer(p.peerId, leaveAfterTransfer = true)
+                    },
+                    onCancel = { confirmingPeerId = null }
                 )
             }
         }
@@ -1360,6 +1653,7 @@ private fun PanelInputField(
     label: String,
     value: String,
     placeholder: String,
+    isPassword: Boolean = false,
     onValueChange: (String) -> Unit
 ) {
     val rimBoost = LocalAmbientGlassConfig.current.rimIntensity
@@ -1401,6 +1695,7 @@ private fun PanelInputField(
                 value = value,
                 onValueChange = onValueChange,
                 singleLine = true,
+                visualTransformation = if (isPassword) PasswordVisualTransformation() else VisualTransformation.None,
                 textStyle = TextStyle(
                     color = Color.White,
                     fontSize = 11.sp,
@@ -1594,6 +1889,572 @@ private fun PanelToggleRow(label: String, subtitle: String, checked: Boolean, on
                     .clip(CircleShape)
                     .background(Brush.verticalGradient(listOf(Color.White, Color(0xFFE8EEF8))))
             )
+        }
+    }
+}
+
+@Composable
+private fun ChatTransferHostPillButton(
+    active: Boolean,
+    onClick: () -> Unit
+) {
+    val rimBoost = LocalAmbientGlassConfig.current.rimIntensity
+    val interaction = remember { MutableInteractionSource() }
+    val hovered by interaction.collectIsHoveredAsState()
+    val shape = remember { RoundedCornerShape(999.dp) }
+    val bg = when {
+        active -> ClotubeStudioTokens.CinemaCobalt.copy(alpha = 0.24f)
+        hovered -> Color.White.copy(alpha = 0.14f)
+        else -> Color.White.copy(alpha = 0.08f)
+    }
+    val rim = when {
+        active -> ClotubeStudioTokens.CinemaCobalt.copy(alpha = (0.55f * rimBoost).coerceIn(0f, 1f))
+        hovered -> ClotubeStudioTokens.SoftIce.copy(alpha = (0.34f * rimBoost).coerceIn(0f, 1f))
+        else -> Color.White.copy(alpha = (0.14f * rimBoost).coerceIn(0f, 1f))
+    }
+    Row(
+        modifier = Modifier
+            .clip(shape)
+            .background(bg)
+            .border(0.75.dp, rim, shape)
+            .pointerHoverIcon(PointerIcon.Hand)
+            .clickable(interactionSource = interaction, indication = null, onClick = onClick)
+            .padding(horizontal = 8.dp, vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(4.dp)
+    ) {
+        Icon(
+            imageVector = Icons.Rounded.SwapHoriz,
+            contentDescription = "Transfer Host",
+            tint = if (active) Color(0xFFBFDBFE) else ClotubeStudioTokens.SoftIce,
+            modifier = Modifier.size(12.dp)
+        )
+        Text(
+            text = "Transfer Host",
+            color = if (active) Color.White else ClotubeStudioTokens.SoftIce,
+            fontSize = 9.5.sp,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1
+        )
+    }
+}
+
+@Composable
+private fun ChatTransferConfirmRow(
+    targetDisplayName: String,
+    onTransferStay: () -> Unit,
+    onTransferAndLeave: () -> Unit,
+    onCancel: () -> Unit
+) {
+    val shape = remember { RoundedCornerShape(8.dp) }
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(shape)
+            .background(ChatGlassPalette.TrackFill)
+            .border(0.75.dp, Color.White.copy(alpha = 0.12f), shape)
+            .padding(horizontal = 9.dp, vertical = 7.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        Text(
+            text = "Hand off chat server to $targetDisplayName?",
+            color = ClotubeStudioTokens.SoftIce,
+            fontSize = 10.sp,
+            fontWeight = FontWeight.Medium,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            ChatGlassButton(
+                label = "Transfer",
+                onClick = onTransferStay,
+                variant = ChatButtonVariant.COBALT,
+                height = 30.dp,
+                fontSizeSp = 10f,
+                modifier = Modifier.weight(1f)
+            )
+            ChatGlassButton(
+                label = "Transfer & Leave",
+                onClick = onTransferAndLeave,
+                variant = ChatButtonVariant.DESTRUCTIVE_SOFT,
+                height = 30.dp,
+                fontSizeSp = 10f,
+                modifier = Modifier.weight(1.25f)
+            )
+            ChatGlassButton(
+                label = "Cancel",
+                onClick = onCancel,
+                height = 30.dp,
+                fontSizeSp = 10f
+            )
+        }
+    }
+}
+
+@Composable
+private fun ChatTransferStatusBanner(
+    transferState: WatchPartyChatManager.ActiveTransferState,
+    isBusy: Boolean
+) {
+    if (transferState.phase == WatchPartyChatManager.TransferPhase.IDLE) return
+    val rimBoost = LocalAmbientGlassConfig.current.rimIntensity
+    val isFailed = transferState.phase == WatchPartyChatManager.TransferPhase.FAILED
+    val isDone = transferState.phase == WatchPartyChatManager.TransferPhase.COMPLETED
+    val isCancellable = transferState.phase == WatchPartyChatManager.TransferPhase.OFFERING ||
+        transferState.phase == WatchPartyChatManager.TransferPhase.SYNCING ||
+        transferState.phase == WatchPartyChatManager.TransferPhase.PROBING
+
+    val targetLabel = transferState.targetDisplayName.ifBlank { "Member" }
+    val statusText = when (transferState.phase) {
+        WatchPartyChatManager.TransferPhase.OFFERING -> "Waiting for $targetLabel..."
+        WatchPartyChatManager.TransferPhase.SYNCING -> "Syncing history & media..."
+        WatchPartyChatManager.TransferPhase.PROBING -> "Checking reachability..."
+        WatchPartyChatManager.TransferPhase.COMMITTING -> "Switching host..."
+        WatchPartyChatManager.TransferPhase.COMPLETED -> transferState.progressLabel.ifBlank { "Chat host transferred to $targetLabel" }
+        WatchPartyChatManager.TransferPhase.FAILED -> {
+            val detail = transferState.errorMessage?.takeIf { it.isNotBlank() }
+            if (WatchPartyChatManager.isHosting) {
+                detail?.let { "$it — you are still hosting." } ?: "Transfer cancelled — you are still hosting."
+            } else {
+                detail ?: "Transfer cancelled."
+            }
+        }
+        WatchPartyChatManager.TransferPhase.IDLE -> ""
+    }
+
+    val accent = when {
+        isFailed -> ChatGlassPalette.StatusAmber
+        isDone -> ChatGlassPalette.StatusGreen
+        else -> ClotubeStudioTokens.CinemaCobalt
+    }
+    val shape = remember { RoundedCornerShape(10.dp) }
+    val targetProgress = when {
+        transferState.totalBytes > 0L && transferState.bytesTransferred > 0L ->
+            (transferState.bytesTransferred.toFloat() / transferState.totalBytes.toFloat()).coerceIn(0.08f, 1f)
+        transferState.phase == WatchPartyChatManager.TransferPhase.OFFERING -> 0.20f
+        transferState.phase == WatchPartyChatManager.TransferPhase.SYNCING -> 0.50f
+        transferState.phase == WatchPartyChatManager.TransferPhase.PROBING -> 0.78f
+        transferState.phase == WatchPartyChatManager.TransferPhase.COMMITTING -> 0.94f
+        isDone -> 1f
+        else -> 0f
+    }
+    val animProgress = remember { Animatable(targetProgress) }
+    LaunchedEffect(targetProgress) {
+        animProgress.animateTo(targetProgress, tween(durationMillis = 260, easing = FluidMotionKit.CinemaDecel))
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(shape)
+            .background(accent.copy(alpha = 0.13f))
+            .border(0.75.dp, accent.copy(alpha = (0.36f * rimBoost).coerceIn(0f, 1f)), shape)
+            .padding(horizontal = 10.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(5.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.SwapHoriz,
+                contentDescription = null,
+                tint = accent,
+                modifier = Modifier.size(14.dp)
+            )
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = statusText,
+                    color = if (isFailed) Color(0xFFFDE68A) else Color.White,
+                    fontSize = 10.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+                if (!isFailed && transferState.totalBytes > 0L) {
+                    Text(
+                        text = "${formatChatBytes(transferState.bytesTransferred)} / ${formatChatBytes(transferState.totalBytes)}",
+                        color = ClotubeStudioTokens.TextSecondary,
+                        fontSize = 9.5.sp,
+                        style = ClotubeStudioTokens.TabularNumericStyle
+                    )
+                }
+            }
+            if (isCancellable && isBusy && WatchPartyChatManager.isHosting) {
+                ChatGlassButton(
+                    label = "Cancel",
+                    onClick = { WatchPartyChatManager.cancelOutgoingTransfer("Transfer cancelled") }
+                )
+            }
+        }
+        if (!isFailed && !isDone) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(3.dp)
+                    .clip(RoundedCornerShape(2.dp))
+                    .background(Color.White.copy(alpha = 0.10f))
+            ) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth(animProgress.value.coerceIn(0f, 1f))
+                        .height(3.dp)
+                        .clip(RoundedCornerShape(2.dp))
+                        .background(accent)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun IncomingTransferConsentModal(
+    offer: WatchPartyChatManager.IncomingTransferOfferState?,
+    modifier: Modifier = Modifier
+) {
+    var retainedOffer by remember { mutableStateOf<WatchPartyChatManager.IncomingTransferOfferState?>(null) }
+    val alphaAnim = remember { Animatable(0f) }
+    val scaleAnim = remember { Animatable(0.95f) }
+
+    LaunchedEffect(offer) {
+        if (offer != null) {
+            retainedOffer = offer
+            launch { alphaAnim.animateTo(1f, tween(210, easing = FluidMotionKit.CinemaDecel)) }
+            launch { scaleAnim.animateTo(1f, FluidMotionKit.SilkSpring) }
+        } else if (retainedOffer != null) {
+            launch { alphaAnim.animateTo(0f, tween(160, easing = FastOutLinearInEasing)) }
+            scaleAnim.animateTo(0.96f, tween(160, easing = FastOutLinearInEasing))
+            retainedOffer = null
+        }
+    }
+
+    val activeOffer = offer ?: retainedOffer ?: return
+    val isVisible = offer != null
+
+    DisposableEffect(isVisible, activeOffer.offerId) {
+        if (!isVisible) return@DisposableEffect onDispose {}
+        val manager = KeyboardFocusManager.getCurrentKeyboardFocusManager()
+        val dispatcher = KeyEventDispatcher { evt ->
+            if (evt.id == AwtKeyEvent.KEY_PRESSED && evt.keyCode == AwtKeyEvent.VK_ESCAPE) {
+                WatchPartyChatManager.declineIncomingTransfer("declined_by_user")
+                true
+            } else {
+                false
+            }
+        }
+        manager.addKeyEventDispatcher(dispatcher)
+        onDispose { manager.removeKeyEventDispatcher(dispatcher) }
+    }
+
+    val rimBoost = LocalAmbientGlassConfig.current.rimIntensity
+    val glassAlpha = LocalAmbientGlassConfig.current.glassAlpha
+    val modalShape = remember { RoundedCornerShape(18.dp) }
+    var selectedAddress by remember(activeOffer.offerId) {
+        mutableStateOf(activeOffer.selectableInterfaces.firstOrNull()?.address.orEmpty())
+    }
+    val hasValidAdapter = selectedAddress.isNotBlank() &&
+        activeOffer.selectableInterfaces.any { it.address == selectedAddress }
+
+    Box(
+        modifier = modifier
+            .fillMaxSize()
+            .graphicsLayer { alpha = alphaAnim.value }
+            .clickable(enabled = isVisible) { WatchPartyChatManager.declineIncomingTransfer("dismissed") },
+        contentAlignment = Alignment.Center
+    ) {
+        Box(
+            modifier = Modifier
+                .width(440.dp)
+                .graphicsLayer {
+                    scaleX = scaleAnim.value
+                    scaleY = scaleAnim.value
+                }
+                .shadow(28.dp, modalShape, ambientColor = Color.Black.copy(alpha = 0.65f), spotColor = Color.Black.copy(alpha = 0.65f))
+                .clip(modalShape)
+                .background(
+                    Brush.verticalGradient(
+                        listOf(
+                            Color(0xFF161C2B).copy(alpha = (0.94f * glassAlpha).coerceIn(0.80f, 0.98f)),
+                            Color(0xFF0D111C).copy(alpha = (0.96f * glassAlpha).coerceIn(0.84f, 0.99f))
+                        )
+                    )
+                )
+                .border(
+                    width = 1.dp,
+                    brush = Brush.linearGradient(
+                        listOf(
+                            Color.White.copy(alpha = (0.34f * rimBoost).coerceIn(0f, 0.65f)),
+                            Color.White.copy(alpha = (0.14f * rimBoost).coerceIn(0f, 0.40f)),
+                            ClotubeStudioTokens.SoftIce.copy(alpha = (0.24f * rimBoost).coerceIn(0f, 0.50f))
+                        )
+                    ),
+                    shape = modalShape
+                )
+                .clickable(enabled = false) {}
+                .padding(20.dp)
+        ) {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(34.dp)
+                            .clip(CircleShape)
+                            .background(ClotubeStudioTokens.CinemaCobalt.copy(alpha = 0.18f))
+                            .border(0.75.dp, ClotubeStudioTokens.SoftIce.copy(alpha = (0.35f * rimBoost).coerceIn(0f, 0.8f)), CircleShape),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.SwapHoriz,
+                            contentDescription = null,
+                            tint = Color(0xFFBFDBFE),
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Accept Chat Host Role?",
+                            color = Color.White,
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Text(
+                            text = "${activeOffer.fromDisplayName} wants to transfer the chat server to your PC.",
+                            color = ClotubeStudioTokens.TextSecondary,
+                            fontSize = 11.sp,
+                            lineHeight = 15.sp
+                        )
+                    }
+                }
+
+                // Size & quota readout card (tabular numerals)
+                val cardShape = remember { RoundedCornerShape(12.dp) }
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(cardShape)
+                        .background(ChatGlassPalette.NestedCardFill)
+                        .border(0.75.dp, Color.White.copy(alpha = (0.09f * rimBoost).coerceIn(0f, 0.35f)), cardShape)
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    TransferReadoutRow(
+                        label = "Chat Data Size",
+                        value = "${activeOffer.messageCount} msgs • ${formatChatBytes(activeOffer.chatDataBytes)}"
+                    )
+                    TransferReadoutRow(
+                        label = "Media Size",
+                        value = "${activeOffer.mediaCount} files • ${formatChatBytes(activeOffer.mediaBytes)}"
+                    )
+                    HorizontalDivider(color = ChatGlassPalette.Divider)
+                    TransferReadoutRow(
+                        label = "Your Heap Cap",
+                        value = "${activeOffer.localHeapCapMb} MB"
+                    )
+                    TransferReadoutRow(
+                        label = "Your Media Quota",
+                        value = "${activeOffer.localMediaQuotaMb} MB"
+                    )
+                }
+
+                if (activeOffer.willDropMediaForQuota && activeOffer.droppedMediaBytes > 0L) {
+                    val warnShape = remember { RoundedCornerShape(10.dp) }
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(warnShape)
+                            .background(ChatGlassPalette.StatusAmber.copy(alpha = 0.14f))
+                            .border(0.75.dp, ChatGlassPalette.StatusAmber.copy(alpha = 0.42f), warnShape)
+                            .padding(horizontal = 10.dp, vertical = 7.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(7.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Security,
+                            contentDescription = null,
+                            tint = ChatGlassPalette.StatusAmber,
+                            modifier = Modifier.size(13.dp)
+                        )
+                        Text(
+                            text = "Oldest media (~${formatChatBytes(activeOffer.droppedMediaBytes)}) will be skipped by LRU to fit your ${activeOffer.localMediaQuotaMb} MB quota.",
+                            color = Color(0xFFFDE68A),
+                            fontSize = 10.sp,
+                            lineHeight = 13.5.sp,
+                            style = ClotubeStudioTokens.TabularNumericStyle,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                }
+
+                IncomingTransferAdapterPicker(
+                    interfaces = activeOffer.selectableInterfaces,
+                    selectedAddress = selectedAddress,
+                    onSelect = { selectedAddress = it }
+                )
+
+                Text(
+                    text = "Movie playback & sync stay uninterrupted.",
+                    color = ClotubeStudioTokens.TextMuted,
+                    fontSize = 10.5.sp
+                )
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    ChatGlassButton(
+                        label = "Decline",
+                        onClick = { WatchPartyChatManager.declineIncomingTransfer("declined_by_user") },
+                        variant = ChatButtonVariant.DESTRUCTIVE_SOFT,
+                        modifier = Modifier.weight(1f)
+                    )
+                    ChatGlassButton(
+                        label = "Accept & Host",
+                        onClick = {
+                            if (hasValidAdapter) {
+                                WatchPartyChatManager.acceptIncomingTransfer(selectedAddress)
+                            }
+                        },
+                        variant = ChatButtonVariant.STUDIO_WHITE,
+                        modifier = Modifier
+                            .weight(1.25f)
+                            .graphicsLayer { alpha = if (hasValidAdapter) 1f else 0.45f }
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun TransferReadoutRow(label: String, value: String) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(label, color = ClotubeStudioTokens.TextMuted, fontSize = 10.5.sp)
+        Text(
+            value,
+            color = Color.White,
+            fontSize = 10.5.sp,
+            fontWeight = FontWeight.SemiBold,
+            style = ClotubeStudioTokens.TabularNumericStyle
+        )
+    }
+}
+
+@Composable
+private fun IncomingTransferAdapterPicker(
+    interfaces: List<com.clotube.desktop.media.LanShareServer.LanInterface>,
+    selectedAddress: String,
+    onSelect: (String) -> Unit
+) {
+    val rimBoost = LocalAmbientGlassConfig.current.rimIntensity
+    Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+        Text(
+            "BIND ADAPTER (PRIVATE LAN / TAILSCALE)",
+            color = ClotubeStudioTokens.TextMuted,
+            fontSize = 9.5.sp,
+            fontWeight = FontWeight.Bold,
+            letterSpacing = 0.7.sp
+        )
+        if (interfaces.isEmpty()) {
+            Text(
+                "No private LAN or Tailscale adapter detected — connect Wi-Fi, Ethernet, or Tailscale to host.",
+                color = ChatGlassPalette.StatusAmber,
+                fontSize = 10.5.sp,
+                lineHeight = 14.sp
+            )
+        } else {
+            val adapterBounds = remember { ChatSlidingBounds() }
+            val selectedIdx = interfaces.indexOfFirst { it.address == selectedAddress }
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .chatSlidingActiveGlass(
+                        bounds = adapterBounds,
+                        selectedIndex = selectedIdx,
+                        cornerRadius = 10.dp,
+                        activeFillTop = ClotubeStudioTokens.CinemaCobalt.copy(alpha = 0.22f),
+                        activeFillBottom = ClotubeStudioTokens.CinemaCobalt.copy(alpha = 0.12f),
+                        activeRimTop = ClotubeStudioTokens.SoftIce.copy(alpha = (0.55f * rimBoost).coerceIn(0f, 1f)),
+                        activeRimMid = ClotubeStudioTokens.CinemaCobalt.copy(alpha = (0.35f * rimBoost).coerceIn(0f, 1f)),
+                        activeRimBottom = ClotubeStudioTokens.SoftIce.copy(alpha = (0.38f * rimBoost).coerceIn(0f, 1f))
+                    ),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                interfaces.forEachIndexed { idx, nic ->
+                    val selected = idx == selectedIdx
+                    val interaction = remember { MutableInteractionSource() }
+                    val hovered by interaction.collectIsHoveredAsState()
+                    val rowShape = remember { RoundedCornerShape(10.dp) }
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .onGloballyPositioned { coords ->
+                                val pos = coords.positionInParent()
+                                val sz = coords.size
+                                adapterBounds.rects[idx] = Rect(pos.x, pos.y, pos.x + sz.width, pos.y + sz.height)
+                            }
+                            .clip(rowShape)
+                            .background(
+                                when {
+                                    selected -> Color.Transparent
+                                    hovered -> Color.White.copy(alpha = 0.08f)
+                                    else -> ChatGlassPalette.NestedCardFill
+                                }
+                            )
+                            .border(
+                                width = 1.dp,
+                                color = when {
+                                    selected -> Color.Transparent
+                                    hovered -> Color.White.copy(alpha = 0.18f * rimBoost)
+                                    else -> Color.White.copy(alpha = 0.08f * rimBoost)
+                                },
+                                shape = rowShape
+                            )
+                            .pointerHoverIcon(PointerIcon.Hand)
+                            .clickable(interactionSource = interaction, indication = null) { onSelect(nic.address) }
+                            .padding(horizontal = 11.dp, vertical = 7.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            nic.kind.name,
+                            color = if (selected) ClotubeStudioTokens.SoftIce else ClotubeStudioTokens.TextSecondary,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            nic.address,
+                            color = Color.White,
+                            fontSize = 11.sp,
+                            style = ClotubeStudioTokens.TabularNumericStyle,
+                            modifier = Modifier.weight(1f)
+                        )
+                        if (selected) {
+                            Icon(
+                                Icons.Rounded.Check,
+                                contentDescription = null,
+                                tint = ClotubeStudioTokens.CinemaCobalt,
+                                modifier = Modifier.size(14.dp)
+                            )
+                        }
+                    }
+                }
+            }
         }
     }
 }

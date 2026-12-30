@@ -646,4 +646,721 @@ class WatchPartyChatSecurityTest {
             store.storeEncryptedBlob(ByteArrayInputStream(hugeEnc))
         }
     }
+
+    @Test
+    fun e2eeMentionsStayEncryptedAndOutOfDiskSegments() {
+        val token = WatchPartyChatCrypto.generateRandomToken(24)
+        val roomKey = WatchPartyChatCrypto.generateRoomContentKey()
+        val historyRoot = File(tempDir, "e2ee-mention-history")
+        val tempChatRoot = File(tempDir, "e2ee-mention-temp/watchparty-chat")
+
+        // Boundary checks: ignore emails and partial prefix collisions; longest name wins.
+        val bobPeerId = "peer_secret_bob_777"
+        val alexPeerId = "peer_alex_111"
+        val alexSmithPeerId = "peer_alex_smith_222"
+        val sampleParticipants = listOf(
+            ChatParticipant(peerId = alexPeerId, displayName = "Alex"),
+            ChatParticipant(peerId = alexSmithPeerId, displayName = "Alex Smith"),
+            ChatParticipant(peerId = bobPeerId, displayName = "Bob")
+        )
+        assertNull(ChatMentionHelper.findAutocompleteQuery("contact name@example.com", 24))
+        assertFalse(ChatMentionHelper.containsToken("hi @Alex", "Al"))
+        val resolvedLongest = ChatMentionHelper.resolveOutgoingMentions(
+            text = "hi @Alex Smith and @Bob email name@example.com",
+            participants = sampleParticipants
+        )
+        assertEquals(listOf(alexSmithPeerId, bobPeerId), resolvedLongest.mentionedPeerIds)
+        assertFalse(resolvedLongest.mentionEveryone)
+
+        // Legacy JSON compatibility: missing mention fields default cleanly.
+        val legacyRec = Gson().fromJson("""{"msgId":"old1","text":"legacy"}""", ChatMessageRecord::class.java)
+        assertTrue(legacyRec.mentionedPeerIds.isEmpty())
+        assertFalse(legacyRec.mentionEveryone)
+
+        val handle = ChatServerLauncher.launch(
+            config = ChatServerStartConfig(
+                bindAddress = "127.0.0.1",
+                port = 0,
+                sessionToken = token,
+                roomTitle = "E2EE Mentions Test",
+                hostAccountUsername = "host@example.com",
+                hostDisplayName = "Host",
+                requireApproval = false,
+                heapCapMb = 256,
+                mediaQuotaMb = 50,
+                keepHistoryOnExit = true,
+                keepMediaOnExit = false,
+                tempRootDir = tempChatRoot.absolutePath,
+                historyRootDir = historyRoot.absolutePath,
+                hostBootstrapSecret = WatchPartyChatCrypto.generateRandomToken(16)
+            ),
+            onEvent = {},
+            preferInProcessForTests = true
+        )
+
+        val connectedLatch = CountDownLatch(1)
+        val msgLatch = CountDownLatch(1)
+        var receivedMsg: ChatMessageRecord? = null
+
+        val client = WatchPartyChatClient(
+            host = "127.0.0.1",
+            port = handle.port,
+            token = token,
+            pin = "",
+            accountUsername = "alice@example.com",
+            displayName = "Alice",
+            roomContentKey = roomKey,
+            listener = object : WatchPartyChatClient.Listener {
+                override fun onConnecting() {}
+                override fun onKnocking(knockId: String, roomTitle: String) {}
+                override fun onConnected(authOk: ChatEnvelope) { connectedLatch.countDown() }
+                override fun onReconnecting(attempt: Int) {}
+                override fun onMessageAdded(msg: ChatMessageRecord) {
+                    receivedMsg = msg
+                    msgLatch.countDown()
+                }
+                override fun onMessageEdited(op: ChatMessageRecord) {}
+                override fun onMessageDeleted(op: ChatMessageRecord) {}
+                override fun onReactionToggled(op: ChatMessageRecord) {}
+                override fun onPinUpdated(op: ChatMessageRecord, pinnedIds: List<String>) {}
+                override fun onSystemEvent(msg: ChatMessageRecord) {}
+                override fun onParticipantsUpdated(participants: List<ChatParticipant>) {}
+                override fun onTypingChanged(peerId: String, displayName: String, isTyping: Boolean) {}
+                override fun onHistoryPageReceived(messages: List<ChatMessageRecord>, hasMore: Boolean, oldestSeq: Long) {}
+                override fun onError(message: String) {}
+                override fun onDisconnected(reason: String, wasKickedOrRejected: Boolean) {}
+            }
+        )
+
+        try {
+            client.start()
+            assertTrue(connectedLatch.await(5L, TimeUnit.SECONDS))
+
+            client.sendMessage(
+                text = "hey @everyone check with @Bob",
+                mentionedPeerIds = listOf(bobPeerId),
+                mentionEveryone = true
+            )
+            assertTrue(msgLatch.await(5L, TimeUnit.SECONDS))
+
+            val dec = receivedMsg
+            assertNotNull(dec)
+            assertEquals(listOf(bobPeerId), dec.mentionedPeerIds)
+            assertTrue(dec.mentionEveryone)
+            assertTrue(ChatMentionHelper.isMessageTaggedForMe(dec, bobPeerId, "Bob"))
+
+            client.close()
+            val shut = handle.shutdownAndAwait("e2ee_mention_test_done")
+            assertNotNull(shut?.savedArchiveId)
+
+            val archiveDir = File(historyRoot, shut!!.savedArchiveId!!)
+            var sawSegmentFile = false
+            archiveDir.walkTopDown().filter { it.isFile && it.name.endsWith(".jsonl") }.forEach { f ->
+                sawSegmentFile = true
+                val raw = f.readText(Charsets.UTF_8)
+                assertFalse(raw.contains(bobPeerId), "Mentioned peerId leaked in ${f.name}")
+                assertFalse(raw.contains("\"mentionEveryone\":true"), "mentionEveryone=true leaked in ${f.name}")
+                assertFalse(raw.contains("hey @everyone"), "Mention plaintext leaked in ${f.name}")
+                for (line in f.readLines(Charsets.UTF_8)) {
+                    if (line.isBlank()) continue
+                    val diskRec = Gson().fromJson(line, ChatMessageRecord::class.java)
+                    assertTrue(diskRec.mentionedPeerIds.isEmpty(), "Disk record exposed mentionedPeerIds in ${f.name}")
+                    assertFalse(diskRec.mentionEveryone, "Disk record exposed mentionEveryone in ${f.name}")
+                }
+            }
+            assertTrue(sawSegmentFile, "Expected flushed .jsonl segment in archive")
+        } finally {
+            WatchPartyChatCrypto.zeroize(roomKey)
+            client.close()
+            handle.shutdownAndAwait("cleanup")
+        }
+    }
+
+    @Test
+    fun senderOnlyEncryptedEditUsesFreshIvAndBlocksHostOverride() {
+        val token = WatchPartyChatCrypto.generateRandomToken(24)
+        val bootstrapSecret = WatchPartyChatCrypto.generateRandomToken(16)
+        val roomKey = WatchPartyChatCrypto.generateRoomContentKey()
+        val historyRoot = File(tempDir, "e2ee-edit-history")
+        val tempChatRoot = File(tempDir, "e2ee-edit-temp/watchparty-chat")
+
+        val handle = ChatServerLauncher.launch(
+            config = ChatServerStartConfig(
+                bindAddress = "127.0.0.1",
+                port = 0,
+                sessionToken = token,
+                roomTitle = "E2EE Edit Auth Test",
+                hostAccountUsername = "host_edit@example.com",
+                hostDisplayName = "HostEdit",
+                requireApproval = false,
+                heapCapMb = 256,
+                mediaQuotaMb = 50,
+                keepHistoryOnExit = true,
+                keepMediaOnExit = false,
+                tempRootDir = tempChatRoot.absolutePath,
+                historyRootDir = historyRoot.absolutePath,
+                hostBootstrapSecret = bootstrapSecret
+            ),
+            onEvent = {},
+            preferInProcessForTests = true
+        )
+
+        val hostConnected = CountDownLatch(1)
+        val guestConnected = CountDownLatch(1)
+        val origReceivedByHost = CountDownLatch(1)
+        val origReceivedByGuest = CountDownLatch(1)
+        val editReceivedByHost = CountDownLatch(1)
+        val hostEditErrorLatch = CountDownLatch(1)
+        val missingEditErrorLatch = CountDownLatch(1)
+
+        var hostOrigMsg: ChatMessageRecord? = null
+        var guestOrigMsg: ChatMessageRecord? = null
+        var hostEditedOp: ChatMessageRecord? = null
+        val hostErrors = CopyOnWriteArrayList<String>()
+
+        val hostClient = WatchPartyChatClient(
+            host = "127.0.0.1",
+            port = handle.port,
+            token = token,
+            pin = "",
+            accountUsername = "host_edit@example.com",
+            displayName = "HostEdit",
+            initialReconnectKey = bootstrapSecret,
+            roomContentKey = roomKey.copyOf(),
+            listener = object : WatchPartyChatClient.Listener {
+                override fun onConnecting() {}
+                override fun onKnocking(knockId: String, roomTitle: String) {}
+                override fun onConnected(authOk: ChatEnvelope) { hostConnected.countDown() }
+                override fun onReconnecting(attempt: Int) {}
+                override fun onMessageAdded(msg: ChatMessageRecord) {
+                    if (msg.recordType == ChatProtocolConstants.RECORD_MESSAGE) {
+                        hostOrigMsg = msg
+                        origReceivedByHost.countDown()
+                    }
+                }
+                override fun onMessageEdited(op: ChatMessageRecord) {
+                    hostEditedOp = op
+                    editReceivedByHost.countDown()
+                }
+                override fun onMessageDeleted(op: ChatMessageRecord) {}
+                override fun onReactionToggled(op: ChatMessageRecord) {}
+                override fun onPinUpdated(op: ChatMessageRecord, pinnedIds: List<String>) {}
+                override fun onSystemEvent(msg: ChatMessageRecord) {}
+                override fun onParticipantsUpdated(participants: List<ChatParticipant>) {}
+                override fun onTypingChanged(peerId: String, displayName: String, isTyping: Boolean) {}
+                override fun onHistoryPageReceived(messages: List<ChatMessageRecord>, hasMore: Boolean, oldestSeq: Long) {}
+                override fun onError(message: String) {
+                    hostErrors.add(message)
+                    if (hostEditErrorLatch.count > 0) hostEditErrorLatch.countDown()
+                    else missingEditErrorLatch.countDown()
+                }
+                override fun onDisconnected(reason: String, wasKickedOrRejected: Boolean) {}
+            }
+        )
+
+        val guestClient = WatchPartyChatClient(
+            host = "127.0.0.1",
+            port = handle.port,
+            token = token,
+            pin = "",
+            accountUsername = "guest_edit@example.com",
+            displayName = "GuestEdit",
+            roomContentKey = roomKey.copyOf(),
+            listener = object : WatchPartyChatClient.Listener {
+                override fun onConnecting() {}
+                override fun onKnocking(knockId: String, roomTitle: String) {}
+                override fun onConnected(authOk: ChatEnvelope) { guestConnected.countDown() }
+                override fun onReconnecting(attempt: Int) {}
+                override fun onMessageAdded(msg: ChatMessageRecord) {
+                    if (msg.recordType == ChatProtocolConstants.RECORD_MESSAGE) {
+                        guestOrigMsg = msg
+                        origReceivedByGuest.countDown()
+                    }
+                }
+                override fun onMessageEdited(op: ChatMessageRecord) {}
+                override fun onMessageDeleted(op: ChatMessageRecord) {}
+                override fun onReactionToggled(op: ChatMessageRecord) {}
+                override fun onPinUpdated(op: ChatMessageRecord, pinnedIds: List<String>) {}
+                override fun onSystemEvent(msg: ChatMessageRecord) {}
+                override fun onParticipantsUpdated(participants: List<ChatParticipant>) {}
+                override fun onTypingChanged(peerId: String, displayName: String, isTyping: Boolean) {}
+                override fun onHistoryPageReceived(messages: List<ChatMessageRecord>, hasMore: Boolean, oldestSeq: Long) {}
+                override fun onError(message: String) {}
+                override fun onDisconnected(reason: String, wasKickedOrRejected: Boolean) {}
+            }
+        )
+
+        try {
+            hostClient.start()
+            guestClient.start()
+            assertTrue(hostConnected.await(5L, TimeUnit.SECONDS))
+            assertTrue(guestConnected.await(5L, TimeUnit.SECONDS))
+
+            val oldSecret = "ORIGINAL_SECRET_DRAFT_1111"
+            val newSecret = "EDITED_SECRET_TEXT_2222 @HostEdit"
+            guestClient.sendMessage(text = oldSecret)
+
+            assertTrue(origReceivedByHost.await(5L, TimeUnit.SECONDS))
+            assertTrue(origReceivedByGuest.await(5L, TimeUnit.SECONDS))
+            val orig = guestOrigMsg
+            assertNotNull(orig)
+            assertEquals(oldSecret, hostOrigMsg?.text)
+            assertEquals(0, orig.editRevision)
+
+            // Host attempts to edit Guest's message -> MUST be rejected with FORBIDDEN_NOT_SENDER.
+            hostClient.sendEdit(
+                targetMsgId = orig.msgId,
+                newText = "HOST_SHOULD_NOT_EDIT",
+                targetMsgSeq = orig.msgSeq,
+                nextEditRevision = 1
+            )
+            assertTrue(hostEditErrorLatch.await(5L, TimeUnit.SECONDS))
+            assertTrue(hostErrors.first().contains("own messages", ignoreCase = true))
+
+            // Editing a nonexistent message -> structured NOT_FOUND_OR_DELETED error.
+            hostClient.sendEdit(
+                targetMsgId = "nonexistent_msg_id",
+                newText = "Ghost edit",
+                targetMsgSeq = 999L,
+                nextEditRevision = 1
+            )
+            assertTrue(missingEditErrorLatch.await(5L, TimeUnit.SECONDS))
+            assertTrue(hostErrors.last().contains("no longer exists", ignoreCase = true))
+
+            // Guest edits own message -> recipient decrypts updated text, updated mention, revision=1, fresh IV & ciphertext.
+            val hostPeerId = hostClient.peerId
+            guestClient.sendEdit(
+                targetMsgId = orig.msgId,
+                newText = newSecret,
+                mentionedPeerIds = listOf(hostPeerId),
+                mentionEveryone = false,
+                targetMsgSeq = orig.msgSeq,
+                nextEditRevision = 1
+            )
+            assertTrue(editReceivedByHost.await(5L, TimeUnit.SECONDS))
+            val edited = hostEditedOp
+            assertNotNull(edited)
+            assertEquals(orig.msgId, edited.targetMsgId)
+            assertEquals(orig.msgSeq, edited.targetMsgSeq)
+            assertEquals(newSecret, edited.text)
+            assertEquals(listOf(hostPeerId), edited.mentionedPeerIds)
+            assertEquals(1, edited.editRevision)
+            assertNotNull(edited.editedAtMs)
+            assertTrue(edited.e2eeIv != orig.e2eeIv, "Edit must use a fresh random 12-byte GCM IV")
+            assertTrue(edited.e2eePayload != orig.e2eePayload, "Edit ciphertext must differ from original")
+
+            // Flush segments to disk and verify ZERO plaintext of either old or edited text leaked.
+            hostClient.close()
+            guestClient.close()
+            val shut = handle.shutdownAndAwait("e2ee_edit_test_done")
+            assertNotNull(shut?.savedArchiveId)
+
+            val archiveDir = File(historyRoot, shut!!.savedArchiveId!!)
+            var sawSegment = false
+            archiveDir.walkTopDown().filter { it.isFile && it.name.endsWith(".jsonl") }.forEach { f ->
+                sawSegment = true
+                val raw = f.readText(Charsets.UTF_8)
+                assertFalse(raw.contains(oldSecret), "Old plaintext leaked in ${f.name}")
+                assertFalse(raw.contains("EDITED_SECRET_TEXT_2222"), "Edited plaintext leaked in ${f.name}")
+                assertFalse(raw.contains("HOST_SHOULD_NOT_EDIT"), "Rejected host edit leaked in ${f.name}")
+                assertFalse(raw.contains(hostPeerId) && raw.contains("\"mentionedPeerIds\":[\"$hostPeerId"), "Mentioned peerId leaked in ${f.name}")
+            }
+            assertTrue(sawSegment, "Expected flushed .jsonl segment")
+        } finally {
+            WatchPartyChatCrypto.zeroize(roomKey)
+            hostClient.close()
+            guestClient.close()
+            handle.shutdownAndAwait("cleanup")
+        }
+    }
+
+    @Test
+    fun closeAndResumeWithPassphraseDecryptsHistoryEditsMentionsAndMedia() {
+        val passphrase = "CorrectHorseBatteryStaple!"
+        val token1 = WatchPartyChatCrypto.generateRandomToken(24)
+        val roomKey = WatchPartyChatCrypto.generateRoomContentKey()
+        val roomKeyB64 = WatchPartyChatCrypto.encodeKeyBase64(roomKey)
+        val historyRoot = File(tempDir, "resume-e2ee-history")
+        val tempChatRoot = File(tempDir, "resume-e2ee-temp/watchparty-chat")
+
+        // Session 1: send text+emoji+@mention, edit it, upload real PNG media, then close & wipe RAM keys.
+        val handle1 = ChatServerLauncher.launch(
+            config = ChatServerStartConfig(
+                bindAddress = "127.0.0.1",
+                port = 0,
+                sessionToken = token1,
+                roomTitle = "Resumable Room",
+                hostAccountUsername = "host_res@example.com",
+                hostDisplayName = "HostRes",
+                requireApproval = false,
+                heapCapMb = 256,
+                mediaQuotaMb = 50,
+                keepHistoryOnExit = true,
+                keepMediaOnExit = true,
+                tempRootDir = tempChatRoot.absolutePath,
+                historyRootDir = historyRoot.absolutePath,
+                hostBootstrapSecret = WatchPartyChatCrypto.generateRandomToken(16)
+            ),
+            onEvent = {},
+            preferInProcessForTests = true
+        )
+
+        val archiveId = handle1.roomArchiveId
+        val manifest = WatchPartyChatCrypto.createArchiveKeyManifest(
+            roomArchiveId = archiveId,
+            roomKey = roomKey,
+            passphrase = passphrase.toCharArray(),
+            dpapiLocal = false
+        )
+        ChatHistorySpillStore.stampArchiveKeyManifest(historyRoot, archiveId, "Resumable Room", manifest)
+
+        val c1Connected = CountDownLatch(1)
+        val c1Msgs = CopyOnWriteArrayList<ChatMessageRecord>()
+        val c1EditedLatch = CountDownLatch(1)
+        val c1TwoMsgsLatch = CountDownLatch(2)
+
+        val client1 = WatchPartyChatClient(
+            host = "127.0.0.1",
+            port = handle1.port,
+            token = token1,
+            pin = "",
+            accountUsername = "alice_res@example.com",
+            displayName = "AliceRes",
+            roomContentKey = roomKey.copyOf(),
+            listener = object : WatchPartyChatClient.Listener {
+                override fun onConnecting() {}
+                override fun onKnocking(knockId: String, roomTitle: String) {}
+                override fun onConnected(authOk: ChatEnvelope) { c1Connected.countDown() }
+                override fun onReconnecting(attempt: Int) {}
+                override fun onMessageAdded(msg: ChatMessageRecord) {
+                    if (msg.recordType == ChatProtocolConstants.RECORD_MESSAGE) {
+                        c1Msgs.add(msg)
+                        c1TwoMsgsLatch.countDown()
+                    }
+                }
+                override fun onMessageEdited(op: ChatMessageRecord) { c1EditedLatch.countDown() }
+                override fun onMessageDeleted(op: ChatMessageRecord) {}
+                override fun onReactionToggled(op: ChatMessageRecord) {}
+                override fun onPinUpdated(op: ChatMessageRecord, pinnedIds: List<String>) {}
+                override fun onSystemEvent(msg: ChatMessageRecord) {}
+                override fun onParticipantsUpdated(participants: List<ChatParticipant>) {}
+                override fun onTypingChanged(peerId: String, displayName: String, isTyping: Boolean) {}
+                override fun onHistoryPageReceived(messages: List<ChatMessageRecord>, hasMore: Boolean, oldestSeq: Long) {}
+                override fun onError(message: String) {}
+                override fun onDisconnected(reason: String, wasKickedOrRejected: Boolean) {}
+            }
+        )
+
+        val pngBytes = Base64.getDecoder().decode(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+        )
+        val pngFile = File(tempDir, "resume_photo.png").apply { writeBytes(pngBytes) }
+
+        val savedSeqBeforeClose: Long
+        try {
+            client1.start()
+            assertTrue(c1Connected.await(5L, TimeUnit.SECONDS))
+
+            client1.sendMessage(
+                text = "OLD_TEXT_BEFORE_EDIT 🔥",
+                mentionedPeerIds = listOf("peer_tagged_9"),
+                mentionEveryone = true
+            )
+            val attachment = client1.uploadMediaFile(pngFile)
+            client1.sendMessage(text = "MEDIA_CAPTION_RESUME_42", attachment = attachment)
+            assertTrue(c1TwoMsgsLatch.await(5L, TimeUnit.SECONDS))
+
+            val textMsg = c1Msgs.first { it.text.contains("OLD_TEXT_BEFORE_EDIT") }
+            client1.sendEdit(
+                targetMsgId = textMsg.msgId,
+                newText = "UPDATED_TEXT_AFTER_EDIT @everyone",
+                mentionedPeerIds = listOf("peer_tagged_9"),
+                mentionEveryone = true,
+                targetMsgSeq = textMsg.msgSeq,
+                nextEditRevision = 1
+            )
+            assertTrue(c1EditedLatch.await(5L, TimeUnit.SECONDS))
+
+            client1.close()
+            val shut = handle1.shutdownAndAwait("session1_closed")
+            assertNotNull(shut?.savedArchiveId)
+            val meta = ChatHistorySpillStore.readArchiveMeta(historyRoot, archiveId)
+            assertNotNull(meta)
+            assertTrue(meta.hasKeyCheck)
+            assertFalse(meta.isLegacyUnrecoverable)
+            assertEquals(WatchPartyChatCrypto.ARCHIVE_KEY_MODE_PASSPHRASE, meta.keyMode)
+            savedSeqBeforeClose = meta.lastSeq
+
+            // Wipe original RAM key completely to prove Resume unlocks solely from passphrase + non-secret manifest.
+            WatchPartyChatCrypto.zeroize(roomKey)
+
+            // Wrong passphrase MUST fail keyCheck cleanly.
+            assertNull(WatchPartyChatCrypto.unlockArchiveRoomKeyWithSecret("WrongPassphrase!", meta))
+
+            // Correct passphrase unlocks exact original Room Content Key.
+            val unlockedKey = WatchPartyChatCrypto.unlockArchiveRoomKeyWithSecret(passphrase, meta)
+            assertNotNull(unlockedKey)
+
+            // Session 2: Resume with brand-new roomToken and new peerId.
+            val token2 = WatchPartyChatCrypto.generateRandomToken(24)
+            val handle2 = ChatServerLauncher.launch(
+                config = ChatServerStartConfig(
+                    bindAddress = "127.0.0.1",
+                    port = 0,
+                    sessionToken = token2,
+                    roomTitle = "Resumable Room",
+                    hostAccountUsername = "host_res@example.com",
+                    hostDisplayName = "HostRes",
+                    requireApproval = false,
+                    heapCapMb = 256,
+                    mediaQuotaMb = 50,
+                    keepHistoryOnExit = true,
+                    keepMediaOnExit = true,
+                    tempRootDir = tempChatRoot.absolutePath,
+                    historyRootDir = historyRoot.absolutePath,
+                    resumeRoomArchiveId = archiveId,
+                    hostBootstrapSecret = WatchPartyChatCrypto.generateRandomToken(16)
+                ),
+                onEvent = {},
+                preferInProcessForTests = true
+            )
+
+            val c2Connected = CountDownLatch(1)
+            val c2NewMsgLatch = CountDownLatch(1)
+            var resumedTail: List<ChatMessageRecord> = emptyList()
+            var newMsgAfterResume: ChatMessageRecord? = null
+
+            val client2 = WatchPartyChatClient(
+                host = "127.0.0.1",
+                port = handle2.port,
+                token = token2,
+                pin = "",
+                accountUsername = "bob_res@example.com",
+                displayName = "BobRes",
+                roomContentKey = unlockedKey.copyOf(),
+                listener = object : WatchPartyChatClient.Listener {
+                    override fun onConnecting() {}
+                    override fun onKnocking(knockId: String, roomTitle: String) {}
+                    override fun onConnected(authOk: ChatEnvelope) {
+                        resumedTail = authOk.messages.orEmpty()
+                        c2Connected.countDown()
+                    }
+                    override fun onReconnecting(attempt: Int) {}
+                    override fun onMessageAdded(msg: ChatMessageRecord) {
+                        if (msg.recordType == ChatProtocolConstants.RECORD_MESSAGE) {
+                            newMsgAfterResume = msg
+                            c2NewMsgLatch.countDown()
+                        }
+                    }
+                    override fun onMessageEdited(op: ChatMessageRecord) {}
+                    override fun onMessageDeleted(op: ChatMessageRecord) {}
+                    override fun onReactionToggled(op: ChatMessageRecord) {}
+                    override fun onPinUpdated(op: ChatMessageRecord, pinnedIds: List<String>) {}
+                    override fun onSystemEvent(msg: ChatMessageRecord) {}
+                    override fun onParticipantsUpdated(participants: List<ChatParticipant>) {}
+                    override fun onTypingChanged(peerId: String, displayName: String, isTyping: Boolean) {}
+                    override fun onHistoryPageReceived(messages: List<ChatMessageRecord>, hasMore: Boolean, oldestSeq: Long) {}
+                    override fun onError(message: String) {}
+                    override fun onDisconnected(reason: String, wasKickedOrRejected: Boolean) {}
+                }
+            )
+
+            try {
+                client2.start()
+                assertTrue(c2Connected.await(5L, TimeUnit.SECONDS))
+
+                val restoredEdited = resumedTail.firstOrNull { it.msgId == textMsg.msgId }
+                assertNotNull(restoredEdited)
+                assertEquals("UPDATED_TEXT_AFTER_EDIT @everyone", restoredEdited.text)
+                assertEquals(1, restoredEdited.editRevision)
+                assertEquals(listOf("peer_tagged_9"), restoredEdited.mentionedPeerIds)
+                assertTrue(restoredEdited.mentionEveryone)
+
+                val restoredMediaMsg = resumedTail.firstOrNull { it.text == "MEDIA_CAPTION_RESUME_42" }
+                assertNotNull(restoredMediaMsg?.attachment)
+                val thumbBytes = client2.downloadThumbBytes(restoredMediaMsg!!.attachment!!)
+                assertNotNull(thumbBytes)
+                assertEquals("image/jpeg", ChatMediaStore.detectMagicFormat(thumbBytes)?.mimeType)
+                val restoredOutPng = File(tempDir, "resumed_out.png")
+                client2.downloadMediaToFile(restoredMediaMsg.attachment!!, restoredOutPng)
+                assertTrue(pngBytes.contentEquals(restoredOutPng.readBytes()))
+
+                // New message continues strictly at lastSeq + 1 and decrypts cleanly.
+                client2.sendMessage(text = "AFTER_RESUME_MESSAGE_99")
+                assertTrue(c2NewMsgLatch.await(5L, TimeUnit.SECONDS))
+                assertNotNull(newMsgAfterResume)
+                assertEquals("AFTER_RESUME_MESSAGE_99", newMsgAfterResume!!.text)
+                assertTrue(newMsgAfterResume!!.msgSeq > savedSeqBeforeClose)
+
+                // Verify ZERO plaintext messages, media magic bytes, passphrases, or raw keys on disk.
+                client2.close()
+                handle2.shutdownAndAwait("session2_closed")
+                val archiveDir = File(historyRoot, archiveId)
+                archiveDir.walkTopDown().filter { it.isFile }.forEach { f ->
+                    if (f.name.endsWith(".jsonl") || f.name.endsWith(".json")) {
+                        val txt = f.readText(Charsets.UTF_8)
+                        assertFalse(txt.contains("OLD_TEXT_BEFORE_EDIT"), "Old text leaked in ${f.name}")
+                        assertFalse(txt.contains("UPDATED_TEXT_AFTER_EDIT"), "Edited text leaked in ${f.name}")
+                        assertFalse(txt.contains("MEDIA_CAPTION_RESUME_42"), "Caption leaked in ${f.name}")
+                        assertFalse(txt.contains("AFTER_RESUME_MESSAGE_99"), "Resumed text leaked in ${f.name}")
+                        assertFalse(txt.contains(passphrase), "Passphrase leaked in ${f.name}")
+                        assertFalse(txt.contains(roomKeyB64), "Raw room key leaked in ${f.name}")
+                    } else if (f.parentFile?.name == "media") {
+                        val hdr = ByteArray(32)
+                        f.inputStream().use { it.read(hdr) }
+                        assertNull(ChatMediaStore.detectMagicFormat(hdr), "Media magic bytes leaked in ${f.name}")
+                    }
+                }
+            } finally {
+                WatchPartyChatCrypto.zeroize(unlockedKey)
+                client2.close()
+                handle2.shutdownAndAwait("cleanup2")
+            }
+        } finally {
+            WatchPartyChatCrypto.zeroize(roomKey)
+            client1.close()
+            handle1.shutdownAndAwait("cleanup1")
+        }
+    }
+
+    @Test
+    fun multiImageStagingCapTwentyAttachmentE2eeAndLegacyCompat() {
+        val pngBytes = Base64.getDecoder().decode(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+        )
+
+        // (a) Staging 25 images caps strictly at 20 with 5 skipped and cleans temp draft files.
+        val sourceFiles = (1..25).map { idx ->
+            File(tempDir, "stage_$idx.png").apply { writeBytes(pngBytes) }
+        }
+        WatchPartyChatManager.clearPendingImages()
+        val stageResult = WatchPartyChatManager.stageImagesBlocking(sourceFiles, capturedAtPosMs = 12_345L)
+        assertEquals(20, stageResult.addedCount)
+        assertEquals(5, stageResult.skippedForCap)
+        assertEquals(0, stageResult.rejectedCount)
+        assertEquals(20, WatchPartyChatManager.pendingImageAttachments.size)
+        val draftTempPaths = WatchPartyChatManager.pendingImageAttachments.map { it.tempFile }
+        assertTrue(draftTempPaths.all { it.exists() })
+        WatchPartyChatManager.clearPendingImages()
+        assertEquals(0, WatchPartyChatManager.pendingImageAttachments.size)
+        assertTrue(draftTempPaths.none { it.exists() })
+
+        // (c) Legacy single-attachment message JSON deserializes cleanly via allAttachments.
+        val legacyJson = """{"msgId":"legacy_single","attachment":{"mediaId":"m_legacy_1","fileName":"old.png","kind":"image","sizeBytes":123}}"""
+        val legacyRec = Gson().fromJson(legacyJson, ChatMessageRecord::class.java)
+        assertEquals(1, legacyRec.allAttachments.size)
+        assertEquals("m_legacy_1", legacyRec.allAttachments.first().mediaId)
+
+        // (b) Single Layer-2 E2EE message with 20 attachment descriptors + comment + @mention round-trips blindly.
+        val token = WatchPartyChatCrypto.generateRandomToken(24)
+        val roomKey = WatchPartyChatCrypto.generateRoomContentKey()
+        val historyRoot = File(tempDir, "multi20-history")
+        val tempChatRoot = File(tempDir, "multi20-temp/watchparty-chat")
+
+        val handle = ChatServerLauncher.launch(
+            config = ChatServerStartConfig(
+                bindAddress = "127.0.0.1",
+                port = 0,
+                sessionToken = token,
+                roomTitle = "Multi 20 Test",
+                hostAccountUsername = "host_m20@example.com",
+                hostDisplayName = "HostM20",
+                requireApproval = false,
+                heapCapMb = 256,
+                mediaQuotaMb = 100,
+                keepHistoryOnExit = true,
+                keepMediaOnExit = true,
+                tempRootDir = tempChatRoot.absolutePath,
+                historyRootDir = historyRoot.absolutePath,
+                hostBootstrapSecret = WatchPartyChatCrypto.generateRandomToken(16)
+            ),
+            onEvent = {},
+            preferInProcessForTests = true
+        )
+
+        val connectedLatch = CountDownLatch(1)
+        val receivedLatch = CountDownLatch(1)
+        var receivedMsg: ChatMessageRecord? = null
+
+        val client = WatchPartyChatClient(
+            host = "127.0.0.1",
+            port = handle.port,
+            token = token,
+            pin = "",
+            accountUsername = "alice_m20@example.com",
+            displayName = "AliceM20",
+            roomContentKey = roomKey.copyOf(),
+            listener = object : WatchPartyChatClient.Listener {
+                override fun onConnecting() {}
+                override fun onKnocking(knockId: String, roomTitle: String) {}
+                override fun onConnected(authOk: ChatEnvelope) { connectedLatch.countDown() }
+                override fun onReconnecting(attempt: Int) {}
+                override fun onMessageAdded(msg: ChatMessageRecord) {
+                    if (msg.recordType == ChatProtocolConstants.RECORD_MESSAGE) {
+                        receivedMsg = msg
+                        receivedLatch.countDown()
+                    }
+                }
+                override fun onMessageEdited(op: ChatMessageRecord) {}
+                override fun onMessageDeleted(op: ChatMessageRecord) {}
+                override fun onReactionToggled(op: ChatMessageRecord) {}
+                override fun onPinUpdated(op: ChatMessageRecord, pinnedIds: List<String>) {}
+                override fun onSystemEvent(msg: ChatMessageRecord) {}
+                override fun onParticipantsUpdated(participants: List<ChatParticipant>) {}
+                override fun onTypingChanged(peerId: String, displayName: String, isTyping: Boolean) {}
+                override fun onHistoryPageReceived(messages: List<ChatMessageRecord>, hasMore: Boolean, oldestSeq: Long) {}
+                override fun onError(message: String) {}
+                override fun onDisconnected(reason: String, wasKickedOrRejected: Boolean) {}
+            }
+        )
+
+        try {
+            client.start()
+            assertTrue(connectedLatch.await(5L, TimeUnit.SECONDS))
+
+            val uploaded = (1..20).map { idx ->
+                val f = File(tempDir, "secret_multi_$idx.png").apply { writeBytes(pngBytes) }
+                client.uploadMediaFile(f)
+            }
+            assertEquals(20, uploaded.size)
+
+            client.sendMessage(
+                text = "BATCH_SECRET_COMMENT_20 @everyone",
+                attachments = uploaded,
+                mentionedPeerIds = listOf("peer_m20_target"),
+                mentionEveryone = true
+            )
+            assertTrue(receivedLatch.await(5L, TimeUnit.SECONDS))
+
+            val dec = receivedMsg
+            assertNotNull(dec)
+            assertEquals("BATCH_SECRET_COMMENT_20 @everyone", dec.text)
+            assertEquals(20, dec.allAttachments.size)
+            assertEquals(uploaded.map { it.mediaId }, dec.allAttachments.map { it.mediaId })
+            assertEquals(listOf("peer_m20_target"), dec.mentionedPeerIds)
+            assertTrue(dec.mentionEveryone)
+            assertEquals("secret_multi_20.png", dec.allAttachments.last().fileName)
+
+            client.close()
+            val shut = handle.shutdownAndAwait("multi20_done")
+            assertNotNull(shut?.savedArchiveId)
+            val archiveDir = File(historyRoot, shut!!.savedArchiveId!!)
+            var sawSegment = false
+            archiveDir.walkTopDown().filter { it.isFile && it.name.endsWith(".jsonl") }.forEach { f ->
+                sawSegment = true
+                val raw = f.readText(Charsets.UTF_8)
+                assertFalse(raw.contains("BATCH_SECRET_COMMENT_20"), "Comment leaked in ${f.name}")
+                assertFalse(raw.contains("secret_multi_20.png"), "Filename leaked in ${f.name}")
+                assertFalse(raw.contains("peer_m20_target"), "Mention peerId leaked in ${f.name}")
+                uploaded.forEach { att ->
+                    assertFalse(raw.contains(att.mediaEncKeyB64!!), "Media key leaked in ${f.name}")
+                }
+            }
+            assertTrue(sawSegment)
+        } finally {
+            WatchPartyChatCrypto.zeroize(roomKey)
+            client.close()
+            handle.shutdownAndAwait("cleanup")
+        }
+    }
 }

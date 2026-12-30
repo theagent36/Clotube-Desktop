@@ -6,6 +6,9 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.hoverable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsHoveredAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -23,6 +26,10 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.VolumeOff
 import androidx.compose.material.icons.automirrored.rounded.VolumeUp
+import androidx.compose.material.icons.rounded.AddPhotoAlternate
+import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.ChevronLeft
+import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Pause
@@ -37,6 +44,7 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -63,6 +71,10 @@ import com.clotube.desktop.chat.WatchPartyChatManager
 import com.clotube.desktop.media.RenderVideo
 import com.clotube.desktop.media.VideoPlayer
 import com.clotube.desktop.ui.theme.ClotubeStudioTokens
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.jetbrains.skia.Image as SkiaImage
 import java.awt.Desktop
 import java.awt.FileDialog
@@ -82,17 +94,81 @@ import kotlin.math.roundToInt
 @Composable
 fun WatchPartyChatMediaViewer(modifier: Modifier = Modifier) {
     val preview = WatchPartyChatManager.activeMediaPreview ?: return
+    val scope = rememberCoroutineScope()
     var saveFeedback by remember(preview.attachment.mediaId) { mutableStateOf("") }
+    var stickerSaveSeq by remember(preview.attachment.mediaId) { mutableIntStateOf(0) }
+    var stickerBaselineNotice by remember(preview.attachment.mediaId) { mutableStateOf("") }
+    var stickerChipText by remember(preview.attachment.mediaId) { mutableStateOf("") }
+    var stickerChipIsSaved by remember(preview.attachment.mediaId) { mutableStateOf(false) }
 
-    // Close cleanly on Escape key.
-    DisposableEffect(preview.attachment.mediaId) {
+    val applyStickerNotice: (String) -> Unit = { notice ->
+        when {
+            notice.startsWith("Saved", ignoreCase = true) -> {
+                stickerChipText = "Saved ✓"
+                stickerChipIsSaved = true
+            }
+            notice.contains("Already", ignoreCase = true) -> {
+                stickerChipText = "Already saved"
+                stickerChipIsSaved = true
+            }
+            else -> {
+                stickerChipText = notice
+                stickerChipIsSaved = false
+            }
+        }
+    }
+
+    val liveNotice = WatchPartyChatManager.dropNoticeText
+    LaunchedEffect(stickerSaveSeq, liveNotice) {
+        if (stickerSaveSeq > 0 && liveNotice.isNotBlank() && liveNotice != stickerBaselineNotice) {
+            applyStickerNotice(liveNotice)
+        }
+    }
+    LaunchedEffect(stickerSaveSeq) {
+        if (stickerSaveSeq > 0) {
+            delay(650L)
+            if (stickerChipText == "Saving...") {
+                val latest = WatchPartyChatManager.dropNoticeText
+                if (latest.isNotBlank()) applyStickerNotice(latest) else stickerChipText = ""
+            }
+        }
+    }
+
+    val galleryImages = remember(preview.attachment.mediaId, WatchPartyChatManager.messages) {
+        val owner = WatchPartyChatManager.messages.firstOrNull { m ->
+            m.allAttachments.any { it.mediaId == preview.attachment.mediaId }
+        }
+        owner?.allAttachments?.filter { it.kind == "image" }.orEmpty()
+    }
+    val currentGalleryIndex = galleryImages.indexOfFirst { it.mediaId == preview.attachment.mediaId }
+    val hasGallery = galleryImages.size > 1 && currentGalleryIndex >= 0
+
+    val navigateGallery: (Int) -> Unit = { delta ->
+        if (hasGallery) {
+            val nextIdx = (currentGalleryIndex + delta + galleryImages.size) % galleryImages.size
+            WatchPartyChatManager.openMediaPreview(galleryImages[nextIdx], preview.senderDisplayName, preview.sentAtMs)
+        }
+    }
+
+    // Close cleanly on Escape key; navigate multi-image galleries on Left/Right arrows.
+    DisposableEffect(preview.attachment.mediaId, hasGallery, currentGalleryIndex, galleryImages.size) {
         val kfm = KeyboardFocusManager.getCurrentKeyboardFocusManager()
         val dispatcher = KeyEventDispatcher { e ->
-            if (e.id == KeyEvent.KEY_PRESSED && e.keyCode == KeyEvent.VK_ESCAPE) {
-                WatchPartyChatManager.closeMediaPreview()
-                true
-            } else {
-                false
+            if (e.id != KeyEvent.KEY_PRESSED) return@KeyEventDispatcher false
+            when (e.keyCode) {
+                KeyEvent.VK_ESCAPE -> {
+                    WatchPartyChatManager.closeMediaPreview()
+                    true
+                }
+                KeyEvent.VK_LEFT -> if (hasGallery) {
+                    navigateGallery(-1)
+                    true
+                } else false
+                KeyEvent.VK_RIGHT -> if (hasGallery) {
+                    navigateGallery(1)
+                    true
+                } else false
+                else -> false
             }
         }
         kfm.addKeyEventDispatcher(dispatcher)
@@ -153,6 +229,89 @@ fun WatchPartyChatMediaViewer(modifier: Modifier = Modifier) {
                         fontSize = 10.sp
                     )
                 }
+                if (hasGallery) {
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(Color(0x22FFFFFF))
+                            .border(0.5.dp, Color(0x33FFFFFF), RoundedCornerShape(8.dp))
+                            .padding(horizontal = 8.dp, vertical = 4.dp)
+                    ) {
+                        Text(
+                            text = "${currentGalleryIndex + 1} / ${galleryImages.size}",
+                            color = ClotubeStudioTokens.SoftIce,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            style = ClotubeStudioTokens.TabularNumericStyle
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(8.dp))
+                }
+                if (preview.attachment.kind == "image" && preview.localFile != null && preview.error == null) {
+                    val stkInteraction = remember { MutableInteractionSource() }
+                    val stkHovered by stkInteraction.collectIsHoveredAsState()
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(
+                                when {
+                                    stickerChipIsSaved -> Color(0x2834D399)
+                                    stkHovered -> Color(0x2EFFFFFF)
+                                    else -> Color(0x1CFFFFFF)
+                                }
+                            )
+                            .border(
+                                0.75.dp,
+                                if (stickerChipIsSaved) Color(0x6634D399) else Color(0x33FFFFFF),
+                                RoundedCornerShape(8.dp)
+                            )
+                            .hoverable(stkInteraction)
+                            .pointerHoverIcon(PointerIcon.Hand)
+                            .clickable(interactionSource = stkInteraction, indication = null) {
+                                val file = preview.localFile ?: return@clickable
+                                scope.launch {
+                                    val bytes = withContext(Dispatchers.IO) {
+                                        try {
+                                            if (file.isFile) file.readBytes() else null
+                                        } catch (_: Exception) {
+                                            null
+                                        }
+                                    }
+                                    if (bytes != null && bytes.isNotEmpty()) {
+                                        stickerBaselineNotice = WatchPartyChatManager.dropNoticeText
+                                        stickerChipText = "Saving..."
+                                        stickerChipIsSaved = false
+                                        stickerSaveSeq += 1
+                                        WatchPartyChatManager.saveBytesAsSticker(
+                                            bytes = bytes,
+                                            suggestedName = preview.attachment.fileName.substringBeforeLast('.')
+                                        )
+                                    } else {
+                                        stickerChipText = "Unavailable"
+                                        stickerChipIsSaved = false
+                                    }
+                                }
+                            }
+                            .padding(horizontal = 10.dp, vertical = 6.dp)
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Icon(
+                                imageVector = if (stickerChipIsSaved) Icons.Rounded.Check else Icons.Rounded.AddPhotoAlternate,
+                                contentDescription = null,
+                                tint = if (stickerChipIsSaved) Color(0xFF6EE7B7) else Color.White,
+                                modifier = Modifier.size(14.dp)
+                            )
+                            Text(
+                                text = stickerChipText.ifBlank { "Save as Sticker" },
+                                color = if (stickerChipIsSaved) Color(0xFF6EE7B7) else Color.White,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1
+                            )
+                        }
+                    }
+                    Spacer(modifier = Modifier.width(8.dp))
+                }
                 Box(
                     modifier = Modifier
                         .clip(RoundedCornerShape(8.dp))
@@ -210,6 +369,7 @@ fun WatchPartyChatMediaViewer(modifier: Modifier = Modifier) {
                     }
                     decodedImage != null -> {
                         ZoomableImageViewport(
+                            mediaKey = preview.attachment.mediaId,
                             bitmap = decodedImage,
                             contentDescription = preview.attachment.fileName
                         )
@@ -221,6 +381,19 @@ fun WatchPartyChatMediaViewer(modifier: Modifier = Modifier) {
                         Text("Unsupported preview format — use Save As.", color = ClotubeStudioTokens.TextSecondary, fontSize = 12.sp)
                     }
                 }
+
+                if (hasGallery) {
+                    GalleryNavButton(
+                        isNext = false,
+                        onClick = { navigateGallery(-1) },
+                        modifier = Modifier.align(Alignment.CenterStart).padding(start = 12.dp)
+                    )
+                    GalleryNavButton(
+                        isNext = true,
+                        onClick = { navigateGallery(1) },
+                        modifier = Modifier.align(Alignment.CenterEnd).padding(end = 12.dp)
+                    )
+                }
             }
 
             if (saveFeedback.isNotBlank()) {
@@ -231,12 +404,41 @@ fun WatchPartyChatMediaViewer(modifier: Modifier = Modifier) {
 }
 
 @Composable
+private fun GalleryNavButton(
+    isNext: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val interaction = remember { MutableInteractionSource() }
+    val hovered by interaction.collectIsHoveredAsState()
+    Box(
+        modifier = modifier
+            .size(38.dp)
+            .clip(CircleShape)
+            .background(if (hovered) Color(0xCC161E2E) else Color(0x8A0B0F18))
+            .border(0.75.dp, Color(if (hovered) 0x55FFFFFF else 0x2EFFFFFF), CircleShape)
+            .hoverable(interaction)
+            .pointerHoverIcon(PointerIcon.Hand)
+            .clickable(interactionSource = interaction, indication = null, onClick = onClick),
+        contentAlignment = Alignment.Center
+    ) {
+        Icon(
+            imageVector = if (isNext) Icons.Rounded.ChevronRight else Icons.Rounded.ChevronLeft,
+            contentDescription = if (isNext) "Next image" else "Previous image",
+            tint = Color.White,
+            modifier = Modifier.size(22.dp)
+        )
+    }
+}
+
+@Composable
 private fun ZoomableImageViewport(
+    mediaKey: String,
     bitmap: androidx.compose.ui.graphics.ImageBitmap,
     contentDescription: String
 ) {
-    var zoom by remember(bitmap) { mutableFloatStateOf(1f) }
-    var pan by remember(bitmap) { mutableStateOf(Offset.Zero) }
+    var zoom by remember(mediaKey, bitmap) { mutableFloatStateOf(1f) }
+    var pan by remember(mediaKey, bitmap) { mutableStateOf(Offset.Zero) }
     var viewportSize by remember { mutableStateOf(IntSize.Zero) }
 
     fun clampPan(raw: Offset, z: Float): Offset {

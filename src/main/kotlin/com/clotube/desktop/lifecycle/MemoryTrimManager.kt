@@ -1,6 +1,7 @@
 package com.clotube.desktop.lifecycle
 
 import com.clotube.desktop.chat.ChatImageCache
+import com.clotube.desktop.chat.WatchPartyStickerStore
 import com.clotube.desktop.image.DesktopCanonicalImageCache
 import com.clotube.desktop.ui.components.trimThumbnailMemoryCacheToBytes
 import java.util.Collections
@@ -86,6 +87,9 @@ object MemoryTrimManager {
         } catch (_: Throwable) {}
         try {
             ChatImageCache.trimForIdle()
+        } catch (_: Throwable) {}
+        try {
+            WatchPartyStickerStore.trimForIdle()
         } catch (_: Throwable) {}
     }
 

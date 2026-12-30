@@ -3,11 +3,16 @@ package com.clotube.desktop.chat
 import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
 import java.io.EOFException
+import java.io.File
+import java.io.FileOutputStream
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
 import java.nio.ByteBuffer
 import java.nio.charset.StandardCharsets
+import java.nio.file.AtomicMoveNotSupportedException
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.security.KeyFactory
 import java.security.KeyPair
 import java.security.KeyPairGenerator
@@ -20,7 +25,9 @@ import java.util.Base64
 import javax.crypto.Cipher
 import javax.crypto.KeyAgreement
 import javax.crypto.Mac
+import javax.crypto.SecretKeyFactory
 import javax.crypto.spec.GCMParameterSpec
+import javax.crypto.spec.PBEKeySpec
 import javax.crypto.spec.SecretKeySpec
 
 /**
@@ -346,10 +353,15 @@ object WatchPartyChatCrypto {
         msgId: String,
         senderPeerId: String,
         msgSeqHint: Long = 0L,
-        targetMsgId: String? = null
+        targetMsgId: String? = null,
+        editRevision: Int = 0
     ): String {
         val targetPart = targetMsgId?.takeIf { it.isNotBlank() }.orEmpty()
-        return "clotube-e2ee-v2|$msgId|$senderPeerId|$msgSeqHint|$targetPart"
+        return if (editRevision > 0) {
+            "clotube-e2ee-v2-edit|$msgId|$senderPeerId|$msgSeqHint|$targetPart|$editRevision"
+        } else {
+            "clotube-e2ee-v2|$msgId|$senderPeerId|$msgSeqHint|$targetPart"
+        }
     }
 
     fun safetyFingerprint(roomContentKey: ByteArray): String {
@@ -364,6 +376,218 @@ object WatchPartyChatCrypto {
 
     fun hashPin(pin: String, salt: ByteArray): ByteArray {
         return hkdfSha256(pin.toByteArray(StandardCharsets.UTF_8), salt, "clotube-pin-v1".toByteArray(StandardCharsets.UTF_8), 32)
+    }
+
+    const val ARCHIVE_KEY_MODE_PASSPHRASE = "PASSPHRASE"
+    const val ARCHIVE_KEY_MODE_RECOVERY_KEY = "RECOVERY_KEY"
+    const val ARCHIVE_KEY_MODE_DPAPI_LOCAL = "DPAPI_LOCAL"
+    const val ARCHIVE_KEY_CHECK_CONSTANT = "CLOTUBE_ARCHIVE_KEY_OK_V1"
+    const val ARCHIVE_KDF_ITERATIONS = 210_000
+    private const val ARCHIVE_KDF_SALT_BYTES = 16
+
+    data class ArchiveKeyManifest(
+        val keyMode: String,
+        val kdfSaltB64: String? = null,
+        val kdfIterations: Int = 0,
+        val keyCheckNonceB64: String,
+        val keyCheckCiphertextB64: String,
+        val wrappedRoomKeyIvB64: String? = null,
+        val wrappedRoomKeyCtB64: String? = null
+    )
+
+    fun deriveArchiveKeyFromPassphrase(
+        passphrase: CharArray,
+        salt: ByteArray,
+        iterations: Int = ARCHIVE_KDF_ITERATIONS
+    ): ByteArray {
+        val safeIterations = iterations.coerceAtLeast(100_000)
+        val spec = PBEKeySpec(passphrase, salt, safeIterations, KEY_BYTES * 8)
+        return try {
+            val skf = SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256")
+            skf.generateSecret(spec).encoded
+        } finally {
+            spec.clearPassword()
+        }
+    }
+
+    fun createArchiveKeyManifest(
+        roomArchiveId: String,
+        roomKey: ByteArray,
+        passphrase: CharArray?,
+        dpapiLocal: Boolean
+    ): ArchiveKeyManifest {
+        val checkBlob = encryptText(roomKey, ARCHIVE_KEY_CHECK_CONSTANT, aad = roomArchiveId)
+        if (passphrase != null && passphrase.isNotEmpty()) {
+            val salt = ByteArray(ARCHIVE_KDF_SALT_BYTES).also { secureRandom.nextBytes(it) }
+            val kek = deriveArchiveKeyFromPassphrase(passphrase, salt, ARCHIVE_KDF_ITERATIONS)
+            try {
+                val wrapBlob = encryptBytes(
+                    key = kek,
+                    plaintext = roomKey,
+                    aad = "$roomArchiveId|wrap-v1".toByteArray(StandardCharsets.UTF_8)
+                )
+                return ArchiveKeyManifest(
+                    keyMode = ARCHIVE_KEY_MODE_PASSPHRASE,
+                    kdfSaltB64 = Base64.getUrlEncoder().withoutPadding().encodeToString(salt),
+                    kdfIterations = ARCHIVE_KDF_ITERATIONS,
+                    keyCheckNonceB64 = checkBlob.ivBase64,
+                    keyCheckCiphertextB64 = checkBlob.ciphertextBase64,
+                    wrappedRoomKeyIvB64 = wrapBlob.ivBase64,
+                    wrappedRoomKeyCtB64 = wrapBlob.ciphertextBase64
+                )
+            } finally {
+                zeroize(kek)
+            }
+        }
+        return ArchiveKeyManifest(
+            keyMode = if (dpapiLocal) ARCHIVE_KEY_MODE_DPAPI_LOCAL else ARCHIVE_KEY_MODE_RECOVERY_KEY,
+            kdfSaltB64 = null,
+            kdfIterations = 0,
+            keyCheckNonceB64 = checkBlob.ivBase64,
+            keyCheckCiphertextB64 = checkBlob.ciphertextBase64
+        )
+    }
+
+    fun verifyArchiveRoomKey(
+        roomArchiveId: String,
+        candidateRoomKey: ByteArray,
+        meta: ChatSavedRoomMeta
+    ): Boolean {
+        if (!meta.hasKeyCheck || candidateRoomKey.size != KEY_BYTES) return false
+        return try {
+            val plain = decryptText(
+                key = candidateRoomKey,
+                ivBase64 = meta.keyCheckNonceB64!!,
+                ciphertextBase64 = meta.keyCheckCiphertextB64!!,
+                aad = roomArchiveId
+            )
+            constantTimeEquals(plain, ARCHIVE_KEY_CHECK_CONSTANT)
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    /**
+     * Unlocks a saved archive's exact original 32-byte Room Content Key from either a backup
+     * passphrase (PBKDF2 unwrap + GCM check) or a direct Base64 recovery key (GCM check).
+     * Returns `null` on wrong secret; caller owns zeroizing the returned array.
+     */
+    fun unlockArchiveRoomKeyWithSecret(secretInput: String, meta: ChatSavedRoomMeta): ByteArray? {
+        if (!meta.hasKeyCheck) return null
+        val trimmed = secretInput.trim()
+        if (trimmed.isEmpty()) return null
+
+        // 1. Try passphrase unwrap when manifest carries PBKDF2-wrapped key material.
+        if (meta.keyMode == ARCHIVE_KEY_MODE_PASSPHRASE &&
+            !meta.kdfSaltB64.isNullOrBlank() &&
+            !meta.wrappedRoomKeyIvB64.isNullOrBlank() &&
+            !meta.wrappedRoomKeyCtB64.isNullOrBlank() &&
+            meta.kdfIterations >= 100_000
+        ) {
+            val salt = try { Base64.getUrlDecoder().decode(meta.kdfSaltB64) } catch (_: Exception) { null }
+            if (salt != null && salt.isNotEmpty()) {
+                val chars = trimmed.toCharArray()
+                var kek: ByteArray? = null
+                var unwrapped: ByteArray? = null
+                try {
+                    kek = deriveArchiveKeyFromPassphrase(chars, salt, meta.kdfIterations)
+                    unwrapped = decryptBytes(
+                        key = kek,
+                        ivBase64 = meta.wrappedRoomKeyIvB64,
+                        ciphertextBase64 = meta.wrappedRoomKeyCtB64,
+                        aad = "${meta.roomArchiveId}|wrap-v1".toByteArray(StandardCharsets.UTF_8)
+                    )
+                    if (unwrapped.size == KEY_BYTES && verifyArchiveRoomKey(meta.roomArchiveId, unwrapped, meta)) {
+                        val result = unwrapped
+                        unwrapped = null
+                        return result
+                    }
+                } catch (_: Exception) {
+                } finally {
+                    chars.fill('\u0000')
+                    zeroize(kek)
+                    zeroize(unwrapped)
+                }
+            }
+        }
+
+        // 2. Try direct URL-safe Base64 32-byte recovery key (also handles DPAPI fallback).
+        val decoded = decodeKeyBase64(trimmed)
+        if (decoded != null) {
+            if (verifyArchiveRoomKey(meta.roomArchiveId, decoded, meta)) {
+                return decoded
+            }
+            zeroize(decoded)
+        }
+        return null
+    }
+
+    /**
+     * Checks runtime availability of Windows DPAPI (`Crypt32Util` from existing JNA dependency).
+     */
+    fun isDpapiAvailable(): Boolean {
+        val isWindows = System.getProperty("os.name").orEmpty().contains("Windows", ignoreCase = true)
+        if (!isWindows) return false
+        return try {
+            val cls = Class.forName("com.sun.jna.platform.win32.Crypt32Util")
+            cls.getMethod("cryptProtectData", ByteArray::class.java)
+            cls.getMethod("cryptUnprotectData", ByteArray::class.java)
+            true
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    /**
+     * Seals [roomKey] to the current Windows user profile via DPAPI strictly outside `chat-history/`.
+     */
+    fun sealDpapiKeyToFile(roomKey: ByteArray, destFile: File): Boolean {
+        if (!isDpapiAvailable() || roomKey.size != KEY_BYTES) return false
+        return try {
+            val cls = Class.forName("com.sun.jna.platform.win32.Crypt32Util")
+            val protect = cls.getMethod("cryptProtectData", ByteArray::class.java)
+            val protectedBytes = protect.invoke(null, roomKey) as? ByteArray ?: return false
+            destFile.parentFile?.mkdirs()
+            val tmpFile = File(destFile.parentFile, "${destFile.name}.tmp")
+            try {
+                FileOutputStream(tmpFile).use { fos ->
+                    fos.write(protectedBytes)
+                    fos.flush()
+                    fos.fd.sync()
+                }
+                try {
+                    Files.move(tmpFile.toPath(), destFile.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
+                } catch (_: AtomicMoveNotSupportedException) {
+                    Files.move(tmpFile.toPath(), destFile.toPath(), StandardCopyOption.REPLACE_EXISTING)
+                }
+            } finally {
+                zeroize(protectedBytes)
+                if (tmpFile.exists()) tmpFile.delete()
+            }
+            true
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    fun unsealDpapiKeyFromFile(srcFile: File): ByteArray? {
+        if (!isDpapiAvailable() || !srcFile.exists() || !srcFile.isFile) return null
+        val protectedBytes = try { srcFile.readBytes() } catch (_: Exception) { return null }
+        return try {
+            val cls = Class.forName("com.sun.jna.platform.win32.Crypt32Util")
+            val unprotect = cls.getMethod("cryptUnprotectData", ByteArray::class.java)
+            val raw = unprotect.invoke(null, protectedBytes) as? ByteArray ?: return null
+            if (raw.size == KEY_BYTES) {
+                raw
+            } else {
+                zeroize(raw)
+                null
+            }
+        } catch (_: Throwable) {
+            null
+        } finally {
+            zeroize(protectedBytes)
+        }
     }
 
     class UploadTooLargeException(message: String) : IOException(message)

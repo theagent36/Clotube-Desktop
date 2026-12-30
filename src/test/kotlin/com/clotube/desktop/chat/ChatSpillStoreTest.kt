@@ -433,7 +433,7 @@ class ChatSpillStoreTest {
         assertFalse(stats.backpressureActive)
 
         // Verify bounded decompression refuses oversized payloads (zip-bomb defense).
-        val hugeRaw = "A".repeat(20_000).toByteArray(Charsets.UTF_8)
+        val hugeRaw = "A".repeat(ChatHistorySpillStore.MAX_DECOMPRESSED_PAYLOAD_BYTES + 4_000).toByteArray(Charsets.UTF_8)
         val hugeDeflated = ChatHistorySpillStore.compressPayload(hugeRaw)
         var rejected = false
         try {
@@ -442,5 +442,327 @@ class ChatSpillStoreTest {
             rejected = true
         }
         assertTrue(rejected, "Expected oversized compressed payload to be rejected")
+    }
+
+    @Test
+    fun editRevisionOverlaySpillsResumesAndHardDeletePurgesAllEditTombstones() {
+        val store = ChatHistorySpillStore(
+            roomArchiveId = "room_edit_purge",
+            roomTitle = "Edit Spillover",
+            sessionRootDir = sessionDir,
+            historyRootDir = historyRoot,
+            heapCapMb = 500,
+            spillTriggerBytesOverride = 100_000_000L,
+            spillTargetRecordCountOverride = 4,
+            runtimeUsedBytesProvider = { 0L }
+        )
+
+        // Append system message + 6 regular messages so msg_edit_target spills to disk.
+        val sysRec = store.appendRecord({ seq ->
+            ChatMessageRecord(
+                recordType = ChatProtocolConstants.RECORD_SYSTEM,
+                msgSeq = seq,
+                msgId = "sys_join_1",
+                senderPeerId = "system",
+                senderAccountUsername = "system",
+                sentAtMs = 900L,
+                text = "Alice joined"
+            )
+        })
+        val targetRec = store.appendRecord({ seq ->
+            ChatMessageRecord(
+                recordType = ChatProtocolConstants.RECORD_MESSAGE,
+                msgSeq = seq,
+                msgId = "msg_edit_target",
+                senderPeerId = "p_alice",
+                senderAccountUsername = "alice@example.com",
+                sentAtMs = 1_000L,
+                e2eeVersion = 2,
+                e2eeIv = "ORIG_IV_0001",
+                e2eePayload = "ORIG_CIPHERTEXT_0001"
+            )
+        })
+        for (i in 1..6) {
+            store.appendRecord({ seq ->
+                ChatMessageRecord(
+                    recordType = ChatProtocolConstants.RECORD_MESSAGE,
+                    msgSeq = seq,
+                    msgId = "filler_$i",
+                    senderPeerId = "p_bob",
+                    senderAccountUsername = "bob@example.com",
+                    sentAtMs = 1_100L + i * 50L,
+                    e2eeVersion = 2,
+                    e2eeIv = "FILLER_IV_$i",
+                    e2eePayload = "FILLER_CT_$i"
+                )
+            })
+        }
+        store.flushHotTailToDisk()
+
+        // Non-sender (even Host!) and system message edits MUST be rejected atomically.
+        assertEquals(
+            ChatHistorySpillStore.EditCommitResult.ForbiddenNotSender,
+            store.commitEditAtomic(
+                targetMsgId = targetRec.msgId,
+                requestingPeerId = "p_host",
+                requestingAccountUsername = "host@example.com",
+                requestedEditRevision = 1,
+                e2eeVersion = 2,
+                e2eeIv = "BAD_IV",
+                e2eePayload = "BAD_CT",
+                e2eeAad = "bad"
+            )
+        )
+        assertEquals(
+            ChatHistorySpillStore.EditCommitResult.SystemMessage,
+            store.commitEditAtomic(
+                targetMsgId = sysRec.msgId,
+                requestingPeerId = "system",
+                requestingAccountUsername = "system",
+                requestedEditRevision = 1,
+                e2eeVersion = 2,
+                e2eeIv = "BAD_IV",
+                e2eePayload = "BAD_CT",
+                e2eeAad = "bad"
+            )
+        )
+
+        // Commit revision 1 and revision 2 by the original sender.
+        val rev1 = store.commitEditAtomic(
+            targetMsgId = targetRec.msgId,
+            requestingPeerId = "p_alice",
+            requestingAccountUsername = "alice@example.com",
+            requestedEditRevision = 1,
+            e2eeVersion = 2,
+            e2eeIv = "REV1_IV_AAAA",
+            e2eePayload = "REV1_CIPHERTEXT_AAAA",
+            e2eeAad = "aad_rev1",
+            serverTimestampMs = 2_000L
+        )
+        assertTrue(rev1 is ChatHistorySpillStore.EditCommitResult.Committed)
+        val rev1Id = rev1.record.msgId
+
+        // Conflict when passing stale requestedEditRevision = 1 again.
+        val conflict = store.commitEditAtomic(
+            targetMsgId = targetRec.msgId,
+            requestingPeerId = "p_alice",
+            requestingAccountUsername = "alice@example.com",
+            requestedEditRevision = 1,
+            e2eeVersion = 2,
+            e2eeIv = "STALE_IV",
+            e2eePayload = "STALE_CT",
+            e2eeAad = "stale"
+        )
+        assertTrue(conflict is ChatHistorySpillStore.EditCommitResult.RevisionConflict)
+
+        val rev2 = store.commitEditAtomic(
+            targetMsgId = targetRec.msgId,
+            requestingPeerId = "p_alice",
+            requestingAccountUsername = "alice@example.com",
+            requestedEditRevision = 2,
+            e2eeVersion = 2,
+            e2eeIv = "REV2_IV_BBBB",
+            e2eePayload = "REV2_CIPHERTEXT_BBBB",
+            e2eeAad = "aad_rev2",
+            serverTimestampMs = 3_000L
+        )
+        assertTrue(rev2 is ChatHistorySpillStore.EditCommitResult.Committed)
+        val rev2Id = rev2.record.msgId
+
+        // Inject a later-seq stale lower revision tombstone directly to verify overlay rejects editRevision <= current.
+        store.appendRecord({ seq ->
+            ChatMessageRecord(
+                recordType = ChatProtocolConstants.RECORD_EDIT,
+                msgSeq = seq,
+                msgId = "stale_tombstone_rev1",
+                senderPeerId = "p_alice",
+                senderAccountUsername = "alice@example.com",
+                sentAtMs = 4_000L,
+                editedAtMs = 4_000L,
+                editRevision = 1,
+                targetMsgId = targetRec.msgId,
+                targetMsgSeq = targetRec.msgSeq,
+                editSenderPeerId = "p_alice",
+                e2eeVersion = 2,
+                e2eeIv = "REPLAY_IV_OLD",
+                e2eePayload = "REPLAY_CIPHERTEXT_OLD",
+                e2eeAad = "aad_replay"
+            )
+        })
+
+        // Verify HISTORY_PAGE returns revision 2 (ignoring stale rev 1 replay).
+        val page = store.queryHistoryPage(beforeSeq = null, limit = 20)
+        val overlaid = page.messages.first { it.msgId == targetRec.msgId }
+        assertEquals(2, overlaid.editRevision)
+        assertEquals("REV2_CIPHERTEXT_BBBB", overlaid.e2eePayload)
+        assertEquals(targetRec.msgSeq, overlaid.msgSeq)
+
+        // Persist archive & Resume Saved Room -> still shows revision 2!
+        val metaBeforeDelete = store.persistArchiveToHistoryDir(keepMedia = false)
+        val resumedDir = File(tempRoot, "sess_edit_resume").apply { mkdirs() }
+        assertTrue(ChatHistorySpillStore.copySavedArchiveIntoSession(historyRoot, "room_edit_purge", resumedDir))
+        val resumed = ChatHistorySpillStore(
+            roomArchiveId = "room_edit_purge",
+            roomTitle = "Edit Spillover",
+            sessionRootDir = resumedDir,
+            historyRootDir = historyRoot,
+            heapCapMb = 500
+        )
+        val resumedMsg = resumed.queryHistoryPage(beforeSeq = null, limit = 20).messages.first { it.msgId == targetRec.msgId }
+        assertEquals(2, resumedMsg.editRevision)
+        assertEquals("REV2_CIPHERTEXT_BBBB", resumedMsg.e2eePayload)
+
+        // Hard-delete the edited message -> ZERO occurrences of msgId, tombstones, or ANY ciphertexts remain on disk!
+        val del = store.hardDeleteMessage(targetRec.msgId)
+        assertNotNull(del)
+        assertEquals(metaBeforeDelete.lastSeq, store.currentLastSeq())
+
+        val allFiles = (sessionDir.walkTopDown() + File(historyRoot, "room_edit_purge").walkTopDown())
+            .filter { it.isFile }
+            .toList()
+        for (f in allFiles) {
+            val txt = f.readText(Charsets.UTF_8)
+            assertFalse(txt.contains(targetRec.msgId), "targetMsgId leaked in ${f.name}")
+            assertFalse(txt.contains(rev1Id), "rev1 tombstone id leaked in ${f.name}")
+            assertFalse(txt.contains(rev2Id), "rev2 tombstone id leaked in ${f.name}")
+            assertFalse(txt.contains("stale_tombstone_rev1"), "stale tombstone id leaked in ${f.name}")
+            assertFalse(txt.contains("ORIG_CIPHERTEXT_0001"), "orig ciphertext leaked in ${f.name}")
+            assertFalse(txt.contains("REV1_CIPHERTEXT_AAAA"), "rev1 ciphertext leaked in ${f.name}")
+            assertFalse(txt.contains("REV2_CIPHERTEXT_BBBB"), "rev2 ciphertext leaked in ${f.name}")
+            assertFalse(txt.contains("REPLAY_CIPHERTEXT_OLD"), "replay ciphertext leaked in ${f.name}")
+        }
+
+        // Next record continues strictly at lastSeq + 1.
+        val afterDel = store.appendRecord({ seq ->
+            ChatMessageRecord(
+                recordType = ChatProtocolConstants.RECORD_MESSAGE,
+                msgSeq = seq,
+                msgId = "msg_after_edit_purge",
+                senderPeerId = "p_bob",
+                senderAccountUsername = "bob@example.com",
+                sentAtMs = 5_000L,
+                text = "Fresh"
+            )
+        })
+        assertEquals(metaBeforeDelete.lastSeq + 1L, afterDel.msgSeq)
+    }
+
+    @Test
+    fun legacyArchiveWithoutKeyCheckIsFlaggedUnrecoverableWithoutCorruptingIndex() {
+        val legacyDir = File(historyRoot, "room_legacy_old").apply { mkdirs() }
+        val legacySegDir = File(legacyDir, "segments").apply { mkdirs() }
+        val indexContent = """{"fileName":"msg_1_1_abc.jsonl","firstSeq":1,"lastSeq":1,"firstTimestampMs":1000,"lastTimestampMs":1000,"senderAccountUsernames":["old@example.com"],"senderPeerIds":["p1"],"byteSize":42,"recordCount":1}""" + "\n"
+        val indexFile = File(legacySegDir, "index.jsonl").apply { writeText(indexContent, Charsets.UTF_8) }
+        File(legacyDir, "meta.json").writeText(
+            """{"roomArchiveId":"room_legacy_old","roomTitle":"Old Room","createdAtMs":1000,"lastSavedAtMs":2000,"lastSeq":1,"totalMessages":1,"keepMedia":false,"segmentCount":1,"diskBytes":42}""",
+            Charsets.UTF_8
+        )
+
+        val meta = ChatHistorySpillStore.readArchiveMeta(historyRoot, "room_legacy_old")
+        assertNotNull(meta)
+        assertFalse(meta.hasKeyCheck)
+        assertTrue(meta.isLegacyUnrecoverable)
+        assertTrue(ChatHistorySpillStore.listSavedArchives(historyRoot).any { it.roomArchiveId == "room_legacy_old" && it.isLegacyUnrecoverable })
+
+        val randomKey = WatchPartyChatCrypto.generateRoomContentKey()
+        try {
+            assertFalse(WatchPartyChatCrypto.verifyArchiveRoomKey("room_legacy_old", randomKey, meta))
+            assertEquals(null, WatchPartyChatCrypto.unlockArchiveRoomKeyWithSecret(WatchPartyChatCrypto.encodeKeyBase64(randomKey), meta))
+        } finally {
+            WatchPartyChatCrypto.zeroize(randomKey)
+        }
+        assertEquals(indexContent, indexFile.readText(Charsets.UTF_8))
+    }
+
+    @Test
+    fun hardDeleteMultiImageMessagePurgesAllMediaIdsAndPreservesLastSeq() {
+        val mediaStore = ChatMediaStore(mediaDir = File(sessionDir, "media"), quotaMb = 50)
+        val pngBytes = java.util.Base64.getDecoder().decode(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+        )
+        val imgs = (1..3).map { idx ->
+            mediaStore.storeUpload("batch_$idx.png", pngBytes.inputStream())
+        }
+        assertTrue(imgs.all { it.hasThumb })
+
+        val store = ChatHistorySpillStore(
+            roomArchiveId = "room_multi_purge",
+            roomTitle = "Multi Purge Test",
+            sessionRootDir = sessionDir,
+            historyRootDir = historyRoot,
+            heapCapMb = 500,
+            spillTriggerBytesOverride = 100_000_000L,
+            spillTargetRecordCountOverride = 4,
+            runtimeUsedBytesProvider = { 0L }
+        )
+
+        store.appendRecord({ seq ->
+            ChatMessageRecord(
+                recordType = ChatProtocolConstants.RECORD_MESSAGE,
+                msgSeq = seq,
+                msgId = "msg_multi_secret",
+                senderPeerId = "p_1",
+                senderAccountUsername = "alice@example.com",
+                sentAtMs = 1_000L,
+                text = "MULTI_CAPTION_SECRET",
+                attachment = imgs.first(),
+                attachments = imgs
+            )
+        })
+        store.appendRecord({ seq ->
+            ChatMessageRecord(
+                recordType = ChatProtocolConstants.RECORD_MESSAGE,
+                msgSeq = seq,
+                msgId = "msg_multi_reply",
+                senderPeerId = "p_2",
+                senderAccountUsername = "bob@example.com",
+                sentAtMs = 1_100L,
+                text = "Reply to batch",
+                replyToMsgId = "msg_multi_secret",
+                replyToDisplayName = "Alice",
+                replyToSnippet = "MULTI_CAPTION_SECRET"
+            )
+        })
+        store.flushHotTailToDisk()
+        val preMeta = store.persistArchiveToHistoryDir(keepMedia = true, mediaSourceDir = mediaStore.mediaDir)
+        val archiveMediaDir = File(historyRoot, "room_multi_purge/media")
+
+        val del = store.hardDeleteMessage("msg_multi_secret")
+        assertNotNull(del)
+        assertEquals(imgs.map { it.mediaId }.toSet(), del.mediaIds.toSet())
+        mediaStore.deleteAllMedia(del.mediaIds, archiveMediaDir = archiveMediaDir)
+
+        val allDiskFiles = (sessionDir.walkTopDown() + File(historyRoot, "room_multi_purge").walkTopDown())
+            .filter { it.isFile }
+            .toList()
+        for (file in allDiskFiles) {
+            if (file.name.endsWith(".jsonl") || file.name.endsWith(".json")) {
+                val txt = file.readText(Charsets.UTF_8)
+                assertFalse(txt.contains("msg_multi_secret"), "msgId leaked in ${file.name}")
+                assertFalse(txt.contains("MULTI_CAPTION_SECRET"), "caption leaked in ${file.name}")
+                imgs.forEach { a -> assertFalse(txt.contains(a.mediaId), "mediaId ${a.mediaId} leaked in ${file.name}") }
+            } else {
+                imgs.forEach { a ->
+                    assertFalse(file.nameWithoutExtension == a.mediaId, "Leftover file ${file.absolutePath}")
+                }
+            }
+        }
+
+        val page = store.queryHistoryPage(beforeSeq = null, limit = 10)
+        assertEquals(1, page.messages.size)
+        assertEquals(null, page.messages.first().replyToMsgId)
+
+        val next = store.appendRecord({ seq ->
+            ChatMessageRecord(
+                recordType = ChatProtocolConstants.RECORD_MESSAGE,
+                msgSeq = seq,
+                msgId = "msg_after_multi",
+                senderPeerId = "p_1",
+                senderAccountUsername = "alice@example.com",
+                sentAtMs = 2_000L,
+                text = "Next"
+            )
+        })
+        assertEquals(preMeta.lastSeq + 1L, next.msgSeq)
     }
 }

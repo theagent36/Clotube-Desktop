@@ -7,6 +7,11 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.io.InputStream
+import java.io.OutputStream
+import java.nio.file.AtomicMoveNotSupportedException
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
+import java.security.MessageDigest
 import java.util.UUID
 import javax.imageio.IIOImage
 import javax.imageio.ImageIO
@@ -28,13 +33,17 @@ class ChatMediaStore(
 ) {
     private val lock = Any()
     private val entries = LinkedHashMap<String, StoredMediaEntry>(16, 0.75f, true) // access-order LRU
+    private val lastAccessById = HashMap<String, Long>()
     val thumbsDir: File = File(mediaDir.parentFile ?: mediaDir, "thumbs").apply { mkdirs() }
+    @Volatile var quotaBytesOverride: Long? = null
 
     init {
         mediaDir.mkdirs()
         thumbsDir.mkdirs()
         hydrateExistingFiles()
     }
+
+    fun effectiveQuotaBytes(): Long = quotaBytesOverride ?: (quotaMb.coerceIn(50, 500) * 1024L * 1024L)
 
     data class StoredMediaEntry(
         val mediaId: String,
@@ -66,8 +75,10 @@ class ChatMediaStore(
         val entry = entries[safe] ?: return null
         if (!entry.file.exists()) {
             entries.remove(safe)
+            lastAccessById.remove(safe)
             return null
         }
+        lastAccessById[safe] = System.currentTimeMillis()
         entry
     }
 
@@ -156,6 +167,7 @@ class ChatMediaStore(
                         height = 0,
                         createdAtMs = System.currentTimeMillis()
                     )
+                    lastAccessById[mediaId] = System.currentTimeMillis()
                     evictOverQuotaLocked()
                 }
             }
@@ -281,6 +293,7 @@ class ChatMediaStore(
             )
             synchronized(lock) {
                 entries[mediaId] = entry
+                lastAccessById[mediaId] = entry.createdAtMs
                 evictOverQuotaLocked()
             }
 
@@ -311,6 +324,7 @@ class ChatMediaStore(
         val safe = sanitizeMediaId(mediaId) ?: return false
         var deletedAny = false
         synchronized(lock) {
+            lastAccessById.remove(safe)
             val entry = entries.remove(safe)
             if (entry != null) {
                 deletedAny = deleteWithRetry(entry.file) || deletedAny
@@ -331,8 +345,290 @@ class ChatMediaStore(
                     deletedAny = deleteWithRetry(f) || deletedAny
                 }
             }
+            val archiveThumbsDir = archiveMediaDir?.parentFile?.let { File(it, "thumbs") }
+            archiveThumbsDir?.takeIf { it.exists() && it.isDirectory }?.listFiles()?.forEach { f ->
+                if (f.isFile && (f.nameWithoutExtension.equals(safe, ignoreCase = true) || f.name.startsWith("$safe.", ignoreCase = true))) {
+                    deletedAny = deleteWithRetry(f) || deletedAny
+                }
+            }
         }
         return deletedAny
+    }
+
+    fun deleteAllMedia(mediaIds: Collection<String>, archiveMediaDir: File? = null): Int {
+        var count = 0
+        for (id in mediaIds) {
+            if (deleteMedia(id, archiveMediaDir = archiveMediaDir)) count++
+        }
+        return count
+    }
+
+    /**
+     * Immediately purges every `*.enc` blob and associated `*.thumb.enc` thumbnail for [ids].
+     * Used during live-transfer delta reconciliation so hard-deleted multi-image messages
+     * copied during bulk transfer leave zero files behind on the target host.
+     */
+    fun purgeMediaIds(ids: Collection<String>, archiveMediaDir: File? = null): Int {
+        return deleteAllMedia(ids, archiveMediaDir = archiveMediaDir)
+    }
+
+    data class MediaTransferSnapshot(
+        val snapshotDir: File,
+        val entries: List<TransferMediaFileEntry>
+    )
+
+    data class QuotaImportPlan(
+        val accepted: List<TransferMediaFileEntry>,
+        val dropped: List<TransferMediaFileEntry>,
+        val acceptedBytes: Long,
+        val droppedBytes: Long
+    )
+
+    /**
+     * Creates an immutable hard-link/copy snapshot of stored `*.enc` media + thumbnails and
+     * computes streaming SHA-256 digests outside the store lock (constant memory footprint).
+     */
+    fun createTransferMediaSnapshot(snapshotDir: File): MediaTransferSnapshot {
+        val snapMediaDir = File(snapshotDir, "media").apply { mkdirs() }
+        val snapThumbsDir = File(snapshotDir, "thumbs").apply { mkdirs() }
+        data class PendingItem(
+            val mediaId: String,
+            val fileName: String,
+            val thumbFileName: String?,
+            val snapFile: File,
+            val snapThumbFile: File?,
+            val lastAccessTs: Long
+        )
+        val pending = ArrayList<PendingItem>()
+        synchronized(lock) {
+            for ((id, entry) in entries) {
+                if (!entry.file.exists() || !entry.file.isFile) continue
+                if (sanitizeMediaId(id) == null) continue
+                val fileName = entry.file.name
+                if (!SAFE_ENC_MEDIA_FILE_REGEX.matches(fileName)) continue
+                val dstFile = File(snapMediaDir, fileName)
+                ChatHistorySpillStore.linkOrCopyFile(entry.file, dstFile)
+
+                val thumbSrc = entry.thumbFile?.takeIf { it.exists() && it.isFile && SAFE_ENC_THUMB_FILE_REGEX.matches(it.name) }
+                val dstThumb = if (thumbSrc != null) {
+                    File(snapThumbsDir, thumbSrc.name).also { ChatHistorySpillStore.linkOrCopyFile(thumbSrc, it) }
+                } else {
+                    null
+                }
+                pending.add(
+                    PendingItem(
+                        mediaId = id,
+                        fileName = fileName,
+                        thumbFileName = dstThumb?.name,
+                        snapFile = dstFile,
+                        snapThumbFile = dstThumb,
+                        lastAccessTs = lastAccessById[id] ?: entry.createdAtMs
+                    )
+                )
+            }
+        }
+        val manifestEntries = pending.map { item ->
+            TransferMediaFileEntry(
+                mediaId = item.mediaId,
+                fileName = item.fileName,
+                thumbFileName = item.thumbFileName,
+                sizeBytes = item.snapFile.length(),
+                thumbSizeBytes = item.snapThumbFile?.length() ?: 0L,
+                sha256Hex = ChatHistorySpillStore.computeFileSha256Hex(item.snapFile),
+                thumbSha256Hex = item.snapThumbFile?.let { ChatHistorySpillStore.computeFileSha256Hex(it) },
+                lastAccessTs = item.lastAccessTs
+            )
+        }
+        return MediaTransferSnapshot(snapshotDir = snapshotDir, entries = manifestEntries)
+    }
+
+    fun resolveSnapshotMediaFile(snapshotDir: File, fileName: String, isThumbnail: Boolean): File? {
+        if (fileName.isBlank() || fileName.contains('/') || fileName.contains('\\') || fileName.contains("..")) return null
+        val regex = if (isThumbnail) SAFE_ENC_THUMB_FILE_REGEX else SAFE_ENC_MEDIA_FILE_REGEX
+        if (!regex.matches(fileName)) return null
+        val dir = File(snapshotDir, if (isThumbnail) "thumbs" else "media")
+        val candidate = File(dir, File(fileName).name)
+        return try {
+            val canonicalDir = dir.canonicalFile
+            val canonicalFile = candidate.canonicalFile
+            if (canonicalFile.parentFile == canonicalDir && canonicalFile.exists() && canonicalFile.isFile) {
+                canonicalFile
+            } else {
+                null
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    fun streamFileTo(file: File, output: OutputStream): Long {
+        val buf = ByteArray(ChatProtocolConstants.STREAM_CHUNK_BYTES)
+        var total = 0L
+        try {
+            file.inputStream().use { fis ->
+                while (true) {
+                    val read = fis.read(buf)
+                    if (read == -1) break
+                    output.write(buf, 0, read)
+                    total += read
+                }
+            }
+            output.flush()
+        } finally {
+            buf.fill(0)
+        }
+        return total
+    }
+
+    /**
+     * Plans LRU-ordered quota enforcement for incoming media before bulk download.
+     * Drops oldest-by-LRU items first until total accepted bytes fit within [maxQuotaBytes].
+     */
+    fun planQuotaForImport(
+        incoming: List<TransferMediaFileEntry>,
+        maxQuotaBytes: Long = effectiveQuotaBytes()
+    ): QuotaImportPlan {
+        val sortedOldestFirst = incoming.sortedWith(compareBy<TransferMediaFileEntry> { it.lastAccessTs }.thenBy { it.mediaId })
+        var total = sortedOldestFirst.sumOf { (it.sizeBytes + it.thumbSizeBytes).coerceAtLeast(0L) }
+        val dropped = ArrayList<TransferMediaFileEntry>()
+        val accepted = ArrayList<TransferMediaFileEntry>()
+        var droppedBytes = 0L
+        for (entry in sortedOldestFirst) {
+            val entryBytes = (entry.sizeBytes + entry.thumbSizeBytes).coerceAtLeast(0L)
+            if (total > maxQuotaBytes) {
+                dropped.add(entry)
+                droppedBytes += entryBytes
+                total -= entryBytes
+            } else {
+                accepted.add(entry)
+            }
+        }
+        return QuotaImportPlan(
+            accepted = accepted,
+            dropped = dropped,
+            acceptedBytes = total.coerceAtLeast(0L),
+            droppedBytes = droppedBytes
+        )
+    }
+
+    /**
+     * Streams an opaque `*.enc` media blob or `*.thumb.enc` thumbnail to disk with constant memory,
+     * strict canonical path-traversal validation, exact byte-size enforcement, and SHA-256 check.
+     */
+    fun importEncryptedMediaFile(
+        entry: TransferMediaFileEntry,
+        input: InputStream,
+        isThumbnail: Boolean,
+        maxBytes: Long = ChatProtocolConstants.MAX_UPLOAD_BYTES + 256L * 1024L
+    ): File {
+        val safeId = sanitizeMediaId(entry.mediaId) ?: throw SecurityException("Invalid mediaId in transfer manifest")
+        val rawFileName = if (isThumbnail) entry.thumbFileName.orEmpty() else entry.fileName
+        val expectedSize = if (isThumbnail) entry.thumbSizeBytes else entry.sizeBytes
+        val expectedSha = (if (isThumbnail) entry.thumbSha256Hex else entry.sha256Hex).orEmpty()
+        val regex = if (isThumbnail) SAFE_ENC_THUMB_FILE_REGEX else SAFE_ENC_MEDIA_FILE_REGEX
+
+        if (rawFileName.isBlank() ||
+            rawFileName.contains('/') ||
+            rawFileName.contains('\\') ||
+            rawFileName.contains("..") ||
+            File(rawFileName).name != rawFileName ||
+            !regex.matches(rawFileName)
+        ) {
+            throw SecurityException("Rejected unsafe media filename: $rawFileName")
+        }
+        if (expectedSize <= 0L || expectedSize > maxBytes || expectedSha.length != 64) {
+            throw SecurityException("Rejected invalid media size/digest for $rawFileName")
+        }
+        val destDir = if (isThumbnail) thumbsDir else mediaDir
+        val destFile = File(destDir, rawFileName)
+        if (destFile.canonicalFile.parentFile != destDir.canonicalFile) {
+            throw SecurityException("Media path traversal blocked: $rawFileName")
+        }
+        val tmpFile = File(destDir, "$rawFileName.tmp")
+        val digest = MessageDigest.getInstance("SHA-256")
+        val buf = ByteArray(ChatProtocolConstants.STREAM_CHUNK_BYTES)
+        var totalBytes = 0L
+        try {
+            FileOutputStream(tmpFile).use { fos ->
+                while (true) {
+                    val read = input.read(buf)
+                    if (read == -1) break
+                    totalBytes += read
+                    if (totalBytes > expectedSize || totalBytes > maxBytes) {
+                        throw SecurityException("Media stream exceeded declared limit: $rawFileName")
+                    }
+                    digest.update(buf, 0, read)
+                    fos.write(buf, 0, read)
+                }
+                fos.flush()
+                fos.fd.sync()
+            }
+            if (totalBytes != expectedSize) {
+                throw SecurityException("Media byte size mismatch for $rawFileName (expected $expectedSize, got $totalBytes)")
+            }
+            val actualSha = ChatHistorySpillStore.bytesToHex(digest.digest())
+            if (!WatchPartyChatCrypto.constantTimeEquals(actualSha, expectedSha.lowercase())) {
+                throw SecurityException("Media SHA-256 mismatch for $rawFileName")
+            }
+            try {
+                Files.move(tmpFile.toPath(), destFile.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
+            } catch (_: AtomicMoveNotSupportedException) {
+                Files.move(tmpFile.toPath(), destFile.toPath(), StandardCopyOption.REPLACE_EXISTING)
+            }
+        } catch (t: Throwable) {
+            tmpFile.delete()
+            throw t
+        } finally {
+            buf.fill(0)
+        }
+
+        synchronized(lock) {
+            val accessTs = entry.lastAccessTs.takeIf { it > 0L } ?: System.currentTimeMillis()
+            lastAccessById[safeId] = accessTs
+            if (isThumbnail) {
+                val prev = entries[safeId]
+                if (prev != null) {
+                    entries[safeId] = prev.copy(thumbFile = destFile)
+                }
+            } else {
+                entries[safeId] = StoredMediaEntry(
+                    mediaId = safeId,
+                    file = destFile,
+                    thumbFile = File(thumbsDir, "$safeId.thumb.enc").takeIf { it.exists() },
+                    fileName = rawFileName,
+                    mimeType = "application/octet-stream",
+                    kind = "encrypted",
+                    sizeBytes = totalBytes,
+                    width = 0,
+                    height = 0,
+                    createdAtMs = accessTs
+                )
+            }
+        }
+        return destFile
+    }
+
+    /**
+     * Rebuilds the access-order LRU map sorted by `lastAccessTs` ascending after bulk import
+     * so future evictions drop the oldest-accessed imported blob first.
+     */
+    fun reorderLruByAccessTime() {
+        synchronized(lock) {
+            val snapshot = entries.values.sortedWith(
+                compareBy<StoredMediaEntry> { lastAccessById[it.mediaId] ?: it.createdAtMs }.thenBy { it.mediaId }
+            )
+            entries.clear()
+            for (e in snapshot) {
+                entries[e.mediaId] = e
+            }
+        }
+    }
+
+    fun setLastAccessForTests(mediaId: String, lastAccessTs: Long) {
+        synchronized(lock) {
+            val safe = sanitizeMediaId(mediaId) ?: return
+            lastAccessById[safe] = lastAccessTs
+        }
     }
 
     private fun deleteWithRetry(file: File, attempts: Int = 3, delayMs: Long = 25L): Boolean {
@@ -353,6 +649,7 @@ class ChatMediaStore(
                 entry.thumbFile?.delete()
             }
             entries.clear()
+            lastAccessById.clear()
             mediaDir.listFiles()?.forEach { if (it.isFile) it.delete() }
             thumbsDir.listFiles()?.forEach { if (it.isFile) it.delete() }
         }
@@ -389,20 +686,22 @@ class ChatMediaStore(
                     height = 0,
                     createdAtMs = file.lastModified()
                 )
+                lastAccessById[id] = file.lastModified()
             }
             evictOverQuotaLocked()
         }
     }
 
     private fun evictOverQuotaLocked() {
-        val maxBytes = quotaMb.coerceIn(50, 500) * 1024L * 1024L
-        var total = entries.values.sumOf { it.sizeBytes }
+        val maxBytes = effectiveQuotaBytes()
+        var total = entries.values.sumOf { it.sizeBytes + (it.thumbFile?.takeIf { f -> f.exists() }?.length() ?: 0L) }
         val iterator = entries.entries.iterator()
         while (total > maxBytes && iterator.hasNext()) {
             val victim = iterator.next().value
-            total -= victim.sizeBytes
+            total -= victim.sizeBytes + (victim.thumbFile?.takeIf { f -> f.exists() }?.length() ?: 0L)
             victim.file.delete()
             victim.thumbFile?.delete()
+            lastAccessById.remove(victim.mediaId)
             iterator.remove()
         }
     }
@@ -433,6 +732,8 @@ class ChatMediaStore(
         private val COMPRESS_QUALITIES = floatArrayOf(0.90f, 0.80f, 0.70f, 0.60f, 0.50f)
         private val COMPRESS_MAX_DIMS = intArrayOf(4096, 3072, 2560, 2048, 1600, 1280)
         private val SAFE_MEDIA_ID_REGEX = Regex("^[a-fA-F0-9]{16,64}$")
+        private val SAFE_ENC_MEDIA_FILE_REGEX = Regex("^[a-fA-F0-9]{16,64}\\.enc$")
+        private val SAFE_ENC_THUMB_FILE_REGEX = Regex("^[a-fA-F0-9]{16,64}\\.thumb\\.enc$")
 
         /**
          * Pure JDK 21 client-side iterative JPEG compression + aspect-preserving downscaling so

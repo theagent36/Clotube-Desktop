@@ -488,15 +488,30 @@ fun main() {
             }
 
             DisposableEffect(window) {
+                val contentPane = (window as? javax.swing.RootPaneContainer)?.contentPane ?: window
+
+                fun isPointInOpenDrawer(srcComp: java.awt.Component?, location: java.awt.Point?): Boolean {
+                    if (!WatchPartyChatManager.isDrawerOpen || !WatchPartyChatManager.isConnected) return false
+                    val bounds = WatchPartyChatManager.activeDrawerBoundsInWindow ?: return true
+                    if (srcComp == null || location == null) return false
+                    return try {
+                        val pt = javax.swing.SwingUtilities.convertPoint(srcComp, location, contentPane)
+                        bounds.contains(pt)
+                    } catch (_: Throwable) {
+                        false
+                    }
+                }
+
                 val dropListener = object : java.awt.dnd.DropTargetAdapter() {
-                    private fun canAccept(flavorSupport: Boolean): Boolean {
+                    private fun canAccept(dtde: java.awt.dnd.DropTargetDragEvent): Boolean {
                         return WatchPartyChatManager.isDrawerOpen &&
                             WatchPartyChatManager.isConnected &&
-                            flavorSupport
+                            dtde.isDataFlavorSupported(java.awt.datatransfer.DataFlavor.javaFileListFlavor) &&
+                            isPointInOpenDrawer(dtde.dropTargetContext.component, dtde.location)
                     }
 
                     override fun dragEnter(dtde: java.awt.dnd.DropTargetDragEvent) {
-                        if (canAccept(dtde.isDataFlavorSupported(java.awt.datatransfer.DataFlavor.javaFileListFlavor))) {
+                        if (canAccept(dtde)) {
                             WatchPartyChatManager.isDragOverChatDrawer = true
                             dtde.acceptDrag(java.awt.dnd.DnDConstants.ACTION_COPY)
                         } else {
@@ -506,7 +521,7 @@ fun main() {
                     }
 
                     override fun dragOver(dtde: java.awt.dnd.DropTargetDragEvent) {
-                        if (canAccept(dtde.isDataFlavorSupported(java.awt.datatransfer.DataFlavor.javaFileListFlavor))) {
+                        if (canAccept(dtde)) {
                             WatchPartyChatManager.isDragOverChatDrawer = true
                             dtde.acceptDrag(java.awt.dnd.DnDConstants.ACTION_COPY)
                         } else {
@@ -521,30 +536,92 @@ fun main() {
 
                     override fun drop(dtde: java.awt.dnd.DropTargetDropEvent) {
                         WatchPartyChatManager.isDragOverChatDrawer = false
-                        if (!canAccept(dtde.isDataFlavorSupported(java.awt.datatransfer.DataFlavor.javaFileListFlavor))) {
+                        val allowed = WatchPartyChatManager.isDrawerOpen &&
+                            WatchPartyChatManager.isConnected &&
+                            dtde.isDataFlavorSupported(java.awt.datatransfer.DataFlavor.javaFileListFlavor) &&
+                            isPointInOpenDrawer(dtde.dropTargetContext.component, dtde.location)
+                        if (!allowed) {
                             dtde.rejectDrop()
                             return
                         }
+                        var completed = false
                         try {
                             dtde.acceptDrop(java.awt.dnd.DnDConstants.ACTION_COPY)
                             @Suppress("UNCHECKED_CAST")
-                            val dropped = dtde.transferable.getTransferData(java.awt.datatransfer.DataFlavor.javaFileListFlavor) as? List<File>
-                            if (!dropped.isNullOrEmpty()) {
-                                WatchPartyChatManager.ingestMediaFiles(dropped)
+                            val dropped = dtde.transferable.getTransferData(java.awt.datatransfer.DataFlavor.javaFileListFlavor) as? List<*>
+                            val files = dropped.orEmpty().filterIsInstance<File>()
+                            if (files.isNotEmpty()) {
+                                WatchPartyChatManager.handlePickedOrDroppedFiles(files)
                             }
-                            dtde.dropComplete(true)
+                            completed = true
                         } catch (_: Throwable) {
-                            dtde.dropComplete(false)
+                            completed = false
+                        } finally {
+                            try { dtde.dropComplete(completed) } catch (_: Throwable) {}
                         }
                     }
                 }
-                val previousTarget = window.dropTarget
-                val target = java.awt.dnd.DropTarget(window, java.awt.dnd.DnDConstants.ACTION_COPY, dropListener, true)
-                window.dropTarget = target
+
+                // Recursively attach DropTarget across window, contentPane, and every child component
+                // (including Compose Desktop's SkiaLayer and dynamically added/swapped children).
+                val previousTargets = java.util.IdentityHashMap<java.awt.Component, java.awt.dnd.DropTarget?>()
+                val installedTargets = java.util.IdentityHashMap<java.awt.Component, java.awt.dnd.DropTarget>()
+                val watchedContainers = java.util.Collections.newSetFromMap(java.util.IdentityHashMap<java.awt.Container, Boolean>())
+
+                lateinit var attachRecursive: (java.awt.Component) -> Unit
+                lateinit var detachRecursive: (java.awt.Component) -> Unit
+
+                val containerWatcher = object : java.awt.event.ContainerListener {
+                    override fun componentAdded(e: java.awt.event.ContainerEvent) {
+                        attachRecursive(e.child)
+                    }
+
+                    override fun componentRemoved(e: java.awt.event.ContainerEvent) {
+                        detachRecursive(e.child)
+                    }
+                }
+
+                attachRecursive = { comp ->
+                    if (!installedTargets.containsKey(comp)) {
+                        previousTargets[comp] = comp.dropTarget
+                        val dt = java.awt.dnd.DropTarget(comp, java.awt.dnd.DnDConstants.ACTION_COPY, dropListener, true)
+                        comp.dropTarget = dt
+                        installedTargets[comp] = dt
+                    }
+                    if (comp is java.awt.Container) {
+                        if (watchedContainers.add(comp)) {
+                            comp.addContainerListener(containerWatcher)
+                        }
+                        for (child in comp.components) {
+                            attachRecursive(child)
+                        }
+                    }
+                }
+
+                detachRecursive = { comp ->
+                    if (comp is java.awt.Container) {
+                        if (watchedContainers.remove(comp)) {
+                            try { comp.removeContainerListener(containerWatcher) } catch (_: Throwable) {}
+                        }
+                        for (child in comp.components) {
+                            detachRecursive(child)
+                        }
+                    }
+                    val dt = installedTargets.remove(comp)
+                    if (dt != null) {
+                        try { dt.removeDropTargetListener(dropListener) } catch (_: Throwable) {}
+                        val prev = previousTargets.remove(comp)
+                        try { comp.dropTarget = prev } catch (_: Throwable) {}
+                    }
+                }
+
+                attachRecursive(window)
                 onDispose {
                     WatchPartyChatManager.isDragOverChatDrawer = false
-                    try { target.removeDropTargetListener(dropListener) } catch (_: Throwable) {}
-                    try { window.dropTarget = previousTarget } catch (_: Throwable) {}
+                    detachRecursive(window)
+                    previousTargets.clear()
+                    installedTargets.clear()
+                    watchedContainers.clear()
                 }
             }
 

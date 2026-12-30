@@ -2371,6 +2371,23 @@ fun DesktopHomeScreen(
         }
     }
 
+    // Wire "Transfer & Leave" strictly after WatchPartyChatManager clears B's chat-host ownership.
+    DisposableEffect(Unit) {
+        WatchPartyChatManager.onLeaveWatchPartyAfterTransfer = {
+            coroutineScope.launch {
+                if (WatchPartyHostManager.isActive) {
+                    WatchPartyHostManager.stopHostSession("host_transferred_left")
+                }
+                if (activeGuestWatchPartySession != null) {
+                    activeGuestWatchPartySession = null
+                }
+            }
+        }
+        onDispose {
+            WatchPartyChatManager.onLeaveWatchPartyAfterTransfer = null
+        }
+    }
+
     LaunchedEffect(isInWatchParty) {
         if (isInWatchParty) {
             wasInWatchParty = true

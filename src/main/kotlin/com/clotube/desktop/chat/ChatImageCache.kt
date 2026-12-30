@@ -28,6 +28,12 @@ object ChatImageCache {
         map.remove(mediaId)?.let { currentBytes = (currentBytes - it.byteSize).coerceAtLeast(0L) }
     }
 
+    fun evictAll(mediaIds: Collection<String>) = synchronized(lock) {
+        for (id in mediaIds) {
+            map.remove(id)?.let { currentBytes = (currentBytes - it.byteSize).coerceAtLeast(0L) }
+        }
+    }
+
     fun put(mediaId: String, bitmap: ImageBitmap) {
         val estimated = (bitmap.width.toLong() * bitmap.height.toLong() * 4L).coerceAtLeast(1024L)
         if (estimated > MAX_BYTES / 2L) return

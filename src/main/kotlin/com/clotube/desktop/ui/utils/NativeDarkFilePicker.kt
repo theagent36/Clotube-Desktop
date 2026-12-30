@@ -48,6 +48,165 @@ object NativeDarkFilePicker {
         }
     }
 
+    fun pickChatMediaFiles(
+        title: String = "Select Images or Video (Up to 20 Images, Max 10 MB Video)",
+        onFilesSelected: (List<File>) -> Unit
+    ) {
+        pickMultipleFiles(
+            title = title,
+            filters = listOf(
+                "Supported Media (*.jpg;*.jpeg;*.png;*.webp;*.gif;*.mp4;*.webm;*.mov)" to "*.jpg;*.jpeg;*.png;*.webp;*.gif;*.mp4;*.webm;*.mov",
+                "Images (*.jpg;*.jpeg;*.png;*.webp;*.gif)" to "*.jpg;*.jpeg;*.png;*.webp;*.gif",
+                "Videos (*.mp4;*.webm;*.mov)" to "*.mp4;*.webm;*.mov"
+            ),
+            onFilesSelected = onFilesSelected
+        )
+    }
+
+    fun pickMultipleFiles(
+        title: String,
+        filters: List<Pair<String, String>>,
+        onFilesSelected: (List<File>) -> Unit
+    ) {
+        thread(isDaemon = true, name = "Clotube-NativeDarkFilePicker-Multi") {
+            val selectedFiles = try {
+                showNativeWindowsDarkDialogMulti(title, filters)
+            } catch (t: Throwable) {
+                System.err.println("[NativeDarkFilePicker] Error showing multi-select native dialog: ${t.message}")
+                emptyList()
+            }
+
+            if (selectedFiles.isNotEmpty()) {
+                SwingUtilities.invokeLater {
+                    onFilesSelected(selectedFiles)
+                }
+            }
+        }
+    }
+
+    private fun showNativeWindowsDarkDialogMulti(
+        title: String,
+        filters: List<Pair<String, String>>
+    ): List<File> {
+        val ole32 = NativeLibrary.getInstance("ole32")
+        val coInitializeEx = ole32.getFunction("CoInitializeEx")
+        val coCreateInstance = ole32.getFunction("CoCreateInstance")
+        val coTaskMemFree = ole32.getFunction("CoTaskMemFree")
+        val coUninitialize = ole32.getFunction("CoUninitialize")
+
+        // Initialize Single-Threaded Apartment for Windows Shell COM UI.
+        val hrCoInit = (coInitializeEx.invoke(
+            Int::class.java,
+            arrayOf(Pointer.NULL, 2 /* COINIT_APARTMENTTHREADED */)
+        ) as? Number)?.toInt() ?: -1
+        val shouldUninit = hrCoInit == 0 || hrCoInit == 1
+
+        try {
+            val clsid = parseGuid("DC1C5A9C-E88A-4DDE-A5A1-60F82A20AEF7") // CLSID_FileOpenDialog
+            val iid = parseGuid("D57C7288-D4AD-4768-BE02-9D969532D960")   // IID_IFileOpenDialog
+
+            val pDialogMem = Memory(Native.POINTER_SIZE.toLong())
+            val hrCreate = coCreateInstance.invoke(
+                Int::class.java,
+                arrayOf(clsid, Pointer.NULL, 1 /* CLSCTX_INPROC_SERVER */, iid, pDialogMem)
+            ) as Int
+
+            if (hrCreate != 0) return emptyList()
+            val pDialog = pDialogMem.getPointer(0) ?: return emptyList()
+
+            // Keep wide-string filter buffers pinned until after Show returns.
+            val pinnedFilterStrings = ArrayList<Memory>(filters.size * 2)
+            try {
+                // IFileDialog::SetTitle = Index 17
+                val titleMem = Memory(((title.length + 1) * 2).toLong()).apply { setWideString(0, title) }
+                callVTable(pDialog, 17, pDialog, titleMem)
+
+                if (filters.isNotEmpty()) {
+                    val filterSpecMem = Memory((filters.size * 2 * Native.POINTER_SIZE).toLong())
+                    for (i in filters.indices) {
+                        val (label, spec) = filters[i]
+                        val mLabel = Memory(((label.length + 1) * 2).toLong()).apply { setWideString(0, label) }
+                        val mSpec = Memory(((spec.length + 1) * 2).toLong()).apply { setWideString(0, spec) }
+                        pinnedFilterStrings.add(mLabel)
+                        pinnedFilterStrings.add(mSpec)
+                        filterSpecMem.setPointer((i * 2L) * Native.POINTER_SIZE, mLabel)
+                        filterSpecMem.setPointer((i * 2L + 1) * Native.POINTER_SIZE, mSpec)
+                    }
+                    callVTable(pDialog, 4, pDialog, filters.size, filterSpecMem) // SetFileTypes
+                    callVTable(pDialog, 5, pDialog, 1) // SetFileTypeIndex (1-based)
+                }
+
+                // FOS_FORCEFILESYSTEM (0x40) | FOS_FILEMUSTEXIST (0x1000) | FOS_ALLOWMULTISELECT (0x200)
+                val optMem = Memory(4)
+                callVTable(pDialog, 10, pDialog, optMem) // GetOptions
+                val currentOpt = optMem.getInt(0)
+                callVTable(pDialog, 9, pDialog, currentOpt or 0x00000040 or 0x00001000 or 0x00000200) // SetOptions
+
+                // IModalWindow::Show = Index 3 with active dark HWND
+                val hwnd = User32.INSTANCE.GetActiveWindow()
+                val hwndPtr = hwnd?.pointer ?: Pointer.NULL
+                val hrShow = callVTable(pDialog, 3, pDialog, hwndPtr)
+                if (hrShow != 0) return emptyList()
+
+                // IFileOpenDialog::GetResults = Index 27 (IShellItemArray**)
+                val pArrayMem = Memory(Native.POINTER_SIZE.toLong())
+                val hrResults = callVTable(pDialog, 27, pDialog, pArrayMem)
+                if (hrResults != 0) return emptyList()
+                val pArray = pArrayMem.getPointer(0) ?: return emptyList()
+
+                val results = ArrayList<File>()
+                try {
+                    // IShellItemArray::GetCount = Index 7
+                    val countMem = Memory(4)
+                    val hrCount = callVTable(pArray, 7, pArray, countMem)
+                    if (hrCount != 0) return emptyList()
+                    val count = countMem.getInt(0).coerceAtLeast(0)
+
+                    for (i in 0 until count) {
+                        val pItemMem = Memory(Native.POINTER_SIZE.toLong())
+                        // IShellItemArray::GetItemAt = Index 8
+                        val hrItem = callVTable(pArray, 8, pArray, i, pItemMem)
+                        if (hrItem != 0) continue
+                        val pItem = pItemMem.getPointer(0) ?: continue
+                        try {
+                            val ppszPathMem = Memory(Native.POINTER_SIZE.toLong())
+                            // IShellItem::GetDisplayName = Index 5 (SIGDN_FILESYSPATH = 0x80058000)
+                            val hrPath = callVTable(pItem, 5, pItem, 0x80058000.toInt(), ppszPathMem)
+                            if (hrPath == 0) {
+                                val pathPtr = ppszPathMem.getPointer(0)
+                                if (pathPtr != null) {
+                                    try {
+                                        val path = pathPtr.getWideString(0)
+                                        if (!path.isNullOrBlank()) {
+                                            results.add(File(path))
+                                        }
+                                    } finally {
+                                        coTaskMemFree.invoke(arrayOf(pathPtr))
+                                    }
+                                }
+                            }
+                        } finally {
+                            // IShellItem::Release = Index 2
+                            callVTable(pItem, 2, pItem)
+                        }
+                    }
+                } finally {
+                    // IShellItemArray::Release = Index 2
+                    callVTable(pArray, 2, pArray)
+                }
+                return results
+            } finally {
+                pinnedFilterStrings.clear()
+                // IFileOpenDialog::Release = Index 2
+                callVTable(pDialog, 2, pDialog)
+            }
+        } finally {
+            if (shouldUninit) {
+                coUninitialize.invoke(emptyArray())
+            }
+        }
+    }
+
     private fun showNativeWindowsDarkDialog(
         title: String,
         filters: List<Pair<String, String>>
