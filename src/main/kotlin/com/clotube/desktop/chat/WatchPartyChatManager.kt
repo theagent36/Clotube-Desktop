@@ -8,8 +8,10 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asSkiaBitmap
 import androidx.compose.ui.graphics.toComposeImageBitmap
+import com.clotube.desktop.data.ChatNotificationSound
 import com.clotube.desktop.data.DesktopAppSettings
 import com.clotube.desktop.data.DesktopProfileManager
+import com.clotube.desktop.lifecycle.AppLifecycleManager
 import com.clotube.desktop.media.DirectMemoryVideoPlayer
 import com.clotube.desktop.media.LanShareServer
 import com.clotube.desktop.media.LibMpvLoader
@@ -17,14 +19,12 @@ import com.clotube.desktop.media.LibMpvVideoPlayer
 import com.clotube.desktop.media.VideoEngineType
 import com.clotube.desktop.media.VideoPlayer
 import com.clotube.desktop.media.VideoPlayerConfig
+import com.clotube.desktop.media.WatchPartySyncController
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import org.jetbrains.skia.ColorAlphaType
 import org.jetbrains.skia.ColorType
@@ -33,11 +33,7 @@ import org.jetbrains.skia.ImageInfo
 import java.awt.image.BufferedImage
 import java.io.ByteArrayOutputStream
 import java.io.File
-import java.net.Inet4Address
-import java.net.InetAddress
 import java.util.UUID
-import java.util.concurrent.CountDownLatch
-import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import javax.imageio.ImageIO
@@ -99,60 +95,6 @@ object WatchPartyChatManager {
         val rejectedCount: Int
     )
 
-    enum class TransferPhase {
-        IDLE,
-        OFFERING,
-        SYNCING,
-        PROBING,
-        COMMITTING,
-        FAILED,
-        COMPLETED
-    }
-
-    data class ActiveTransferState(
-        val phase: TransferPhase = TransferPhase.IDLE,
-        val offerId: String = "",
-        val transferEpoch: Long = 0L,
-        val targetPeerId: String = "",
-        val targetDisplayName: String = "",
-        val progressLabel: String = "",
-        val bytesTransferred: Long = 0L,
-        val totalBytes: Long = 0L,
-        val errorMessage: String? = null,
-        val leaveAfterTransfer: Boolean = false
-    )
-
-    data class IncomingTransferOfferState(
-        val offerId: String,
-        val transferEpoch: Long,
-        val fromPeerId: String,
-        val fromDisplayName: String,
-        val chatDataBytes: Long,
-        val mediaBytes: Long,
-        val messageCount: Long,
-        val mediaCount: Int,
-        val localHeapCapMb: Int,
-        val localMediaQuotaMb: Int,
-        val willDropMediaForQuota: Boolean,
-        val droppedMediaBytes: Long,
-        val selectableInterfaces: List<LanShareServer.LanInterface>,
-        val expiresAtMs: Long
-    )
-
-    private val _activeTransferState = MutableStateFlow(ActiveTransferState())
-    val activeTransferState: StateFlow<ActiveTransferState> = _activeTransferState.asStateFlow()
-
-    private val _incomingTransferOffer = MutableStateFlow<IncomingTransferOfferState?>(null)
-    val incomingTransferOffer: StateFlow<IncomingTransferOfferState?> = _incomingTransferOffer.asStateFlow()
-
-    private val _eligibleTransferPeerIds = MutableStateFlow<Set<String>>(emptySet())
-    val eligibleTransferPeerIds: StateFlow<Set<String>> = _eligibleTransferPeerIds.asStateFlow()
-
-    private val _isTransferInProgress = MutableStateFlow(false)
-    val isTransferInProgress: StateFlow<Boolean> = _isTransferInProgress.asStateFlow()
-
-    @Volatile var onLeaveWatchPartyAfterTransfer: (() -> Unit)? = null
-
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val lifecycleLock = Any()
 
@@ -200,7 +142,17 @@ object WatchPartyChatManager {
         private set
     var hostPin by mutableStateOf("")
         private set
-    var requireApproval by mutableStateOf(true)
+    var requireApproval by mutableStateOf(DesktopAppSettings.state.chatRequireApprovalDefault)
+        private set
+    var openToWatchParty by mutableStateOf(DesktopAppSettings.state.chatOpenToWatchPartyDefault)
+        private set
+    var openToWatchPartyError by mutableStateOf("")
+        private set
+    var activeOpenChatOffer by mutableStateOf<WatchPartySyncController.OpenChatAnnouncement?>(null)
+        private set
+    var isJoiningOpenChat by mutableStateOf(false)
+        private set
+    var openChatJoinError by mutableStateOf("")
         private set
     var hostError by mutableStateOf("")
         private set
@@ -320,26 +272,349 @@ object WatchPartyChatManager {
     @Volatile private var activeBatchUploadJob: Job? = null
     private val batchUploadCancelled = AtomicBoolean(false)
     private val noticeSequence = AtomicLong(0L)
-    private val transferEpochCounter = AtomicLong(0L)
-    private val transferResetSeq = AtomicLong(0L)
-    private val transferredAway = AtomicBoolean(false)
-    @Volatile private var stagingServerHandle: ChatServerLauncher.ChatServerHandle? = null
-    @Volatile private var stagingBootstrapSecret: String = ""
-    @Volatile private var stagingOfferId: String = ""
-    @Volatile private var stagingTransferEpoch: Long = 0L
-    @Volatile private var stagingPromotedLatch: CountDownLatch? = null
-    @Volatile private var outgoingOfferTimeoutJob: Job? = null
-    @Volatile private var pendingLeaveAfterTransfer: Boolean = false
-    @Volatile private var pendingHostOfferId: String = ""
-    @Volatile private var pendingHostOfferEpoch: Long = 0L
-    @Volatile private var pendingHostTargetPeerId: String = ""
-    @Volatile private var pendingHostTargetDisplayName: String = ""
-    private val ineligibleTransferPeers = ConcurrentHashMap.newKeySet<String>()
     private val uploadSlotLock = Any()
     private val draftsLock = Any()
     private val inFlightThumbs = ConcurrentHashMap.newKeySet<String>()
+    private val dismissedOpenChatIds = ConcurrentHashMap.newKeySet<String>()
+    private val pendingOpenChatJoins = ConcurrentHashMap<String, PendingOpenChatJoin>()
     private val chatToastListeners = CopyOnWriteArrayList<(senderDisplayName: String, preview: String) -> Unit>()
     private val thumbBitmapState = mutableStateOf(0) // bump to trigger Compose reads after thumb load
+
+    @Volatile private var attachedSyncController: WatchPartySyncController? = null
+    @Volatile private var activeOpenChatSessionId: String = ""
+
+    private data class PendingOpenChatJoin(
+        val chatSessionId: String,
+        val keyPair: java.security.KeyPair,
+        val pin: String,
+        val accountUsername: String,
+        val nickname: String
+    )
+
+    val syncOpenChatListener: WatchPartySyncController.Listener = object : WatchPartySyncController.Listener {
+        override fun onJoinState(posMs: Long, isPlaying: Boolean, seq: Long) {
+            onWatchPartySyncConnected(attachedSyncController)
+        }
+
+        override fun onOpenChatAnnounced(announcement: WatchPartySyncController.OpenChatAnnouncement) {
+            handleOpenChatAnnounced(announcement)
+        }
+
+        override fun onOpenChatUnannounced(chatSessionId: String) {
+            handleOpenChatUnannounced(chatSessionId)
+        }
+
+        override fun onOpenChatAnnounceRejected(
+            existingAnnouncement: WatchPartySyncController.OpenChatAnnouncement?,
+            reason: String
+        ) {
+            handleOpenChatAnnounceRejected(existingAnnouncement)
+        }
+
+        override fun onOpenChatJoinRequest(
+            chatSessionId: String,
+            reqId: String,
+            requesterPeerId: String,
+            requesterName: String,
+            clientPubKey: String
+        ) {
+            handleOpenChatJoinRequest(chatSessionId, reqId, requesterPeerId, clientPubKey)
+        }
+
+        override fun onOpenChatJoinGrant(
+            chatSessionId: String,
+            reqId: String,
+            serverPubKey: String,
+            encIv: String,
+            encPayload: String,
+            error: String
+        ) {
+            handleOpenChatJoinGrant(chatSessionId, reqId, serverPubKey, encIv, encPayload, error)
+        }
+    }
+
+    fun attachWatchPartySync(controller: WatchPartySyncController?) {
+        if (controller == null) return
+        if (attachedSyncController === controller) {
+            if (isHosting && openToWatchParty) publishOpenChatIfPossible()
+            return
+        }
+        attachedSyncController = controller
+        controller.currentOpenChatAnnouncement()?.let { existing ->
+            val localPeerId = controller.currentLocalPeerId()
+            if (localPeerId.isEmpty() || existing.hostPeerId != localPeerId) {
+                handleOpenChatAnnounced(existing)
+            }
+        }
+        if (isHosting && openToWatchParty) {
+            publishOpenChatIfPossible()
+        }
+    }
+
+    fun detachWatchPartySync(controller: WatchPartySyncController?) {
+        if (controller == null) return
+        if (attachedSyncController !== controller) return
+        attachedSyncController = null
+    }
+
+    fun onWatchPartySyncConnected(controller: WatchPartySyncController?) {
+        val target = controller ?: attachedSyncController ?: return
+        if (attachedSyncController !== target) {
+            attachedSyncController = target
+        }
+        if (isHosting && openToWatchParty) {
+            publishOpenChatIfPossible()
+        }
+    }
+
+    fun updateOpenToWatchParty(enabled: Boolean) {
+        openToWatchPartyError = ""
+        openToWatchParty = enabled
+        if (!isHosting) return
+        if (enabled) {
+            publishOpenChatIfPossible()
+        } else {
+            withdrawOpenChatIfPossible()
+        }
+    }
+
+    fun dismissOpenChatOffer() {
+        val offer = activeOpenChatOffer
+        if (offer != null) {
+            dismissedOpenChatIds.add(offer.chatSessionId)
+            pendingOpenChatJoins.entries.removeIf { it.value.chatSessionId == offer.chatSessionId }
+        }
+        activeOpenChatOffer = null
+        isJoiningOpenChat = false
+        openChatJoinError = ""
+    }
+
+    fun clearOpenChatJoinError() {
+        openChatJoinError = ""
+    }
+
+    fun requestJoinOpenChat(
+        pin: String,
+        accountUsername: String,
+        nickname: String
+    ) {
+        val offer = activeOpenChatOffer ?: return
+        val sync = attachedSyncController
+        if (sync == null || !sync.isRunning()) {
+            openChatJoinError = "Not connected to the Watch Party host."
+            return
+        }
+        if (isJoiningOpenChat) return
+
+        val cleanPin = ChatProtocolConstants.sanitizePin(pin)
+        if (offer.requirePin && cleanPin.length < ChatProtocolConstants.MIN_PIN_LENGTH) {
+            openChatJoinError = "Enter the 4–6 digit Room PIN."
+            return
+        }
+
+        val cleanAccount = ChatProtocolConstants.sanitizeAccountUsername(accountUsername, fallback = "Viewer")
+        val cleanDisplay = ChatProtocolConstants.resolveDisplayName(nickname, cleanAccount, fallback = cleanAccount)
+        val kp = try {
+            WatchPartyChatCrypto.generateX25519KeyPair()
+        } catch (_: Exception) {
+            openChatJoinError = "Unable to start secure chat join."
+            return
+        }
+        val reqId = "jr_${WatchPartyChatCrypto.generateRandomToken(12)}"
+        pendingOpenChatJoins[reqId] = PendingOpenChatJoin(
+            chatSessionId = offer.chatSessionId,
+            keyPair = kp,
+            pin = cleanPin,
+            accountUsername = cleanAccount,
+            nickname = cleanDisplay
+        )
+        isJoiningOpenChat = true
+        openChatJoinError = ""
+
+        val sent = sync.requestOpenChatJoin(
+            chatSessionId = offer.chatSessionId,
+            reqId = reqId,
+            clientPubKey = WatchPartyChatCrypto.encodePublicKey(kp.public)
+        )
+        if (!sent) {
+            pendingOpenChatJoins.remove(reqId)
+            isJoiningOpenChat = false
+            openChatJoinError = "Unable to reach the Watch Party host."
+            return
+        }
+
+        scope.launch {
+            delay(10_000L)
+            if (pendingOpenChatJoins.remove(reqId) != null) {
+                isJoiningOpenChat = false
+                openChatJoinError = "Chat host did not respond in time. Try again."
+            }
+        }
+    }
+
+    private fun publishOpenChatIfPossible() {
+        val sync = attachedSyncController ?: return
+        if (!isHosting || !openToWatchParty || !sync.isRunning()) return
+        val sessionId = activeOpenChatSessionId.ifBlank {
+            "chat_${WatchPartyChatCrypto.generateRandomToken(12)}".also { activeOpenChatSessionId = it }
+        }
+        sync.announceOpenChat(
+            chatSessionId = sessionId,
+            roomTitle = roomTitle,
+            requirePin = hostPin.length >= ChatProtocolConstants.MIN_PIN_LENGTH
+        )
+    }
+
+    private fun withdrawOpenChatIfPossible() {
+        val sessionId = activeOpenChatSessionId
+        if (sessionId.isBlank()) return
+        attachedSyncController?.unannounceOpenChat(sessionId)
+    }
+
+    private fun handleOpenChatAnnounced(announcement: WatchPartySyncController.OpenChatAnnouncement) {
+        if (isHosting && activeOpenChatSessionId.isNotBlank() && announcement.chatSessionId == activeOpenChatSessionId) {
+            return
+        }
+        if (announcement.chatSessionId in dismissedOpenChatIds) {
+            return
+        }
+        val prevId = activeOpenChatOffer?.chatSessionId
+        activeOpenChatOffer = announcement
+        if (prevId != announcement.chatSessionId) {
+            isJoiningOpenChat = false
+            openChatJoinError = ""
+        }
+    }
+
+    private fun handleOpenChatUnannounced(chatSessionId: String) {
+        dismissedOpenChatIds.remove(chatSessionId)
+        pendingOpenChatJoins.entries.removeIf { it.value.chatSessionId == chatSessionId }
+        if (activeOpenChatOffer?.chatSessionId == chatSessionId) {
+            activeOpenChatOffer = null
+            isJoiningOpenChat = false
+            openChatJoinError = ""
+        }
+    }
+
+    private fun handleOpenChatAnnounceRejected(existing: WatchPartySyncController.OpenChatAnnouncement?) {
+        openToWatchParty = false
+        openToWatchPartyError = if (existing != null) {
+            "A party chat by ${existing.hostDisplayName} is already open in this Watch Party."
+        } else {
+            "Another party chat is already open in this Watch Party."
+        }
+    }
+
+    private fun handleOpenChatJoinRequest(
+        chatSessionId: String,
+        reqId: String,
+        requesterPeerId: String,
+        clientPubKey: String
+    ) {
+        val sync = attachedSyncController ?: return
+        if (!isHosting || !openToWatchParty || activeOpenChatSessionId != chatSessionId || hostInviteUrl.isBlank()) {
+            sync.sendOpenChatJoinGrant(
+                chatSessionId = chatSessionId,
+                reqId = reqId,
+                targetPeerId = requesterPeerId,
+                serverPubKey = "",
+                encIv = "",
+                encPayload = "",
+                error = "That party chat is no longer open."
+            )
+            return
+        }
+        val currentInvite = hostInviteUrl
+        scope.launch(Dispatchers.IO) {
+            try {
+                val sealed = WatchPartyChatCrypto.sealOpenChatInvite(
+                    inviteUrl = currentInvite,
+                    clientPubKeyBase64 = clientPubKey,
+                    chatSessionId = chatSessionId,
+                    reqId = reqId,
+                    targetPeerId = requesterPeerId
+                )
+                sync.sendOpenChatJoinGrant(
+                    chatSessionId = chatSessionId,
+                    reqId = reqId,
+                    targetPeerId = requesterPeerId,
+                    serverPubKey = sealed.serverPubKey,
+                    encIv = sealed.ivBase64,
+                    encPayload = sealed.ciphertextBase64
+                )
+            } catch (_: Exception) {
+                sync.sendOpenChatJoinGrant(
+                    chatSessionId = chatSessionId,
+                    reqId = reqId,
+                    targetPeerId = requesterPeerId,
+                    serverPubKey = "",
+                    encIv = "",
+                    encPayload = "",
+                    error = "Failed to verify join request."
+                )
+            }
+        }
+    }
+
+    private fun handleOpenChatJoinGrant(
+        chatSessionId: String,
+        reqId: String,
+        serverPubKey: String,
+        encIv: String,
+        encPayload: String,
+        error: String
+    ) {
+        val pending = pendingOpenChatJoins.remove(reqId) ?: return
+        if (pending.chatSessionId != chatSessionId) return
+        if (error.isNotBlank()) {
+            isJoiningOpenChat = false
+            openChatJoinError = error
+            return
+        }
+        scope.launch(Dispatchers.IO) {
+            val localPeerId = attachedSyncController?.currentLocalPeerId().orEmpty()
+            if (localPeerId.isEmpty()) {
+                isJoiningOpenChat = false
+                openChatJoinError = "Missing Watch Party peer identity."
+                return@launch
+            }
+            val inviteUrl = try {
+                WatchPartyChatCrypto.openSealedOpenChatInvite(
+                    clientPrivateKey = pending.keyPair.private,
+                    serverPubKeyBase64 = serverPubKey,
+                    ivBase64 = encIv,
+                    ciphertextBase64 = encPayload,
+                    chatSessionId = chatSessionId,
+                    reqId = reqId,
+                    expectedLocalPeerId = localPeerId
+                )
+            } catch (_: Exception) {
+                isJoiningOpenChat = false
+                openChatJoinError = "Could not decrypt chat invite."
+                return@launch
+            }
+            val parsed = ChatProtocolConstants.parseInviteUrl(inviteUrl)
+            if (parsed == null || parsed.roomKeyB64.isNullOrBlank()) {
+                isJoiningOpenChat = false
+                openChatJoinError = "Received an invalid chat invite."
+                return@launch
+            }
+            isJoiningOpenChat = false
+            openChatJoinError = ""
+            val joined = joinWithInvite(
+                inviteInput = inviteUrl,
+                pin = pending.pin,
+                accountUsername = pending.accountUsername,
+                nickname = pending.nickname
+            )
+            if (joined) {
+                activeOpenChatOffer = null
+                openDrawer()
+            } else {
+                openChatJoinError = connectionError.ifBlank { "Unable to join party chat." }
+            }
+        }
+    }
 
     fun addChatToastListener(listener: (senderDisplayName: String, preview: String) -> Unit): () -> Unit {
         chatToastListeners.add(listener)
@@ -457,13 +732,29 @@ object WatchPartyChatManager {
 
     fun refreshInterfaces() {
         availableInterfaces = LanShareServer.listLanInterfaces()
+        val preferred = DesktopAppSettings.sanitizePreferredAdapter(DesktopAppSettings.state.chatPreferredAdapter)
         if (selectedInterfaceAddress == null || availableInterfaces.none { it.address == selectedInterfaceAddress }) {
-            selectedInterfaceAddress = availableInterfaces.firstOrNull()?.address
+            selectedInterfaceAddress = preferred
+                .takeIf { pref -> pref.isNotEmpty() && availableInterfaces.any { it.address == pref } }
+                ?: availableInterfaces.firstOrNull()?.address
         }
     }
 
     fun selectInterfaceAddress(address: String?) {
         selectedInterfaceAddress = address
+    }
+
+    /**
+     * Updates the selected adapter immediately if available in private LAN interfaces,
+     * falling back to auto-selection if empty/offline.
+     */
+    fun applyPreferredInterfaceAddress(address: String?) {
+        val clean = DesktopAppSettings.sanitizePreferredAdapter(address)
+        if (clean.isEmpty()) {
+            selectedInterfaceAddress = availableInterfaces.firstOrNull()?.address
+        } else if (availableInterfaces.any { it.address == clean }) {
+            selectedInterfaceAddress = clean
+        }
     }
 
     fun refreshSavedArchives() {
@@ -479,6 +770,34 @@ object WatchPartyChatManager {
             ChatHistorySpillStore.deleteSavedArchive(historyRootDir, roomArchiveId)
             try { dpapiKeyFile(roomArchiveId).delete() } catch (_: Exception) {}
             refreshSavedArchives()
+        }
+    }
+
+    fun deleteAllSavedArchives(onComplete: ((Int, Long) -> Unit)? = null) {
+        scope.launch(Dispatchers.IO) {
+            val currentArchives = ChatHistorySpillStore.listSavedArchives(historyRootDir)
+            val totalCount = currentArchives.size
+            val totalBytes = currentArchives.sumOf { it.diskBytes }
+            for (archive in currentArchives) {
+                ChatHistorySpillStore.deleteSavedArchive(historyRootDir, archive.roomArchiveId)
+                try { dpapiKeyFile(archive.roomArchiveId).delete() } catch (_: Exception) {}
+            }
+            refreshSavedArchives()
+            onComplete?.invoke(totalCount, totalBytes)
+        }
+    }
+
+    internal fun shouldNotifyIncomingMessage(
+        senderPeerId: String,
+        myPeerId: String,
+        isDrawerOpen: Boolean,
+        isAppActive: Boolean
+    ): Boolean = senderPeerId != myPeerId && (!isDrawerOpen || !isAppActive)
+
+    fun clearUnreadIfViewing() {
+        if (isDrawerOpen && AppLifecycleManager.isAppActive) {
+            unreadCount = 0
+            unreadMentionCount = 0
         }
     }
 
@@ -535,7 +854,8 @@ object WatchPartyChatManager {
         accountUsername: String,
         nickname: String,
         pin: String = hostPin,
-        requireApproval: Boolean = this.requireApproval,
+        requireApproval: Boolean = DesktopAppSettings.state.chatRequireApprovalDefault,
+        openToWatchParty: Boolean = DesktopAppSettings.state.chatOpenToWatchPartyDefault,
         heapCapMb: Int = DesktopAppSettings.state.chatHeapCapMb,
         mediaQuotaMb: Int = DesktopAppSettings.state.chatMediaQuotaMb,
         keepHistoryOnExit: Boolean = DesktopAppSettings.state.chatKeepHistoryOnExit,
@@ -630,7 +950,6 @@ object WatchPartyChatManager {
             val roomKeyBytes = unlockedResumeKey ?: WatchPartyChatCrypto.generateRoomContentKey()
             try {
                 suppressNextHostClosedNotice = false
-                transferredAway.set(false)
                 securityAlerts = emptyList()
                 pendingKnocks = emptyList()
                 lastGeneratedRecoveryKey = ""
@@ -685,8 +1004,14 @@ object WatchPartyChatManager {
                 hostPin = cleanPin
                 roomSafetyFingerprint = WatchPartyChatCrypto.safetyFingerprint(roomKeyBytes)
                 this@WatchPartyChatManager.requireApproval = requireApproval
+                this@WatchPartyChatManager.openToWatchParty = openToWatchParty
+                this@WatchPartyChatManager.openToWatchPartyError = ""
+                this@WatchPartyChatManager.activeOpenChatSessionId = "chat_${WatchPartyChatCrypto.generateRandomToken(12)}"
                 this@WatchPartyChatManager.roomTitle = cleanTitle
                 isSelfChatHost = true
+                if (openToWatchParty) {
+                    publishOpenChatIfPossible()
+                }
 
                 // Automatically join our own Chat Server using the private bootstrap secret.
                 connectClientInternal(
@@ -773,6 +1098,9 @@ object WatchPartyChatManager {
         val clean = ChatProtocolConstants.sanitizePin(newPin)
         hostPin = clean
         serverHandle?.sendCommand(ChatControlCommand(cmd = "SET_PIN", pin = clean))
+        if (isHosting && openToWatchParty) {
+            publishOpenChatIfPossible()
+        }
     }
 
     fun updateRequireApproval(enabled: Boolean) {
@@ -830,7 +1158,11 @@ object WatchPartyChatManager {
             return
         }
         val client = chatClient ?: return
-        val converted = WatchPartyChatEmojiCatalog.convertAllShortcodes(rawText)
+        val converted = if (DesktopAppSettings.state.chatAutoConvertShortcodes) {
+            WatchPartyChatEmojiCatalog.convertAllShortcodes(rawText)
+        } else {
+            rawText
+        }
         val clean = ChatProtocolConstants.sanitizeMessageText(converted)
         if (clean.isEmpty()) return
 
@@ -1249,7 +1581,11 @@ object WatchPartyChatManager {
 
                 if (batchUploadCancelled.get()) return@launch
 
-                val converted = WatchPartyChatEmojiCatalog.convertAllShortcodes(rawText)
+                val converted = if (DesktopAppSettings.state.chatAutoConvertShortcodes) {
+                    WatchPartyChatEmojiCatalog.convertAllShortcodes(rawText)
+                } else {
+                    rawText
+                }
                 val cleanText = ChatProtocolConstants.sanitizeMessageText(converted)
                 val resolved = ChatMentionHelper.resolveOutgoingMentions(
                     text = cleanText,
@@ -1603,7 +1939,11 @@ object WatchPartyChatManager {
                 target.senderAccountUsername.equals(myAccountUsername, ignoreCase = true))
         if (!isOwnMessage) return false
 
-        val converted = WatchPartyChatEmojiCatalog.convertAllShortcodes(rawNewText)
+        val converted = if (DesktopAppSettings.state.chatAutoConvertShortcodes) {
+            WatchPartyChatEmojiCatalog.convertAllShortcodes(rawNewText)
+        } else {
+            rawNewText
+        }
         val clean = ChatProtocolConstants.sanitizeMessageText(converted)
         // Reject whitespace-only edits ONLY when the message has no attachment.
         if (clean.isEmpty() && target.attachment == null) return false
@@ -1655,7 +1995,10 @@ object WatchPartyChatManager {
     }
 
     fun notifyTyping(isTyping: Boolean) {
-        chatClient?.sendTyping(isTyping)
+        val effectiveTyping = isTyping &&
+            DesktopAppSettings.state.chatShowTypingIndicator &&
+            AppLifecycleManager.isAppActive
+        chatClient?.sendTyping(effectiveTyping)
     }
 
     fun loadOlderMessages() {
@@ -2046,25 +2389,6 @@ object WatchPartyChatManager {
             suppressHostClosedNotice()
         }
 
-        // If this node previously transferred chat ownership away, NEVER emit CHAT_SERVER_CLOSED
-        // or touch the new Host's server — tear down only local client/UI state.
-        if (transferredAway.get() && serverHandle == null && !isHosting) {
-            discardActiveStagingServer()
-            val c = synchronized(lifecycleLock) {
-                val existing = chatClient
-                chatClient = null
-                existing
-            }
-            try { c?.close() } catch (_: Exception) {}
-            resetTransferStateClean()
-            resetClientState(ConnectionState.DISCONNECTED, "")
-            isDrawerOpen = false
-            isHostPanelOpen = false
-            isComposerFocused = false
-            return
-        }
-
-        discardActiveStagingServer()
         val hasAnythingToClean = synchronized(lifecycleLock) {
             isHosting ||
                 isStartingHost ||
@@ -2081,7 +2405,11 @@ object WatchPartyChatManager {
                 activeMediaPreview != null ||
                 pendingSnapshot != null ||
                 pendingImageAttachments.isNotEmpty() ||
-                activeClipPlayer != null
+                activeClipPlayer != null ||
+                activeOpenChatOffer != null ||
+                pendingOpenChatJoins.isNotEmpty() ||
+                dismissedOpenChatIds.isNotEmpty() ||
+                attachedSyncController != null
         }
         if (!hasAnythingToClean) return
 
@@ -2092,7 +2420,13 @@ object WatchPartyChatManager {
         try { liveFile?.delete() } catch (_: Throwable) {}
 
         stopHostingBlocking(reason = "watch_party_ended", resetPanelToChooser = true)
-        resetTransferStateClean()
+        dismissedOpenChatIds.clear()
+        pendingOpenChatJoins.clear()
+        activeOpenChatOffer = null
+        isJoiningOpenChat = false
+        openChatJoinError = ""
+        openToWatchPartyError = ""
+        attachedSyncController = null
         try { ChatImageCache.clear() } catch (_: Throwable) {}
         if (hadServerHandle) {
             try { refreshSavedArchives() } catch (_: Throwable) {}
@@ -2104,392 +2438,24 @@ object WatchPartyChatManager {
      * Flushes hot-RAM history inside the exit budget when `Keep history on exit` is ON.
      */
     fun shutdownOnExit() {
-        discardActiveStagingServer()
         releaseActiveClipPlayer()
         WatchPartyChatSoundPlayer.release()
         val liveFile = activeMediaPreview?.localFile
         activeMediaPreview = null
         try { liveFile?.delete() } catch (_: Throwable) {}
         stopHostingBlocking("app_exit")
-        resetTransferStateClean()
         cancelPendingBatchUpload()
         clearPendingImages()
         try { ChatImageCache.clear() } catch (_: Throwable) {}
         try { clientDownloadsDir.deleteRecursively() } catch (_: Throwable) {}
     }
 
-    // ==================== Live Chat Host Ownership Transfer Orchestration (Phase 2) ====================
-
-    fun markPeerTransferEligibility(peerId: String, eligible: Boolean) {
-        if (peerId.isBlank()) return
-        if (eligible) ineligibleTransferPeers.remove(peerId) else ineligibleTransferPeers.add(peerId)
-        recomputeEligibleTransferPeers()
-    }
-
-    private fun recomputeEligibleTransferPeers() {
-        val eligible = participants
-            .asSequence()
-            .filter { it.peerId.isNotBlank() && it.peerId != myPeerId && !it.isHost && it.peerId !in ineligibleTransferPeers }
-            .map { it.peerId }
-            .toSet()
-        _eligibleTransferPeerIds.value = eligible
-    }
-
-    private fun isPrivateTransferAdapter(address: String): Boolean {
-        val clean = address.trim()
-        if (clean.isEmpty() || clean == "0.0.0.0" || clean == "::") return false
-        val addr = try { InetAddress.getByName(clean) as? Inet4Address } catch (_: Exception) { return false } ?: return false
-        if (addr.isAnyLocalAddress || addr.isMulticastAddress) return false
-        if (addr.isLoopbackAddress) {
-            return hostBindAddress.isBlank() || hostBindAddress == "127.0.0.1"
-        }
-        return WatchPartyChatSecurity.isPrivateLanIpv4(addr) || WatchPartyChatSecurity.isTailscaleCgnatIpv4(addr)
-    }
-
-    private fun selectablePrivateAdapters(): List<LanShareServer.LanInterface> {
-        return LanShareServer.listLanInterfaces().filter { isPrivateTransferAdapter(it.address) }
-    }
-
-    /**
-     * Initiates a 5-phase live chat host ownership transfer from this Host (B) to [targetPeerId].
-     * When [leaveAfterTransfer] is true, Watch Party exit runs ONLY after ownership transfer
-     * succeeds and B's host flag is cleared; any decline/failure strictly aborts leave.
-     */
-    fun initiateHostTransfer(targetPeerId: String, leaveAfterTransfer: Boolean = false): Boolean {
-        if (!isHosting || serverHandle == null) return false
-        if (_isTransferInProgress.value) return false
-        if (targetPeerId.isBlank() || targetPeerId == myPeerId) return false
-        val client = chatClient ?: return false
-        val targetName = participants.firstOrNull { it.peerId == targetPeerId }?.displayName?.ifBlank { "Member" } ?: "Member"
-        val epoch = transferEpochCounter.incrementAndGet()
-        val offerId = "xfer_${UUID.randomUUID().toString().take(12)}"
-        val chatBytes = (heapStats.spilledDiskBytes + heapStats.hotEstimatedBytes).coerceAtLeast(0L)
-        val mediaBytes = heapStats.mediaDiskBytes.coerceAtLeast(0L)
-        val msgCount = maxOf(heapStats.lastSeq, messages.size.toLong()).coerceAtLeast(0L)
-        val mediaCount = messages.sumOf { it.allAttachments.size }
-
-        pendingHostOfferId = offerId
-        pendingHostOfferEpoch = epoch
-        pendingHostTargetPeerId = targetPeerId
-        pendingHostTargetDisplayName = targetName
-        pendingLeaveAfterTransfer = leaveAfterTransfer
-
-        _isTransferInProgress.value = true
-        _activeTransferState.value = ActiveTransferState(
-            phase = TransferPhase.OFFERING,
-            offerId = offerId,
-            transferEpoch = epoch,
-            targetPeerId = targetPeerId,
-            targetDisplayName = targetName,
-            progressLabel = "Offering host role to $targetName…",
-            totalBytes = chatBytes + mediaBytes,
-            leaveAfterTransfer = leaveAfterTransfer
-        )
-
-        client.sendTransferOffer(
-            TransferOfferDto(
-                offerId = offerId,
-                targetPeerId = targetPeerId,
-                chatDataBytes = chatBytes,
-                mediaBytes = mediaBytes,
-                messageCount = msgCount,
-                mediaCount = mediaCount,
-                roomArchiveId = hostRoomArchiveId,
-                transferEpoch = epoch,
-                expiresAtMs = System.currentTimeMillis() + ChatProtocolConstants.TRANSFER_OFFER_TTL_MS
-            )
-        )
-
-        outgoingOfferTimeoutJob?.cancel()
-        outgoingOfferTimeoutJob = scope.launch {
-            delay(ChatProtocolConstants.TRANSFER_OFFER_TTL_MS)
-            if (pendingHostOfferId == offerId && _activeTransferState.value.phase == TransferPhase.OFFERING) {
-                cancelOutgoingTransfer("Transfer offer timed out — $targetName did not respond.")
-            }
-        }
-        return true
-    }
-
-    fun cancelOutgoingTransfer(reason: String = "Transfer cancelled") {
-        outgoingOfferTimeoutJob?.cancel()
-        outgoingOfferTimeoutJob = null
-        val offerId = pendingHostOfferId
-        val targetName = pendingHostTargetDisplayName
-        pendingHostOfferId = ""
-        pendingHostOfferEpoch = 0L
-        pendingHostTargetPeerId = ""
-        pendingHostTargetDisplayName = ""
-        pendingLeaveAfterTransfer = false
-
-        if (offerId.isNotBlank()) {
-            serverHandle?.sendCommand(ChatControlCommand(cmd = "TRANSFER_CANCEL", offerId = offerId, reason = reason))
-        }
-        _isTransferInProgress.value = false
-        publishTransientTransferFailure(
-            offerId = offerId,
-            targetDisplayName = targetName,
-            error = reason.ifBlank { "Transfer cancelled" }
-        )
-    }
-
-    fun acceptIncomingTransfer(selectedBindAddress: String? = null): Boolean {
-        val offer = _incomingTransferOffer.value ?: return false
-        val client = chatClient ?: return false
-        if (_isTransferInProgress.value) return false
-
-        val adapters = offer.selectableInterfaces.ifEmpty { selectablePrivateAdapters() }
-        val chosenIp = selectedBindAddress?.takeIf { isPrivateTransferAdapter(it) }
-            ?: adapters.firstOrNull()?.address
-            ?: return false
-
-        val localHeapMb = ChatProtocolConstants.clampHeapCapMb(DesktopAppSettings.state.chatHeapCapMb)
-        val localQuotaMb = ChatProtocolConstants.clampMediaQuotaMb(DesktopAppSettings.state.chatMediaQuotaMb)
-        val localQuotaBytes = localQuotaMb * 1024L * 1024L
-        val willDrop = offer.mediaBytes > localQuotaBytes
-        val droppedBytes = (offer.mediaBytes - localQuotaBytes).coerceAtLeast(0L)
-        val transferToken = WatchPartyChatCrypto.generateRandomToken(32)
-        val bootstrapSecret = WatchPartyChatCrypto.generateRandomToken(24)
-
-        _incomingTransferOffer.value = null
-        _isTransferInProgress.value = true
-        _activeTransferState.value = ActiveTransferState(
-            phase = TransferPhase.SYNCING,
-            offerId = offer.offerId,
-            transferEpoch = offer.transferEpoch,
-            targetPeerId = myPeerId,
-            targetDisplayName = myDisplayName,
-            progressLabel = "Starting staging server…",
-            totalBytes = offer.chatDataBytes + offer.mediaBytes
-        )
-
-        scope.launch {
-            try {
-                val staging = ChatServerLauncher.launchStaging(
-                    bindAddress = chosenIp,
-                    roomTitle = roomTitle,
-                    hostAccountUsername = myAccountUsername.ifBlank { "Host" },
-                    hostDisplayName = myDisplayName.ifBlank { myAccountUsername.ifBlank { "Host" } },
-                    heapCapMb = localHeapMb,
-                    mediaQuotaMb = localQuotaMb,
-                    tempRootDir = tempRootDir.absolutePath,
-                    historyRootDir = historyRootDir.absolutePath,
-                    hostBootstrapSecret = bootstrapSecret,
-                    transferToken = transferToken,
-                    transferEpoch = offer.transferEpoch,
-                    transferOfferId = offer.offerId,
-                    onEvent = ::onStagingServerEvent
-                )
-                stagingServerHandle = staging
-                stagingBootstrapSecret = bootstrapSecret
-                stagingOfferId = offer.offerId
-                stagingTransferEpoch = offer.transferEpoch
-                stagingPromotedLatch = CountDownLatch(1)
-
-                _activeTransferState.value = _activeTransferState.value.copy(
-                    phase = TransferPhase.PROBING,
-                    progressLabel = "Waiting for host reachability check…"
-                )
-
-                client.sendTransferAccept(
-                    TransferAcceptDto(
-                        offerId = offer.offerId,
-                        targetEndpointUrl = "http://${staging.bindAddress}:${staging.port}",
-                        targetPort = staging.port,
-                        targetTransferToken = transferToken,
-                        targetHeapCapMb = localHeapMb,
-                        targetMediaQuotaMb = localQuotaMb,
-                        willDropMediaForQuota = willDrop,
-                        droppedMediaBytes = droppedBytes
-                    )
-                )
-            } catch (e: Exception) {
-                discardActiveStagingServer()
-                _isTransferInProgress.value = false
-                publishTransientTransferFailure(
-                    offerId = offer.offerId,
-                    targetDisplayName = myDisplayName,
-                    error = e.message ?: "Failed to prepare staging chat server"
-                )
-                client.sendTransferDecline(
-                    TransferDeclineDto(offerId = offer.offerId, reason = e.message ?: "staging_launch_failed")
-                )
-            }
-        }
-        return true
-    }
-
-    fun declineIncomingTransfer(reason: String = "declined_by_target") {
-        val offer = _incomingTransferOffer.value ?: return
-        _incomingTransferOffer.value = null
-        chatClient?.sendTransferDecline(TransferDeclineDto(offerId = offer.offerId, reason = reason))
-    }
-
-    private fun onStagingServerEvent(ev: ChatControlEvent) {
-        when (ev.event) {
-            "TRANSFER_IMPORT_READY" -> {
-                val transferred = (ev.chatDataBytes ?: 0L) + (ev.mediaBytes ?: 0L)
-                _activeTransferState.value = _activeTransferState.value.copy(
-                    phase = TransferPhase.PROBING,
-                    bytesTransferred = transferred,
-                    progressLabel = "Ready — confirming reachability…"
-                )
-            }
-            "TRANSFER_PROMOTED" -> {
-                stagingPromotedLatch?.countDown()
-            }
-            "TRANSFER_ERROR" -> {
-                val err = ev.transferError ?: "Staging transfer failed"
-                discardActiveStagingServer()
-                _isTransferInProgress.value = false
-                publishTransientTransferFailure(
-                    offerId = ev.offerId.orEmpty(),
-                    targetDisplayName = myDisplayName,
-                    error = err
-                )
-            }
-            else -> onServerEvent(ev)
-        }
-    }
-
-    private fun discardActiveStagingServer() {
-        val handle = synchronized(lifecycleLock) {
-            val h = stagingServerHandle
-            stagingServerHandle = null
-            h
-        }
-        stagingBootstrapSecret = ""
-        stagingOfferId = ""
-        stagingTransferEpoch = 0L
-        stagingPromotedLatch?.countDown()
-        stagingPromotedLatch = null
-        if (handle != null) {
-            try { handle.sendCommand(ChatControlCommand(cmd = "TRANSFER_DISCARD_STAGING")) } catch (_: Exception) {}
-            try { handle.shutdownAndAwait("staging_discarded", timeoutMs = 1_500L) } catch (_: Exception) {}
-        }
-    }
-
-    private fun finalizeHostTransferOut(leaveAfterTransfer: Boolean, newHostName: String) {
-        val oldHandle = synchronized(lifecycleLock) {
-            val h = serverHandle
-            serverHandle = null
-            h
-        }
-        transferredAway.set(true)
-        suppressNextHostClosedNotice = true
-        if (oldHandle != null) {
-            try { oldHandle.shutdownAndAwait(reason = "chat_transferred", timeoutMs = 1_500L) } catch (_: Exception) {}
-        }
-        // Clear B's host ownership flags immediately so shutdownForWatchPartyEnd never touches C.
-        isHosting = false
-        isStartingHost = false
-        hostInviteUrl = ""
-        hostBindAddress = ""
-        hostPort = 0
-        hostRoomArchiveId = ""
-        hostMode = ""
-        hostPin = ""
-        hostError = ""
-        lastGeneratedRecoveryKey = ""
-        pendingKnocks = emptyList()
-        securityAlerts = emptyList()
-        isSelfChatHost = false
-        activeArchiveHadManifestOnLaunch = false
-
-        outgoingOfferTimeoutJob?.cancel()
-        outgoingOfferTimeoutJob = null
-        pendingHostOfferId = ""
-        pendingHostOfferEpoch = 0L
-        pendingHostTargetPeerId = ""
-        pendingHostTargetDisplayName = ""
-        pendingLeaveAfterTransfer = false
-
-        _isTransferInProgress.value = false
-        publishTransientTransferCompleted(targetDisplayName = newHostName)
-
-        if (leaveAfterTransfer) {
-            leaveChat()
-            try { onLeaveWatchPartyAfterTransfer?.invoke() } catch (_: Throwable) {}
-        }
-    }
-
-    private fun promoteStagingAfterCommit(commit: TransferCommitDto) {
-        val staging = synchronized(lifecycleLock) {
-            val h = stagingServerHandle
-            stagingServerHandle = null
-            h
-        } ?: return
-        val latch = stagingPromotedLatch
-        staging.sendCommand(ChatControlCommand(cmd = "TRANSFER_PROMOTE"))
-        try { latch?.await(4L, TimeUnit.SECONDS) } catch (_: InterruptedException) {}
-
-        transferredAway.set(false)
-        suppressNextHostClosedNotice = false
-        serverHandle = staging
-        isHosting = true
-        isStartingHost = false
-        isSelfChatHost = true
-        hostBindAddress = staging.bindAddress
-        hostPort = staging.port
-        hostRoomArchiveId = staging.roomArchiveId
-        hostMode = staging.mode
-        hostInviteUrl = staging.inviteUrl
-        stagingBootstrapSecret = ""
-        stagingOfferId = ""
-        stagingTransferEpoch = 0L
-        stagingPromotedLatch = null
-
-        _isTransferInProgress.value = false
-        publishTransientTransferCompleted(targetDisplayName = myDisplayName.ifBlank { "You" })
-    }
-
-    private fun publishTransientTransferCompleted(targetDisplayName: String) {
-        val seq = transferResetSeq.incrementAndGet()
-        _activeTransferState.value = ActiveTransferState(
-            phase = TransferPhase.COMPLETED,
-            targetDisplayName = targetDisplayName,
-            progressLabel = "Chat host transferred to $targetDisplayName"
-        )
-        scope.launch {
-            delay(3_000L)
-            if (transferResetSeq.get() == seq && _activeTransferState.value.phase == TransferPhase.COMPLETED) {
-                _activeTransferState.value = ActiveTransferState()
-            }
-        }
-    }
-
-    private fun publishTransientTransferFailure(offerId: String, targetDisplayName: String, error: String) {
-        val seq = transferResetSeq.incrementAndGet()
-        _activeTransferState.value = ActiveTransferState(
-            phase = TransferPhase.FAILED,
-            offerId = offerId,
-            targetDisplayName = targetDisplayName,
-            errorMessage = error,
-            progressLabel = error
-        )
-        scope.launch {
-            delay(4_500L)
-            if (transferResetSeq.get() == seq && _activeTransferState.value.phase == TransferPhase.FAILED) {
-                _activeTransferState.value = ActiveTransferState()
-            }
-        }
-    }
-
-    private fun resetTransferStateClean() {
-        outgoingOfferTimeoutJob?.cancel()
-        outgoingOfferTimeoutJob = null
-        pendingHostOfferId = ""
-        pendingHostOfferEpoch = 0L
-        pendingHostTargetPeerId = ""
-        pendingHostTargetDisplayName = ""
-        pendingLeaveAfterTransfer = false
-        _incomingTransferOffer.value = null
-        _isTransferInProgress.value = false
-        _activeTransferState.value = ActiveTransferState()
-        ineligibleTransferPeers.clear()
-        _eligibleTransferPeerIds.value = emptySet()
-    }
-
     private fun stopHostingBlocking(reason: String, resetPanelToChooser: Boolean = false) {
+        withdrawOpenChatIfPossible()
+        activeOpenChatSessionId = ""
+        openToWatchParty = DesktopAppSettings.state.chatOpenToWatchPartyDefault
+        openToWatchPartyError = ""
+
         val client = synchronized(lifecycleLock) {
             val c = chatClient
             chatClient = null
@@ -2602,7 +2568,6 @@ object WatchPartyChatManager {
                     oldestSeq = authOk.oldestSeq ?: 0L
                     pinnedMsgIds = authOk.pinnedMsgIds.orEmpty()
                     participants = authOk.participants.orEmpty()
-                    recomputeEligibleTransferPeers()
                     typingPeers = emptyMap()
                 }
 
@@ -2614,7 +2579,13 @@ object WatchPartyChatManager {
                     if (messages.none { it.msgId == msg.msgId }) {
                         messages = (messages + msg).sortedBy { it.msgSeq }
                     }
-                    if (msg.senderPeerId != myPeerId && !isDrawerOpen) {
+                    val shouldNotify = shouldNotifyIncomingMessage(
+                        senderPeerId = msg.senderPeerId,
+                        myPeerId = myPeerId,
+                        isDrawerOpen = isDrawerOpen,
+                        isAppActive = AppLifecycleManager.isAppActive
+                    )
+                    if (shouldNotify) {
                         unreadCount += 1
                         val taggedForMe = ChatMentionHelper.isMessageTaggedForMe(
                             msg = msg,
@@ -2624,15 +2595,19 @@ object WatchPartyChatManager {
                         if (taggedForMe) {
                             unreadMentionCount += 1
                         }
-                        if (msg.recordType == ChatProtocolConstants.RECORD_MESSAGE) {
+                        val shouldEmit = DesktopAppSettings.shouldEmitChatNotification(
+                            mode = DesktopAppSettings.state.chatNotificationMode,
+                            taggedForMe = taggedForMe
+                        )
+                        if (shouldEmit && msg.recordType == ChatProtocolConstants.RECORD_MESSAGE) {
                             playChimeIfAllowed()
-                        }
-                        if (DesktopAppSettings.state.chatNotificationsEnabled && msg.recordType == ChatProtocolConstants.RECORD_MESSAGE) {
-                            val senderLabel = msg.senderDisplayName.ifBlank { "Member" }
-                            val preview = formatChatToastPreview(msg, taggedForMe = taggedForMe)
-                            if (preview.isNotEmpty()) {
-                                for (cb in chatToastListeners) {
-                                    try { cb(senderLabel, preview) } catch (_: Throwable) {}
+                            if (!isDrawerOpen) {
+                                val senderLabel = msg.senderDisplayName.ifBlank { "Member" }
+                                val preview = formatChatToastPreview(msg, taggedForMe = taggedForMe)
+                                if (preview.isNotEmpty()) {
+                                    for (cb in chatToastListeners) {
+                                        try { cb(senderLabel, preview) } catch (_: Throwable) {}
+                                    }
                                 }
                             }
                         }
@@ -2752,7 +2727,6 @@ object WatchPartyChatManager {
 
                 override fun onParticipantsUpdated(participants: List<ChatParticipant>) {
                     this@WatchPartyChatManager.participants = participants
-                    recomputeEligibleTransferPeers()
                 }
 
                 override fun onTypingChanged(peerId: String, displayName: String, isTyping: Boolean) {
@@ -2786,153 +2760,8 @@ object WatchPartyChatManager {
                     connectionError = message
                 }
 
-                override fun onTransferOffer(offer: TransferOfferDto) {
-                    val adapters = selectablePrivateAdapters()
-                    val localHeapMb = ChatProtocolConstants.clampHeapCapMb(DesktopAppSettings.state.chatHeapCapMb)
-                    val localQuotaMb = ChatProtocolConstants.clampMediaQuotaMb(DesktopAppSettings.state.chatMediaQuotaMb)
-                    val localQuotaBytes = localQuotaMb * 1024L * 1024L
-                    val fromPeer = participants.firstOrNull { it.isHost }
-                    val willDrop = offer.mediaBytes > localQuotaBytes
-                    val droppedBytes = (offer.mediaBytes - localQuotaBytes).coerceAtLeast(0L)
-                    // Zero sound, zero toast, zero unread bump.
-                    _incomingTransferOffer.value = IncomingTransferOfferState(
-                        offerId = offer.offerId,
-                        transferEpoch = offer.transferEpoch,
-                        fromPeerId = fromPeer?.peerId.orEmpty(),
-                        fromDisplayName = fromPeer?.displayName?.ifBlank { "Host" } ?: "Host",
-                        chatDataBytes = offer.chatDataBytes,
-                        mediaBytes = offer.mediaBytes,
-                        messageCount = offer.messageCount,
-                        mediaCount = offer.mediaCount,
-                        localHeapCapMb = localHeapMb,
-                        localMediaQuotaMb = localQuotaMb,
-                        willDropMediaForQuota = willDrop,
-                        droppedMediaBytes = droppedBytes,
-                        selectableInterfaces = adapters,
-                        expiresAtMs = offer.expiresAtMs
-                    )
-                }
-
-                override fun onTransferAccept(accept: TransferAcceptDto) {
-                    if (accept.offerId != pendingHostOfferId) return
-                    outgoingOfferTimeoutJob?.cancel()
-                    val epoch = pendingHostOfferEpoch
-                    val targetName = pendingHostTargetDisplayName.ifBlank { "Member" }
-                    val leaveAfter = pendingLeaveAfterTransfer
-                    val activeClient = chatClient ?: return
-
-                    scope.launch {
-                        _activeTransferState.value = _activeTransferState.value.copy(
-                            phase = TransferPhase.PROBING,
-                            progressLabel = "Checking reachability to $targetName…"
-                        )
-                        val probeOk = activeClient.probeTransferHealth(
-                            targetEndpointUrl = accept.targetEndpointUrl,
-                            probeToken = accept.targetTransferToken,
-                            transferEpoch = epoch,
-                            timeoutMs = 7_000
-                        )
-                        if (!probeOk) {
-                            cancelOutgoingTransfer("Could not reach $targetName (firewall or subnet) — rolled back.")
-                            return@launch
-                        }
-                        _activeTransferState.value = _activeTransferState.value.copy(
-                            phase = TransferPhase.COMMITTING,
-                            progressLabel = "Completing handoff to $targetName…"
-                        )
-                        // Brief grace period (~3.5s) before terminating old Host JVM so peers check in cleanly.
-                        delay(3_500L)
-                        finalizeHostTransferOut(leaveAfterTransfer = leaveAfter, newHostName = targetName)
-                    }
-                }
-
-                override fun onTransferDecline(decline: TransferDeclineDto) {
-                    if (decline.offerId == pendingHostOfferId) {
-                        cancelOutgoingTransfer(decline.reason.ifBlank { "Transfer declined" })
-                    }
-                }
-
-                override fun onTransferPreparing(preparing: TransferPreparingDto) {
-                    _isTransferInProgress.value = true
-                    _activeTransferState.value = ActiveTransferState(
-                        phase = TransferPhase.COMMITTING,
-                        offerId = preparing.offerId,
-                        transferEpoch = preparing.transferEpoch,
-                        progressLabel = "Transferring chat host…"
-                    )
-                }
-
-                override fun onTransferCancelled(cancelled: TransferCancelledDto) {
-                    if (stagingServerHandle != null) {
-                        discardActiveStagingServer()
-                    }
-                    _isTransferInProgress.value = false
-                    if (cancelled.offerId == pendingHostOfferId) {
-                        pendingHostOfferId = ""
-                        pendingLeaveAfterTransfer = false
-                    }
-                    publishTransientTransferFailure(
-                        offerId = cancelled.offerId,
-                        targetDisplayName = pendingHostTargetDisplayName,
-                        error = cancelled.reason.ifBlank { "Transfer cancelled — chat resumed" }
-                    )
-                }
-
-                override fun onTransferCommitted(commit: TransferCommitDto) {
-                    // Keep drawer open, keep drafts & messages intact, zero popup/sound/unread.
-                    _isTransferInProgress.value = true
-                    if (stagingServerHandle != null && commit.transferEpoch == stagingTransferEpoch) {
-                        scope.launch {
-                            promoteStagingAfterCommit(commit)
-                        }
-                    } else {
-                        _activeTransferState.value = _activeTransferState.value.copy(
-                            phase = TransferPhase.COMMITTING,
-                            offerId = commit.offerId,
-                            transferEpoch = commit.transferEpoch,
-                            progressLabel = "Switching to new chat host…"
-                        )
-                    }
-                }
-
-                override fun onTransferReconnectSucceeded(authOk: ChatEnvelope) {
-                    // Preserve already-loaded history, scrollback, and drafts cleanly on silent reconnect.
-                    connectionState = ConnectionState.CONNECTED
-                    connectionError = ""
-                    myPeerId = authOk.peerId.orEmpty().ifBlank { myPeerId }
-                    myAccountUsername = authOk.accountUsername ?: myAccountUsername
-                    myDisplayName = authOk.displayName ?: myDisplayName
-                    isSelfChatHost = authOk.isHost == true || isHosting
-                    roomId = authOk.roomId.orEmpty().ifBlank { roomId }
-                    authOk.roomTitle?.takeIf { it.isNotBlank() }?.let { roomTitle = it }
-                    val incoming = authOk.messages.orEmpty()
-                    if (incoming.isNotEmpty()) {
-                        val existingIds = messages.mapTo(HashSet()) { it.msgId }
-                        messages = (messages + incoming.filter { it.msgId !in existingIds }).sortedBy { it.msgSeq }
-                    }
-                    hasMoreHistory = hasMoreHistory || (authOk.hasMore == true)
-                    if ((authOk.oldestSeq ?: 0L) > 0L && (oldestSeq == 0L || (authOk.oldestSeq!! < oldestSeq))) {
-                        oldestSeq = authOk.oldestSeq!!
-                    }
-                    pinnedMsgIds = authOk.pinnedMsgIds.orEmpty()
-                    participants = authOk.participants.orEmpty()
-                    recomputeEligibleTransferPeers()
-                    typingPeers = emptyMap()
-                    _isTransferInProgress.value = false
-                    publishTransientTransferCompleted(
-                        targetDisplayName = participants.firstOrNull { it.isHost }?.displayName?.ifBlank { "New Host" } ?: "New Host"
-                    )
-                }
-
-                override fun onChatTransferred(transferred: ChatTransferredDto) {
-                    // Distinct from CHAT_SERVER_CLOSED: never show hostClosedNoticeVisible, never reset chooser.
-                    _isTransferInProgress.value = false
-                    val label = transferred.newHostDisplayName.ifBlank { "New Host" }
-                    publishTransientTransferCompleted(targetDisplayName = label)
-                }
-
                 override fun onHostClosedChat(reason: String) {
-                    val showViewerNotice = !isSelfChatHost && !suppressNextHostClosedNotice && !transferredAway.get()
+                    val showViewerNotice = !isSelfChatHost && !suppressNextHostClosedNotice
                     val c = synchronized(lifecycleLock) {
                         val existing = chatClient
                         chatClient = null
@@ -2981,24 +2810,6 @@ object WatchPartyChatManager {
                     securityAlerts = (listOf(alert) + securityAlerts).take(120)
                 }
             }
-            "TRANSFER_CANCELLED" -> {
-                if (ev.offerId == pendingHostOfferId) {
-                    outgoingOfferTimeoutJob?.cancel()
-                    outgoingOfferTimeoutJob = null
-                    val targetName = pendingHostTargetDisplayName
-                    pendingHostOfferId = ""
-                    pendingHostOfferEpoch = 0L
-                    pendingHostTargetPeerId = ""
-                    pendingHostTargetDisplayName = ""
-                    pendingLeaveAfterTransfer = false
-                    _isTransferInProgress.value = false
-                    publishTransientTransferFailure(
-                        offerId = ev.offerId.orEmpty(),
-                        targetDisplayName = targetName,
-                        error = ev.error ?: "Transfer cancelled — chat resumed"
-                    )
-                }
-            }
         }
     }
 
@@ -3028,9 +2839,16 @@ object WatchPartyChatManager {
     }
 
     private fun playChimeIfAllowed() {
-        if (DesktopAppSettings.state.chatSoundMuted) return
-        scope.launch {
-            WatchPartyChatSoundPlayer.playIfAllowed { DesktopAppSettings.state.chatSoundMuted }
+        val sound = DesktopAppSettings.state.chatNotificationSound
+        if (sound == ChatNotificationSound.MUTED) return
+        val customPath = DesktopAppSettings.state.chatCustomSoundPath
+        scope.launch(Dispatchers.IO) {
+            WatchPartyChatSoundPlayer.playIfAllowed(
+                sound = sound,
+                customSoundPath = customPath
+            ) {
+                DesktopAppSettings.state.chatNotificationSound == ChatNotificationSound.MUTED
+            }
         }
     }
 }

@@ -47,6 +47,7 @@ object WatchPartyChatCrypto {
 
     private val AUTH_INFO = "clotube-chat-v1".toByteArray(StandardCharsets.UTF_8)
     private val MEDIA_INFO = "clotube-chat-media-v1".toByteArray(StandardCharsets.UTF_8)
+    private val OPEN_CHAT_RELAY_INFO = "clotube-chat-invite-relay-v1".toByteArray(StandardCharsets.UTF_8)
     private val secureRandom = SecureRandom()
 
     data class EncryptedBlob(
@@ -126,6 +127,79 @@ object WatchPartyChatCrypto {
 
     fun deriveMediaKey(sessionKey: ByteArray, peerId: String): ByteArray {
         return hkdfSha256(sessionKey, peerId.toByteArray(StandardCharsets.UTF_8), MEDIA_INFO, KEY_BYTES)
+    }
+
+    /**
+     * Derives a single-use AES-256-GCM key binding an X25519 shared secret to the specific
+     * open-chat session, request ID, and recipient Watch Party peerId so the stream host relay
+     * stays blind and sealed invites cannot be replayed to another peer or request.
+     */
+    fun deriveOpenChatRelayKey(
+        sharedSecret: ByteArray,
+        chatSessionId: String,
+        reqId: String,
+        targetPeerId: String
+    ): ByteArray {
+        val salt = sha256("$chatSessionId|$reqId|$targetPeerId".toByteArray(StandardCharsets.UTF_8))
+        return hkdfSha256(sharedSecret, salt, OPEN_CHAT_RELAY_INFO, KEY_BYTES)
+    }
+
+    fun buildOpenChatRelayAad(
+        chatSessionId: String,
+        reqId: String,
+        targetPeerId: String
+    ): String = "clotube-chat-invite-relay-v1|$chatSessionId|$reqId|$targetPeerId"
+
+    data class SealedOpenChatInvite(
+        val serverPubKey: String,
+        val ivBase64: String,
+        val ciphertextBase64: String
+    )
+
+    fun sealOpenChatInvite(
+        inviteUrl: String,
+        clientPubKeyBase64: String,
+        chatSessionId: String,
+        reqId: String,
+        targetPeerId: String
+    ): SealedOpenChatInvite {
+        val clientPub = decodeX25519PublicKey(clientPubKeyBase64)
+        val serverKp = generateX25519KeyPair()
+        val shared = computeSharedSecret(serverKp.private, clientPub)
+        val key = deriveOpenChatRelayKey(shared, chatSessionId, reqId, targetPeerId)
+        try {
+            val aad = buildOpenChatRelayAad(chatSessionId, reqId, targetPeerId)
+            val blob = encryptText(key, inviteUrl, aad = aad)
+            return SealedOpenChatInvite(
+                serverPubKey = encodePublicKey(serverKp.public),
+                ivBase64 = blob.ivBase64,
+                ciphertextBase64 = blob.ciphertextBase64
+            )
+        } finally {
+            zeroize(shared)
+            zeroize(key)
+        }
+    }
+
+    fun openSealedOpenChatInvite(
+        clientPrivateKey: PrivateKey,
+        serverPubKeyBase64: String,
+        ivBase64: String,
+        ciphertextBase64: String,
+        chatSessionId: String,
+        reqId: String,
+        expectedLocalPeerId: String
+    ): String {
+        val serverPub = decodeX25519PublicKey(serverPubKeyBase64)
+        val shared = computeSharedSecret(clientPrivateKey, serverPub)
+        val key = deriveOpenChatRelayKey(shared, chatSessionId, reqId, expectedLocalPeerId)
+        try {
+            val aad = buildOpenChatRelayAad(chatSessionId, reqId, expectedLocalPeerId)
+            return decryptText(key, ivBase64, ciphertextBase64, aad = aad)
+        } finally {
+            zeroize(shared)
+            zeroize(key)
+        }
     }
 
     fun signMediaRequest(mediaKey: ByteArray, method: String, path: String, timestampMs: Long): String {

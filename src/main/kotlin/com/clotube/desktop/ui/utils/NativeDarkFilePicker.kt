@@ -63,6 +63,23 @@ object NativeDarkFilePicker {
         )
     }
 
+    fun pickNotificationSoundFile(
+        title: String = "Select Notification Sound (WAV, AIFF, AU — Max 5 MB, 10s)",
+        onFileSelected: (File) -> Unit
+    ) {
+        pickFile(
+            title = title,
+            filters = listOf(
+                "Supported Audio (*.wav;*.aiff;*.aif;*.au)" to "*.wav;*.aiff;*.aif;*.au",
+                "WAV Audio (*.wav)" to "*.wav",
+                "AIFF Audio (*.aiff;*.aif)" to "*.aiff;*.aif",
+                "AU Audio (*.au)" to "*.au"
+            )
+        ) { filePath ->
+            onFileSelected(File(filePath))
+        }
+    }
+
     fun pickMultipleFiles(
         title: String,
         filters: List<Pair<String, String>>,

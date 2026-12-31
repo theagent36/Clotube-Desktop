@@ -89,9 +89,7 @@ object ChatServerMain {
                     continue
                 } ?: continue
                 engine.handleControlCommand(cmd)
-                if (cmd.cmd.equals("SHUTDOWN", ignoreCase = true) ||
-                    cmd.cmd.equals("TRANSFER_DISCARD_STAGING", ignoreCase = true)
-                ) {
+                if (cmd.cmd.equals("SHUTDOWN", ignoreCase = true)) {
                     break
                 }
             }

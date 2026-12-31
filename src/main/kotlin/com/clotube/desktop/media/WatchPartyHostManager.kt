@@ -69,6 +69,7 @@ object WatchPartyHostManager {
 
     @Volatile private var activeBridgeToken: Long = 0L
     @Volatile private var activeFallbackRestoreRate: (() -> Unit)? = null
+    @Volatile var openChatRelayListener: WatchPartySyncController.Listener? = null
     private val viewerEventListeners = CopyOnWriteArrayList<(viewerName: String, peerId: String, isJoin: Boolean) -> Unit>()
     private val viewerActionListeners = CopyOnWriteArrayList<(viewerName: String, action: String, posMs: Long, peerId: String) -> Unit>()
 
@@ -201,6 +202,55 @@ object WatchPartyHostManager {
                             try { cb(viewerName, action, posMs, peerId) } catch (_: Throwable) {}
                         }
                         bridge.onViewerAction(viewerName, action, posMs, peerId)
+                    }
+
+                    override fun onOpenChatAnnounced(announcement: WatchPartySyncController.OpenChatAnnouncement) {
+                        openChatRelayListener?.onOpenChatAnnounced(announcement)
+                    }
+
+                    override fun onOpenChatUnannounced(chatSessionId: String) {
+                        openChatRelayListener?.onOpenChatUnannounced(chatSessionId)
+                    }
+
+                    override fun onOpenChatAnnounceRejected(
+                        existingAnnouncement: WatchPartySyncController.OpenChatAnnouncement?,
+                        reason: String
+                    ) {
+                        openChatRelayListener?.onOpenChatAnnounceRejected(existingAnnouncement, reason)
+                    }
+
+                    override fun onOpenChatJoinRequest(
+                        chatSessionId: String,
+                        reqId: String,
+                        requesterPeerId: String,
+                        requesterName: String,
+                        clientPubKey: String
+                    ) {
+                        openChatRelayListener?.onOpenChatJoinRequest(
+                            chatSessionId,
+                            reqId,
+                            requesterPeerId,
+                            requesterName,
+                            clientPubKey
+                        )
+                    }
+
+                    override fun onOpenChatJoinGrant(
+                        chatSessionId: String,
+                        reqId: String,
+                        serverPubKey: String,
+                        encIv: String,
+                        encPayload: String,
+                        error: String
+                    ) {
+                        openChatRelayListener?.onOpenChatJoinGrant(
+                            chatSessionId,
+                            reqId,
+                            serverPubKey,
+                            encIv,
+                            encPayload,
+                            error
+                        )
                     }
 
                     override fun onDisconnected(reason: String) {

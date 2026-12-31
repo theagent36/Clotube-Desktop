@@ -108,10 +108,12 @@ class WatchPartyCallbackBridge(
     @Volatile var onMetadataUpdated: ((WatchPartyMediaMetadata) -> Unit)? = null,
     @Volatile var onHostClosedSession: ((reason: String) -> Unit)? = null,
     @Volatile var onPipMetadataUpdated: ((WatchPartyMediaMetadata) -> Unit)? = null,
-    @Volatile var onPipGuestCountChanged: ((Int) -> Unit)? = null
+    @Volatile var onPipGuestCountChanged: ((Int) -> Unit)? = null,
+    @Volatile var openChatListener: WatchPartySyncController.Listener? = null
 ) : WatchPartySyncController.Listener {
     override fun onJoinState(posMs: Long, isPlaying: Boolean, seq: Long) {
         listener?.onJoinState(posMs, isPlaying, seq)
+        openChatListener?.onJoinState(posMs, isPlaying, seq)
     }
 
     override fun onJoinMediaContext(mediaEpoch: Long, mediaKind: String, metadata: WatchPartyMediaMetadata?) {
@@ -172,6 +174,42 @@ class WatchPartyCallbackBridge(
 
     override fun onViewerAction(viewerName: String, action: String, posMs: Long, peerId: String) {
         listener?.onViewerAction(viewerName, action, posMs, peerId)
+    }
+
+    override fun onOpenChatAnnounced(announcement: WatchPartySyncController.OpenChatAnnouncement) {
+        openChatListener?.onOpenChatAnnounced(announcement)
+    }
+
+    override fun onOpenChatUnannounced(chatSessionId: String) {
+        openChatListener?.onOpenChatUnannounced(chatSessionId)
+    }
+
+    override fun onOpenChatAnnounceRejected(
+        existingAnnouncement: WatchPartySyncController.OpenChatAnnouncement?,
+        reason: String
+    ) {
+        openChatListener?.onOpenChatAnnounceRejected(existingAnnouncement, reason)
+    }
+
+    override fun onOpenChatJoinRequest(
+        chatSessionId: String,
+        reqId: String,
+        requesterPeerId: String,
+        requesterName: String,
+        clientPubKey: String
+    ) {
+        openChatListener?.onOpenChatJoinRequest(chatSessionId, reqId, requesterPeerId, requesterName, clientPubKey)
+    }
+
+    override fun onOpenChatJoinGrant(
+        chatSessionId: String,
+        reqId: String,
+        serverPubKey: String,
+        encIv: String,
+        encPayload: String,
+        error: String
+    ) {
+        openChatListener?.onOpenChatJoinGrant(chatSessionId, reqId, serverPubKey, encIv, encPayload, error)
     }
 
     override fun onDisconnected(reason: String) {

@@ -152,6 +152,7 @@ import com.clotube.desktop.ui.state.HeroSlotStateMachine
 import com.clotube.desktop.ui.components.DesktopFramePacer
 import com.clotube.desktop.ui.components.WatchPartyChatDrawer
 import com.clotube.desktop.ui.components.WatchPartyChatHostPanel
+import com.clotube.desktop.ui.components.WatchPartyOpenChatInviteToast
 import com.clotube.desktop.ui.components.WatchPartyChatMediaViewer
 import com.clotube.desktop.ui.components.WatchPartyHostClosedModal
 import com.clotube.desktop.ui.components.DesktopMoviePipOverlay
@@ -428,6 +429,7 @@ fun DesktopHomeScreen(
                 WatchPartyHostManager.enterIdleIfActive()
             }
         } else if (session.isGuestWatchParty) {
+            WatchPartyChatManager.detachWatchPartySync(controller)
             try { session.player.applyTemporarySyncRate(session.player.playbackSpeed) } catch (_: Throwable) {}
             try { controller?.stop(broadcastEnd = false) } catch (_: Exception) {}
         }
@@ -667,6 +669,8 @@ fun DesktopHomeScreen(
             )
         }
         if (session.isGuestWatchParty) {
+            bridge.openChatListener = WatchPartyChatManager.syncOpenChatListener
+            WatchPartyChatManager.attachWatchPartySync(session.watchPartySyncController)
             bridge.onPipMetadataUpdated = { incoming ->
                 coroutineScope.launch(Dispatchers.Main) {
                     val cur = pipSession
@@ -2365,26 +2369,29 @@ fun DesktopHomeScreen(
     val isInWatchParty = isHostingWatchParty || isGuestWatchParty
     var wasInWatchParty by remember { mutableStateOf(false) }
 
-    LaunchedEffect(watchPartyEndedReason) {
-        if (watchPartyEndedReason != null) {
-            WatchPartyChatManager.suppressHostClosedNotice()
+    // Bind Host Watch Party open-chat relay listener for the full lifetime of Home (including idle lobby & PiP).
+    DisposableEffect(Unit) {
+        val chatRelayListener = WatchPartyChatManager.syncOpenChatListener
+        WatchPartyHostManager.openChatRelayListener = chatRelayListener
+        onDispose {
+            if (WatchPartyHostManager.openChatRelayListener === chatRelayListener) {
+                WatchPartyHostManager.openChatRelayListener = null
+            }
+        }
+    }
+    LaunchedEffect(WatchPartyHostManager.isActive, WatchPartyHostManager.controller) {
+        val hostController = WatchPartyHostManager.controller
+        if (WatchPartyHostManager.isActive && hostController != null) {
+            WatchPartyChatManager.attachWatchPartySync(hostController)
+        } else if (hostController == null && !isGuestWatchParty) {
+            // Host session ended; nothing else attached in guest mode.
+            WatchPartyChatManager.detachWatchPartySync(null)
         }
     }
 
-    // Wire "Transfer & Leave" strictly after WatchPartyChatManager clears B's chat-host ownership.
-    DisposableEffect(Unit) {
-        WatchPartyChatManager.onLeaveWatchPartyAfterTransfer = {
-            coroutineScope.launch {
-                if (WatchPartyHostManager.isActive) {
-                    WatchPartyHostManager.stopHostSession("host_transferred_left")
-                }
-                if (activeGuestWatchPartySession != null) {
-                    activeGuestWatchPartySession = null
-                }
-            }
-        }
-        onDispose {
-            WatchPartyChatManager.onLeaveWatchPartyAfterTransfer = null
+    LaunchedEffect(watchPartyEndedReason) {
+        if (watchPartyEndedReason != null) {
+            WatchPartyChatManager.suppressHostClosedNotice()
         }
     }
 
@@ -2498,6 +2505,16 @@ fun DesktopHomeScreen(
         defaultRoomTitle = WatchPartyHostManager.activeMediaTitle.ifBlank { expandedPlayerSession?.displayTitle.orEmpty() },
         onDismiss = { WatchPartyChatManager.isHostPanelOpen = false },
         modifier = Modifier.fillMaxSize().zIndex(52f)
+    )
+
+    WatchPartyOpenChatInviteToast(
+        isInWatchParty = isInWatchParty,
+        accountUsername = chatAccountUsername,
+        nickname = DesktopAppSettings.state.watchPartyNickname,
+        modifier = Modifier
+            .align(Alignment.BottomEnd)
+            .padding(end = 24.dp, bottom = if (effectiveFullscreen) 104.dp else 28.dp)
+            .zIndex(48f)
     )
 
     WatchPartyChatMediaViewer()

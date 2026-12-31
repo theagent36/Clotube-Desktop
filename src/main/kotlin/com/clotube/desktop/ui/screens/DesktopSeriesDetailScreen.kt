@@ -529,6 +529,7 @@ fun DesktopSeriesDetailScreen(
             guestSyncController = null
             guestWatchPartyStatusText = ""
             try { p?.applyTemporarySyncRate(p.playbackSpeed) } catch (_: Throwable) {}
+            WatchPartyChatManager.detachWatchPartySync(controller)
             try { controller?.stop(broadcastEnd = false) } catch (_: Exception) {}
         } else {
             val p = latestSeriesPlayer
@@ -745,6 +746,9 @@ fun DesktopSeriesDetailScreen(
                         try { p?.applyTemporarySyncRate(p.playbackSpeed) } catch (_: Throwable) {}
                     }
                 )
+                if (DesktopAppSettings.state.chatAutoOpenOnJoin && WatchPartyChatManager.isActiveOrHosting) {
+                    WatchPartyChatManager.openDrawer()
+                }
             }
         }
     }
@@ -863,11 +867,55 @@ fun DesktopSeriesDetailScreen(
             guestWatchPartyStatusText = "Invalid sync URL."
             return@LaunchedEffect
         }
+        val baseSeriesListener = buildSeriesSyncListener()
+        val openChatDelegate = WatchPartyChatManager.syncOpenChatListener
         val controller = WatchPartySyncController(
-            listener = buildSeriesSyncListener(),
+            listener = object : WatchPartySyncController.Listener by baseSeriesListener {
+                override fun onJoinState(posMs: Long, isPlaying: Boolean, seq: Long) {
+                    baseSeriesListener.onJoinState(posMs, isPlaying, seq)
+                    openChatDelegate.onJoinState(posMs, isPlaying, seq)
+                }
+
+                override fun onOpenChatAnnounced(announcement: WatchPartySyncController.OpenChatAnnouncement) {
+                    openChatDelegate.onOpenChatAnnounced(announcement)
+                }
+
+                override fun onOpenChatUnannounced(chatSessionId: String) {
+                    openChatDelegate.onOpenChatUnannounced(chatSessionId)
+                }
+
+                override fun onOpenChatAnnounceRejected(
+                    existingAnnouncement: WatchPartySyncController.OpenChatAnnouncement?,
+                    reason: String
+                ) {
+                    openChatDelegate.onOpenChatAnnounceRejected(existingAnnouncement, reason)
+                }
+
+                override fun onOpenChatJoinRequest(
+                    chatSessionId: String,
+                    reqId: String,
+                    requesterPeerId: String,
+                    requesterName: String,
+                    clientPubKey: String
+                ) {
+                    openChatDelegate.onOpenChatJoinRequest(chatSessionId, reqId, requesterPeerId, requesterName, clientPubKey)
+                }
+
+                override fun onOpenChatJoinGrant(
+                    chatSessionId: String,
+                    reqId: String,
+                    serverPubKey: String,
+                    encIv: String,
+                    encPayload: String,
+                    error: String
+                ) {
+                    openChatDelegate.onOpenChatJoinGrant(chatSessionId, reqId, serverPubKey, encIv, encPayload, error)
+                }
+            },
             stateProvider = buildSeriesSnapshotProvider
         )
         guestSyncController = controller
+        WatchPartyChatManager.attachWatchPartySync(controller)
         val connected = withContext(Dispatchers.IO) {
             controller.connectGuest(
                 hostAddress = parsed.first,
@@ -878,7 +926,14 @@ fun DesktopSeriesDetailScreen(
         }
         if (isActive) {
             guestWatchPartyStatusText = if (connected) "Connected to Host" else "Sync offline"
+            if (connected) {
+                WatchPartyChatManager.onWatchPartySyncConnected(controller)
+            }
+            if (connected && DesktopAppSettings.state.chatAutoOpenOnJoin && WatchPartyChatManager.isActiveOrHosting) {
+                WatchPartyChatManager.openDrawer()
+            }
         } else {
+            WatchPartyChatManager.detachWatchPartySync(controller)
             controller.stop()
         }
     }

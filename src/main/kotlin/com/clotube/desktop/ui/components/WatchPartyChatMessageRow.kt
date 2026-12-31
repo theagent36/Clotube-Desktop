@@ -98,6 +98,7 @@ import com.clotube.desktop.chat.ChatParticipant
 import com.clotube.desktop.chat.ChatProtocolConstants
 import com.clotube.desktop.chat.WatchPartyChatEmojiCatalog
 import com.clotube.desktop.chat.WatchPartyChatManager
+import com.clotube.desktop.data.ChatDisplayMode
 import com.clotube.desktop.lifecycle.AppLifecycleManager
 import com.clotube.desktop.ui.motion.FluidMotionKit
 import com.clotube.desktop.ui.theme.ClotubeStudioTokens
@@ -114,9 +115,9 @@ import kotlin.math.abs
 private val RowHairlineBorder = Color(0x1FFFFFFF)
 private val MentionPillBg = Color(0x385B9BF8)
 private val MentionPillText = Color(0xFFBFDBFE)
-private val TaggedRowBg = Color(0x1DF59E0B)
-private val TaggedRowHoverBg = Color(0x2BF59E0B)
-private val TaggedRowAccentBar = Color(0xFFF59E0B)
+internal val TaggedRowBg = Color(0x1DF59E0B)
+internal val TaggedRowHoverBg = Color(0x2BF59E0B)
+internal val TaggedRowAccentBar = Color(0xFFF59E0B)
 private val EditingRowBg = Color(0x1A5B9BF8)
 private val EditedLabelSlate = Color(0xFF64748B)
 private val NormalRowHoverBg = Color(0x12FFFFFF)
@@ -299,6 +300,10 @@ internal fun WatchPartyChatMessageRow(
     canPin: Boolean,
     canDelete: Boolean,
     isShiftHeld: Boolean = false,
+    displayMode: ChatDisplayMode = ChatDisplayMode.DEFAULT,
+    groupSpacingDp: Int = 8,
+    textScalePercent: Int = 100,
+    showTimestampBadges: Boolean = true,
     onReply: () -> Unit,
     onEdit: () -> Unit,
     onDelete: (skipConfirm: Boolean) -> Unit,
@@ -307,6 +312,21 @@ internal fun WatchPartyChatMessageRow(
     onJumpToMessage: (String) -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val isCompact = displayMode == ChatDisplayMode.COMPACT
+    val scale = textScalePercent.coerceIn(20, 200) / 100f
+    val clampedGroupGapDp = groupSpacingDp.coerceIn(0, 24).dp
+    val bodyFontSize = (14.5f * scale).sp
+    val bodyLineHeight = (20f * scale).sp
+    val deletedFontSize = (13f * scale).sp
+    val replyFontSize = (11f * scale).sp
+    val replyLineHeight = (14f * scale).sp
+    val senderFontSize = ((if (isCompact) 12.5f else 13.5f) * scale).sp
+    val headerTimeFontSize = (10.5f * scale).coerceAtLeast(7.5f).sp
+    val gutterTimeFontSize = (9.5f * scale).coerceAtLeast(7f).sp
+    val jumboSize = (44f * scale).sp
+    val hostBadgeFontSize = (8f * scale).coerceIn(6.5f, 12f).sp
+    val editedSuffixFontSize = (10.5f * scale).coerceAtLeast(7.5f).sp
+    val replyRowMinHeight = maxOf(18f, 14f * scale + 4f).dp
     val density = LocalDensity.current.density
     val windowInfo = LocalWindowInfo.current
     val latestOnArrivalAnimated by rememberUpdatedState(onArrivalAnimated)
@@ -452,12 +472,16 @@ internal fun WatchPartyChatMessageRow(
             .padding(
                 start = 10.dp,
                 end = 10.dp,
-                top = if (showHeader) 8.dp else 1.5.dp,
-                bottom = if (msg.reactions.isNotEmpty() || showReactionBar) 4.dp else 2.dp
+                top = when {
+                    showHeader -> clampedGroupGapDp
+                    isCompact -> 1.dp
+                    else -> 1.5.dp
+                },
+                bottom = if (msg.reactions.isNotEmpty() || showReactionBar) 4.dp else if (isCompact) 1.dp else 2.dp
             )
     ) {
         Column(modifier = Modifier.fillMaxWidth()) {
-            // Reply preview line directly above sender header with L-shaped curved connector.
+            // Reply preview line directly above sender header with L-shaped curved connector (or compact indent).
             val replyId = msg.replyToMsgId
             if (replyId != null && !msg.deleted) {
                 val replyName = msg.replyToDisplayName?.takeIf { it.isNotBlank() } ?: "Member"
@@ -478,44 +502,56 @@ internal fun WatchPartyChatMessageRow(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(18.dp)
+                        .heightIn(min = replyRowMinHeight)
                         .pointerHoverIcon(PointerIcon.Hand)
                         .clickable { onJumpToMessage(replyId) },
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Canvas(modifier = Modifier.width(42.dp).height(18.dp)) {
-                        val startX = 21.dp.toPx()
-                        val startY = size.height
-                        val cornerY = 8.dp.toPx()
-                        val radius = 6.dp.toPx()
-                        val endX = size.width - 3.dp.toPx()
-                        val path = Path().apply {
-                            moveTo(startX, startY)
-                            lineTo(startX, cornerY + radius)
-                            quadraticTo(startX, cornerY, startX + radius, cornerY)
-                            lineTo(endX, cornerY)
-                        }
-                        drawPath(
-                            path = path,
-                            color = ReplyConnectorColor,
-                            style = Stroke(width = 1.5.dp.toPx(), cap = StrokeCap.Round)
+                    if (isCompact) {
+                        Icon(
+                            imageVector = Icons.Rounded.Reply,
+                            contentDescription = null,
+                            tint = ReplyConnectorColor,
+                            modifier = Modifier.padding(start = 2.dp, end = 4.dp).size(12.dp)
                         )
+                    } else {
+                        Canvas(modifier = Modifier.width(42.dp).height(18.dp)) {
+                            val startX = 21.dp.toPx()
+                            val startY = size.height
+                            val cornerY = 8.dp.toPx()
+                            val radius = 6.dp.toPx()
+                            val endX = size.width - 3.dp.toPx()
+                            val path = Path().apply {
+                                moveTo(startX, startY)
+                                lineTo(startX, cornerY + radius)
+                                quadraticTo(startX, cornerY, startX + radius, cornerY)
+                                lineTo(endX, cornerY)
+                            }
+                            drawPath(
+                                path = path,
+                                color = ReplyConnectorColor,
+                                style = Stroke(width = 1.5.dp.toPx(), cap = StrokeCap.Round)
+                            )
+                        }
                     }
                     Row(
                         modifier = Modifier.weight(1f).padding(start = 2.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(5.dp)
                     ) {
-                        WatchPartyChatInitialAvatar(
-                            displayName = replyName,
-                            colorKey = replyColorKey,
-                            size = 14.dp,
-                            fontSize = 6.5.sp
-                        )
+                        if (!isCompact) {
+                            WatchPartyChatInitialAvatar(
+                                displayName = replyName,
+                                colorKey = replyColorKey,
+                                size = 14.dp,
+                                fontSize = 6.5.sp
+                            )
+                        }
                         Text(
                             text = "@$replyName",
                             color = chatSenderNameColor(replyColorKey).copy(alpha = 0.92f),
-                            fontSize = 11.sp,
+                            fontSize = replyFontSize,
+                            lineHeight = replyLineHeight,
                             fontWeight = FontWeight.SemiBold,
                             maxLines = 1
                         )
@@ -523,8 +559,8 @@ internal fun WatchPartyChatMessageRow(
                             text = replySnippet,
                             mentionRanges = replyRanges,
                             baseColor = ClotubeStudioTokens.TextMuted,
-                            fontSize = 11.sp,
-                            lineHeight = 14.sp,
+                            fontSize = replyFontSize,
+                            lineHeight = replyLineHeight,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.weight(1f, fill = false)
@@ -533,52 +569,63 @@ internal fun WatchPartyChatMessageRow(
                 }
             }
 
-            // Main flush-left Discord row: fixed 42.dp avatar/timestamp gutter + flexible message column.
+            // Main flush-left Discord row: fixed 42.dp avatar/timestamp gutter in Default mode, tight inline in Compact mode.
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.Top
             ) {
-                Box(
-                    modifier = Modifier.width(42.dp),
-                    contentAlignment = if (showHeader) Alignment.TopCenter else Alignment.Center
-                ) {
-                    if (showHeader) {
-                        WatchPartyChatInitialAvatar(
-                            displayName = msg.senderDisplayName,
-                            colorKey = msg.senderPeerId,
-                            size = 32.dp,
-                            fontSize = 11.sp,
-                            modifier = Modifier.padding(top = 1.dp)
-                        )
-                    } else if (hovered || showReactionBar) {
-                        Text(
-                            text = gutterTime,
-                            color = ClotubeStudioTokens.TextMuted.copy(alpha = 0.78f),
-                            fontSize = 10.sp,
-                            style = ClotubeStudioTokens.TabularNumericStyle,
-                            maxLines = 1,
-                            modifier = Modifier.padding(top = 3.dp)
-                        )
-                    } else {
-                        Spacer(modifier = Modifier.height(14.dp))
+                if (!isCompact) {
+                    Box(
+                        modifier = Modifier.width(42.dp),
+                        contentAlignment = if (showHeader) Alignment.TopCenter else Alignment.Center
+                    ) {
+                        if (showHeader) {
+                            WatchPartyChatInitialAvatar(
+                                displayName = msg.senderDisplayName,
+                                colorKey = msg.senderPeerId,
+                                size = 32.dp,
+                                fontSize = 11.sp,
+                                modifier = Modifier.padding(top = 1.dp)
+                            )
+                        } else if (hovered || showReactionBar) {
+                            Text(
+                                text = gutterTime,
+                                color = ClotubeStudioTokens.TextMuted.copy(alpha = 0.78f),
+                                fontSize = gutterTimeFontSize,
+                                style = ClotubeStudioTokens.TabularNumericStyle,
+                                maxLines = 1,
+                                modifier = Modifier.padding(top = 3.dp)
+                            )
+                        } else {
+                            Spacer(modifier = Modifier.height(14.dp))
+                        }
                     }
                 }
 
                 Column(
                     modifier = Modifier
                         .weight(1f)
-                        .padding(start = 4.dp),
-                    verticalArrangement = Arrangement.spacedBy(3.dp)
+                        .padding(start = if (isCompact) 2.dp else 4.dp),
+                    verticalArrangement = Arrangement.spacedBy(if (isCompact) 1.5.dp else 3.dp)
                 ) {
                     if (showHeader) {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            horizontalArrangement = Arrangement.spacedBy(if (isCompact) 5.dp else 6.dp)
                         ) {
+                            if (isCompact) {
+                                Text(
+                                    text = gutterTime,
+                                    color = ClotubeStudioTokens.TextMuted.copy(alpha = 0.78f),
+                                    fontSize = gutterTimeFontSize,
+                                    style = ClotubeStudioTokens.TabularNumericStyle,
+                                    maxLines = 1
+                                )
+                            }
                             Text(
                                 text = msg.senderDisplayName,
                                 color = senderColor,
-                                fontSize = 13.5.sp,
+                                fontSize = senderFontSize,
                                 fontWeight = FontWeight.SemiBold,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
@@ -595,19 +642,22 @@ internal fun WatchPartyChatMessageRow(
                                     Text(
                                         text = "HOST",
                                         color = Color(0xFF93C5FD),
-                                        fontSize = 8.sp,
+                                        fontSize = hostBadgeFontSize,
                                         fontWeight = FontWeight.Bold,
-                                        letterSpacing = 0.4.sp
+                                        letterSpacing = 0.4.sp,
+                                        maxLines = 1
                                     )
                                 }
                             }
-                            Text(
-                                text = headerTime,
-                                color = ClotubeStudioTokens.TextMuted,
-                                fontSize = 10.5.sp,
-                                style = ClotubeStudioTokens.TabularNumericStyle,
-                                maxLines = 1
-                            )
+                            if (!isCompact) {
+                                Text(
+                                    text = headerTime,
+                                    color = ClotubeStudioTokens.TextMuted,
+                                    fontSize = headerTimeFontSize,
+                                    style = ClotubeStudioTokens.TabularNumericStyle,
+                                    maxLines = 1
+                                )
+                            }
                         }
                     }
 
@@ -615,7 +665,7 @@ internal fun WatchPartyChatMessageRow(
                         Text(
                             text = "Message deleted",
                             color = ClotubeStudioTokens.TextMuted,
-                            fontSize = 13.sp,
+                            fontSize = deletedFontSize,
                             fontStyle = FontStyle.Italic
                         )
                     } else {
@@ -628,7 +678,6 @@ internal fun WatchPartyChatMessageRow(
                                 WatchPartyChatEmojiCatalog.isSingleEmojiOnly(msg.text)
                         }
                         if (isJumboEmoji) {
-                            val jumboSize = 44.sp
                             val jumboLineHeight = jumboSize * 1.22f
                             val jumboContent: @Composable () -> Unit = {
                                 Row(
@@ -686,10 +735,11 @@ internal fun WatchPartyChatMessageRow(
                                     text = msg.text + editedSuffix,
                                     mentionRanges = mentionRanges,
                                     baseColor = if (firstUrl != null) ClotubeStudioTokens.SoftIce else Color(0xFFE5EAF2),
-                                    fontSize = 14.5.sp,
-                                    lineHeight = 20.sp,
+                                    fontSize = bodyFontSize,
+                                    lineHeight = bodyLineHeight,
                                     firstUrl = firstUrl,
                                     editedSuffixLength = editedSuffix.length,
+                                    editedSuffixFontSize = editedSuffixFontSize,
                                     modifier = if (firstUrl != null) {
                                         Modifier.pointerHoverIcon(PointerIcon.Hand).clickable {
                                             try { Desktop.getDesktop().browse(URI(firstUrl)) } catch (_: Exception) {}
@@ -758,7 +808,9 @@ internal fun WatchPartyChatMessageRow(
                         val allAtts = msg.allAttachments
                         if (allAtts.isNotEmpty()) {
                             val stampLabel = msg.moviePosMs?.takeIf { it >= 0L }?.let { "at ${formatSnapshotTime(it)}" }
-                            val showPassiveStamp = stampLabel != null && !msg.text.contains(stampLabel, ignoreCase = true)
+                            val showPassiveStamp = showTimestampBadges &&
+                                stampLabel != null &&
+                                !msg.text.contains(stampLabel, ignoreCase = true)
                             if (msg.isSticker) {
                                 // Borderless custom sticker flush-left using 320px ChatImageCache thumbnail (no frame/box/badge).
                                 val stickerAtt = allAtts.first()
@@ -1161,6 +1213,7 @@ private fun MentionHighlightedText(
     lineHeight: TextUnit,
     firstUrl: String? = null,
     editedSuffixLength: Int = 0,
+    editedSuffixFontSize: TextUnit = 10.5.sp,
     maxLines: Int = Int.MAX_VALUE,
     overflow: TextOverflow = TextOverflow.Clip,
     modifier: Modifier = Modifier
@@ -1193,7 +1246,7 @@ private fun MentionHighlightedText(
             }
             if (editedSuffixLength > 0 && mainLen < text.length) {
                 addStyle(
-                    SpanStyle(color = EditedLabelSlate, fontSize = 10.5.sp),
+                    SpanStyle(color = EditedLabelSlate, fontSize = editedSuffixFontSize),
                     start = mainLen,
                     end = text.length
                 )

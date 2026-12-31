@@ -58,13 +58,11 @@ import androidx.compose.material.icons.rounded.PhotoCamera
 import androidx.compose.material.icons.rounded.PushPin
 import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material.icons.rounded.Settings
-import androidx.compose.material.icons.rounded.SwapHoriz
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
@@ -77,6 +75,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
@@ -89,7 +88,9 @@ import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.isAltPressed
@@ -123,6 +124,7 @@ import com.clotube.desktop.chat.ChatProtocolConstants
 import com.clotube.desktop.chat.WatchPartyChatClient
 import com.clotube.desktop.chat.WatchPartyChatEmojiCatalog
 import com.clotube.desktop.chat.WatchPartyChatManager
+import com.clotube.desktop.data.ChatNotificationMode
 import com.clotube.desktop.data.DesktopAppSettings
 import com.clotube.desktop.lifecycle.AppLifecycleManager
 import com.clotube.desktop.ui.motion.FluidMotionKit
@@ -143,22 +145,72 @@ import java.awt.image.BufferedImage
 import java.io.File
 import java.util.Locale
 import javax.imageio.ImageIO
+import org.jetbrains.skia.BlendMode as SkiaBlendMode
+import org.jetbrains.skia.Color4f
+import org.jetbrains.skia.GradientStyle
+import org.jetbrains.skia.Paint as SkiaPaint
+import org.jetbrains.skia.Shader as SkiaShader
 
 private val PillSurface = Color(0x8A10141E)
 private val FullscreenGlassPill = Color(0x52101522)
 private val FullscreenGlassPillHover = Color(0x70101522)
 private val HairlineBorder = Color(0x1FFFFFFF)
-// 8-stop smoothstep S-curve anchored strictly to VoidCanvas (#07090E) from 0% alpha -> 92% alpha.
-private val FullscreenSmoothstepScrim = Brush.horizontalGradient(
-    0.00f to ClotubeStudioTokens.VoidCanvas.copy(alpha = 0.00f),
-    0.15f to ClotubeStudioTokens.VoidCanvas.copy(alpha = 0.04f),
-    0.30f to ClotubeStudioTokens.VoidCanvas.copy(alpha = 0.14f),
-    0.45f to ClotubeStudioTokens.VoidCanvas.copy(alpha = 0.30f),
-    0.60f to ClotubeStudioTokens.VoidCanvas.copy(alpha = 0.50f),
-    0.75f to ClotubeStudioTokens.VoidCanvas.copy(alpha = 0.70f),
-    0.88f to ClotubeStudioTokens.VoidCanvas.copy(alpha = 0.86f),
-    1.00f to ClotubeStudioTokens.VoidCanvas.copy(alpha = 0.92f)
-)
+
+private const val FULLSCREEN_SCRIM_STOPS = 33
+private const val FEATHER_MASK_HALF_STEPS = 8
+private const val FEATHER_MASK_STOPS = (FEATHER_MASK_HALF_STEPS + 1) * 2
+
+private fun quinticSmootherstep(t: Float): Float {
+    val c = t.coerceIn(0f, 1f)
+    return c * c * c * (c * (c * 6f - 15f) + 10f)
+}
+
+// Quintic smootherstep S-curve anchored strictly to VoidCanvas (#07090E) scaled by edgeAlpha
+// so both 1st and 2nd derivatives vanish at the edges (zero Mach-band lines).
+internal fun buildFullscreenScrimBrush(edgeAlpha: Float): Brush {
+    val maxAlpha = edgeAlpha.coerceIn(0.40f, 1.0f)
+    val stops = Array(21) { i ->
+        val t = i / 20f
+        t to ClotubeStudioTokens.VoidCanvas.copy(alpha = maxAlpha * quinticSmootherstep(t))
+    }
+    return Brush.horizontalGradient(colorStops = stops)
+}
+
+private fun buildDitheredHorizontalScrimColors(edgeAlpha: Float): Pair<Array<Color4f>, FloatArray> {
+    val maxAlpha = edgeAlpha.coerceIn(0.40f, 1.0f)
+    val r = ClotubeStudioTokens.VoidCanvas.red
+    val g = ClotubeStudioTokens.VoidCanvas.green
+    val b = ClotubeStudioTokens.VoidCanvas.blue
+    val positions = FloatArray(FULLSCREEN_SCRIM_STOPS)
+    val colors = Array(FULLSCREEN_SCRIM_STOPS) { i ->
+        val t = i.toFloat() / (FULLSCREEN_SCRIM_STOPS - 1)
+        positions[i] = t
+        Color4f(r, g, b, maxAlpha * quinticSmootherstep(t))
+    }
+    return colors to positions
+}
+
+private fun buildDitheredVerticalMaskColors(
+    heightPx: Float,
+    featherPx: Float
+): Pair<Array<Color4f>, FloatArray> {
+    val safeHeight = heightPx.coerceAtLeast(1f)
+    val safeFeather = featherPx.coerceIn(1f, safeHeight * 0.45f)
+    val colors = Array(FEATHER_MASK_STOPS) { Color4f(1f, 1f, 1f, 1f) }
+    val positions = FloatArray(FEATHER_MASK_STOPS)
+    for (i in 0..FEATHER_MASK_HALF_STEPS) {
+        val t = i.toFloat() / FEATHER_MASK_HALF_STEPS
+        val c = Color4f(1f, 1f, 1f, quinticSmootherstep(t))
+        val posTop = ((t * safeFeather) / safeHeight).coerceIn(0f, 1f)
+        colors[i] = c
+        positions[i] = posTop
+        val mirrorIdx = FEATHER_MASK_STOPS - 1 - i
+        colors[mirrorIdx] = c
+        positions[mirrorIdx] = (1f - posTop).coerceIn(0f, 1f)
+    }
+    return colors to positions
+}
+
 private val FullscreenComposerFill = Brush.horizontalGradient(
     0.00f to Color(0x0A0B0F18),
     1.00f to Color(0x66101522)
@@ -166,29 +218,6 @@ private val FullscreenComposerFill = Brush.horizontalGradient(
 private val FullscreenComposerFocusBorder = Brush.horizontalGradient(
     0.00f to Color.Transparent,
     1.00f to ClotubeStudioTokens.CinemaCobalt.copy(alpha = 0.35f)
-)
-private val DockedDrawerFeatherScrim = Brush.horizontalGradient(
-    0.00f to Color(0x1407090E),
-    0.12f to Color(0x5E07090E),
-    0.40f to Color(0xA8080B12),
-    1.00f to Color(0xE0090D16)
-)
-private val HeaderTopFade = Brush.verticalGradient(
-    0.0f to Color(0x7A07090E),
-    1.0f to Color.Transparent
-)
-private val FooterBottomFade = Brush.verticalGradient(
-    0.0f to Color.Transparent,
-    0.45f to Color(0x6607090E),
-    1.0f to Color(0xB807090E)
-)
-private val FeedTopEdgeFade = Brush.verticalGradient(
-    0.0f to Color(0x6E07090E),
-    1.0f to Color.Transparent
-)
-private val FeedBottomEdgeFade = Brush.verticalGradient(
-    0.0f to Color.Transparent,
-    1.0f to Color(0x7807090E)
 )
 private val QuickEmojis = listOf("😂", "🔥", "❤️", "👍", "😮", "😢", "👏", "🎬", "🍿", "💯", "😎", "🤯")
 
@@ -226,6 +255,27 @@ fun WatchPartyChatDrawer(
 ) {
     if (showHostClosedModal) {
         WatchPartyHostClosedModal(modifier = modifier)
+    }
+
+    val settings = DesktopAppSettings.state
+    val fullscreenScrimRamp = remember(settings.chatBackdropOpacity) {
+        buildDitheredHorizontalScrimColors(settings.chatBackdropOpacity.edgeAlpha)
+    }
+    var lastActiveNotifMode by remember {
+        mutableStateOf(
+            settings.chatNotificationMode.takeIf { it != ChatNotificationMode.OFF }
+                ?: ChatNotificationMode.ALL_MESSAGES
+        )
+    }
+    LaunchedEffect(settings.chatNotificationMode) {
+        if (settings.chatNotificationMode != ChatNotificationMode.OFF) {
+            lastActiveNotifMode = settings.chatNotificationMode
+        }
+    }
+    LaunchedEffect(visible, AppLifecycleManager.isAppActive) {
+        if (visible && AppLifecycleManager.isAppActive) {
+            WatchPartyChatManager.clearUnreadIfViewing()
+        }
     }
 
     val slideProgress by animateFloatAsState(
@@ -577,6 +627,8 @@ fun WatchPartyChatDrawer(
     ) {
         // Dedicated non-interactive fullscreen scrim layer: extends 150.dp past the 340.dp drawer
         // edge to blend seamlessly across the video without stealing clicks or masking foreground UI.
+        // Uses Skia dithered linear gradients + quintic smootherstep ramps to eliminate 8-bit
+        // quantization banding and Mach-band lines.
         if (!isDocked) {
             Box(
                 modifier = Modifier
@@ -588,27 +640,60 @@ fun WatchPartyChatDrawer(
                         alpha = slideProgress
                         compositingStrategy = CompositingStrategy.Offscreen
                     }
-                    .drawWithContent {
-                        drawContent()
-                        val featherPx = 28.dp.toPx()
-                        val topStop = (featherPx / size.height).coerceIn(0.01f, 0.25f)
-                        val bottomStop = (1f - featherPx / size.height).coerceIn(0.75f, 0.99f)
-                        drawRect(
-                            brush = Brush.verticalGradient(
-                                0.0f to Color.Transparent,
-                                topStop to Color.White,
-                                bottomStop to Color.White,
-                                1.0f to Color.Transparent
-                            ),
-                            blendMode = BlendMode.DstIn
+                    .drawBehind {
+                        val (hColors, hPositions) = fullscreenScrimRamp
+                        val (vColors, vPositions) = buildDitheredVerticalMaskColors(
+                            heightPx = size.height,
+                            featherPx = 36.dp.toPx()
                         )
+                        drawIntoCanvas { canvas ->
+                            val nc = canvas.nativeCanvas
+                            SkiaShader.makeLinearGradient(
+                                x0 = 0f,
+                                y0 = 0f,
+                                x1 = size.width,
+                                y1 = 0f,
+                                colors = hColors,
+                                cs = null,
+                                positions = hPositions,
+                                style = GradientStyle.DEFAULT
+                            ).use { hShader ->
+                                SkiaPaint().use { paint ->
+                                    paint.shader = hShader
+                                    paint.isDither = true
+                                    nc.drawRect(
+                                        org.jetbrains.skia.Rect.makeWH(size.width, size.height),
+                                        paint
+                                    )
+                                }
+                            }
+                            SkiaShader.makeLinearGradient(
+                                x0 = 0f,
+                                y0 = 0f,
+                                x1 = 0f,
+                                y1 = size.height,
+                                colors = vColors,
+                                cs = null,
+                                positions = vPositions,
+                                style = GradientStyle.DEFAULT
+                            ).use { vShader ->
+                                SkiaPaint().use { maskPaint ->
+                                    maskPaint.shader = vShader
+                                    maskPaint.isDither = true
+                                    maskPaint.blendMode = SkiaBlendMode.DST_IN
+                                    nc.drawRect(
+                                        org.jetbrains.skia.Rect.makeWH(size.width, size.height),
+                                        maskPaint
+                                    )
+                                }
+                            }
+                        }
                     }
-                    .background(FullscreenSmoothstepScrim)
             )
         }
 
-        // Drawer content shell (strictly bounded to 340.dp in fullscreen so extended scrim bleed
-        // never intercepts video playback clicks). Zero borders or separate header/footer fills in fullscreen.
+        // Drawer content shell (transparent background in normal/docked mode; strictly bounded
+        // to 340.dp in fullscreen so extended scrim bleed never intercepts video playback clicks).
         Box(
             modifier = (if (isDocked) {
                 Modifier
@@ -618,7 +703,6 @@ fun WatchPartyChatDrawer(
                         alpha = slideProgress
                     }
                     .clip(RoundedCornerShape(16.dp))
-                    .background(DockedDrawerFeatherScrim)
             } else {
                 Modifier
                     .padding(top = topInset, bottom = bottomInset)
@@ -645,12 +729,11 @@ fun WatchPartyChatDrawer(
                 modifier = (if (isDocked) Modifier.fillMaxSize() else Modifier.width(340.dp).fillMaxHeight())
                     .clickable(enabled = false) {}
             ) {
-                // Top bar (completely transparent over the single continuous scrim in fullscreen mode)
+                // Top bar (transparent background in both docked and fullscreen modes)
                 Box(modifier = Modifier.fillMaxWidth()) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .then(if (isDocked) Modifier.background(HeaderTopFade) else Modifier)
                             .padding(start = 14.dp, end = 12.dp, top = 12.dp, bottom = 10.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
@@ -755,19 +838,31 @@ fun WatchPartyChatDrawer(
                             }
                         }
                         Spacer(modifier = Modifier.width(4.dp))
-                        val notifEnabled = DesktopAppSettings.state.chatNotificationsEnabled
+                        val notifMode = settings.chatNotificationMode
+                        val notifEnabled = notifMode != ChatNotificationMode.OFF
                         DrawerIconBtn(
                             isFullscreenOverlay = !isDocked,
                             onClick = {
                                 DesktopAppSettings.update {
-                                    val next = !chatNotificationsEnabled
-                                    copy(chatNotificationsEnabled = next, chatSoundMuted = !next)
+                                    val nextMode = if (chatNotificationMode != ChatNotificationMode.OFF) {
+                                        ChatNotificationMode.OFF
+                                    } else {
+                                        lastActiveNotifMode
+                                    }
+                                    copy(
+                                        chatNotificationMode = nextMode,
+                                        chatNotificationsEnabled = nextMode != ChatNotificationMode.OFF
+                                    )
                                 }
                             }
                         ) {
                             Icon(
                                 imageVector = if (!notifEnabled) Icons.Rounded.NotificationsOff else Icons.Rounded.NotificationsActive,
-                                contentDescription = "Toggle chat notifications",
+                                contentDescription = if (!notifEnabled) {
+                                    "Unmute chat notifications (${lastActiveNotifMode.label})"
+                                } else {
+                                    "Mute chat notifications (currently ${notifMode.label})"
+                                },
                                 tint = if (!notifEnabled) ClotubeStudioTokens.TextMuted else ClotubeStudioTokens.TextSecondary,
                                 modifier = Modifier.size(16.dp)
                             )
@@ -813,61 +908,6 @@ fun WatchPartyChatDrawer(
                         onDismiss = { showMembersPopover = false }
                     )
                 }
-
-            // Subtle inline live host-transfer pill directly beneath header (never overlaps messages/composer).
-            val isTransferBusy by WatchPartyChatManager.isTransferInProgress.collectAsState()
-            val activeTransferState by WatchPartyChatManager.activeTransferState.collectAsState()
-            if (isTransferBusy) {
-                val transferDotAlpha = remember { androidx.compose.animation.core.Animatable(0.95f) }
-                LaunchedEffect(AppLifecycleManager.isAppActive) {
-                    if (!AppLifecycleManager.isAppActive) {
-                        transferDotAlpha.snapTo(0.85f)
-                        return@LaunchedEffect
-                    }
-                    while (true) {
-                        transferDotAlpha.animateTo(0.35f, tween(700))
-                        transferDotAlpha.animateTo(0.95f, tween(700))
-                    }
-                }
-                val transferLabel = activeTransferState.targetDisplayName
-                    .takeIf { it.isNotBlank() }
-                    ?.let { "Transferring chat host to $it..." }
-                    ?: activeTransferState.progressLabel.ifBlank { "Transferring chat host..." }
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 12.dp, vertical = 3.dp)
-                        .clip(RoundedCornerShape(999.dp))
-                        .background(Color(0x55121B2E))
-                        .border(0.6.dp, ClotubeStudioTokens.SoftIce.copy(alpha = 0.22f), RoundedCornerShape(999.dp))
-                        .padding(horizontal = 10.dp, vertical = 5.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(7.dp)
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(6.dp)
-                            .graphicsLayer { alpha = transferDotAlpha.value }
-                            .clip(CircleShape)
-                            .background(ClotubeStudioTokens.CinemaCobalt)
-                    )
-                    Icon(
-                        imageVector = Icons.Rounded.SwapHoriz,
-                        contentDescription = null,
-                        tint = ClotubeStudioTokens.SoftIce,
-                        modifier = Modifier.size(12.dp)
-                    )
-                    Text(
-                        text = transferLabel,
-                        color = ClotubeStudioTokens.SoftIce,
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.Medium,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f)
-                    )
-                }
-            }
 
             // Collapsed legacy / unrecoverable archive warning banner (never spams error rows).
             if (undecryptableCount > 0) {
@@ -955,30 +995,23 @@ fun WatchPartyChatDrawer(
                         state = listState,
                         modifier = Modifier
                             .fillMaxSize()
-                            .then(
-                                if (!isDocked) {
-                                    Modifier
-                                        .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
-                                        .drawWithContent {
-                                            drawContent()
-                                            if (canScrollUp || canScrollDown) {
-                                                val topStop = if (canScrollUp) (14.dp.toPx() / size.height).coerceIn(0.01f, 0.12f) else 0f
-                                                val botStop = if (canScrollDown) (1f - 12.dp.toPx() / size.height).coerceIn(0.88f, 0.99f) else 1f
-                                                drawRect(
-                                                    brush = Brush.verticalGradient(
-                                                        0.0f to if (canScrollUp) Color.Transparent else Color.White,
-                                                        topStop to Color.White,
-                                                        botStop to Color.White,
-                                                        1.0f to if (canScrollDown) Color.Transparent else Color.White
-                                                    ),
-                                                    blendMode = BlendMode.DstIn
-                                                )
-                                            }
-                                        }
-                                } else {
-                                    Modifier
+                            .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
+                            .drawWithContent {
+                                drawContent()
+                                if (canScrollUp || canScrollDown) {
+                                    val topStop = if (canScrollUp) (14.dp.toPx() / size.height).coerceIn(0.01f, 0.12f) else 0f
+                                    val botStop = if (canScrollDown) (1f - 12.dp.toPx() / size.height).coerceIn(0.88f, 0.99f) else 1f
+                                    drawRect(
+                                        brush = Brush.verticalGradient(
+                                            0.0f to if (canScrollUp) Color.Transparent else Color.White,
+                                            topStop to Color.White,
+                                            botStop to Color.White,
+                                            1.0f to if (canScrollDown) Color.Transparent else Color.White
+                                        ),
+                                        blendMode = BlendMode.DstIn
+                                    )
                                 }
-                            ),
+                            },
                         contentPadding = PaddingValues(top = 8.dp, bottom = 14.dp),
                         verticalArrangement = Arrangement.spacedBy(0.dp)
                     ) {
@@ -1028,6 +1061,10 @@ fun WatchPartyChatDrawer(
                                         canPin = isSelfHost,
                                         canDelete = isOwnMessage,
                                         isShiftHeld = isShiftHeld,
+                                        displayMode = settings.chatDisplayMode,
+                                        groupSpacingDp = settings.chatGroupSpacingDp,
+                                        textScalePercent = settings.chatTextScalePercent,
+                                        showTimestampBadges = settings.chatShowTimestampBadges,
                                         onReply = {
                                             WatchPartyChatManager.editingTarget = null
                                             WatchPartyChatManager.replyTarget = msg
@@ -1089,36 +1126,13 @@ fun WatchPartyChatDrawer(
                             }
                         }
                     }
-
-                    if (isDocked) {
-                        // Subtle vertical scroll-edge fade masks shown ONLY when scrollable in that direction.
-                        if (canScrollUp) {
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(14.dp)
-                                    .align(Alignment.TopCenter)
-                                    .background(FeedTopEdgeFade)
-                            )
-                        }
-                        if (canScrollDown) {
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(14.dp)
-                                    .align(Alignment.BottomCenter)
-                                    .background(FeedBottomEdgeFade)
-                            )
-                        }
-                    }
                 }
             }
 
-            // Bottom floating composer zone (completely transparent over the single scrim in fullscreen mode)
+            // Bottom floating composer zone (transparent background in both docked and fullscreen modes)
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .then(if (isDocked) Modifier.background(FooterBottomFade) else Modifier)
                     .padding(top = 4.dp)
             ) {
 
@@ -1450,7 +1464,11 @@ fun WatchPartyChatDrawer(
                             .background(ClotubeStudioTokens.StudioWhite)
                             .pointerHoverIcon(PointerIcon.Hand)
                             .clickable {
-                                val resolvedCaption = WatchPartyChatEmojiCatalog.convertAllShortcodes(composerValue.text)
+                                val resolvedCaption = if (DesktopAppSettings.state.chatAutoConvertShortcodes) {
+                                    WatchPartyChatEmojiCatalog.convertAllShortcodes(composerValue.text)
+                                } else {
+                                    composerValue.text
+                                }
                                 WatchPartyChatManager.sendPendingSnapshot(
                                     caption = resolvedCaption,
                                     pendingMentionPeerIds = pendingMentions
@@ -1728,7 +1746,11 @@ fun WatchPartyChatDrawer(
             val submitComposer: () -> Unit = {
                 val activeEdit = WatchPartyChatManager.editingTarget
                 if (activeEdit != null) {
-                    val resolvedText = WatchPartyChatEmojiCatalog.convertAllShortcodes(composerValue.text)
+                    val resolvedText = if (DesktopAppSettings.state.chatAutoConvertShortcodes) {
+                        WatchPartyChatEmojiCatalog.convertAllShortcodes(composerValue.text)
+                    } else {
+                        composerValue.text
+                    }
                     val trimmed = ChatProtocolConstants.sanitizeMessageText(resolvedText)
                     val origTrimmed = ChatProtocolConstants.sanitizeMessageText(activeEdit.text)
                     when {
@@ -1748,7 +1770,11 @@ fun WatchPartyChatDrawer(
                     }
                 } else {
                     val hasStaged = WatchPartyChatManager.pendingImageAttachments.isNotEmpty()
-                    val resolvedText = WatchPartyChatEmojiCatalog.convertAllShortcodes(composerValue.text)
+                    val resolvedText = if (DesktopAppSettings.state.chatAutoConvertShortcodes) {
+                        WatchPartyChatEmojiCatalog.convertAllShortcodes(composerValue.text)
+                    } else {
+                        composerValue.text
+                    }
                     if (!WatchPartyChatManager.isBatchUploading && (resolvedText.isNotBlank() || hasStaged)) {
                         WatchPartyChatManager.sendDraftMessage(
                             rawText = resolvedText,
@@ -1781,7 +1807,13 @@ fun WatchPartyChatDrawer(
                         // Send picked files as a normal new message without corrupting active edit state.
                         val isEditingNow = WatchPartyChatManager.editingTarget != null
                         val rawCaptionSnapshot = if (isEditingNow) "" else composerValue.text
-                        val captionSnapshot = if (isEditingNow) "" else WatchPartyChatEmojiCatalog.convertAllShortcodes(rawCaptionSnapshot)
+                        val captionSnapshot = if (isEditingNow) {
+                            ""
+                        } else if (DesktopAppSettings.state.chatAutoConvertShortcodes) {
+                            WatchPartyChatEmojiCatalog.convertAllShortcodes(rawCaptionSnapshot)
+                        } else {
+                            rawCaptionSnapshot
+                        }
                         val mentionSnapshot = if (isEditingNow) emptyMap() else pendingMentions
                         val moviePosSnapshot = latestMoviePos()
                         NativeDarkFilePicker.pickChatMediaFiles { selectedFiles ->
@@ -1860,7 +1892,7 @@ fun WatchPartyChatDrawer(
                                 nextValue.selection.end in 1..nextValue.text.length
                             val insertedChar = if (insertedSingleChar) nextValue.text[nextValue.selection.end - 1] else null
 
-                            if (insertedChar == ':') {
+                            if (insertedChar == ':' && DesktopAppSettings.state.chatAutoConvertShortcodes) {
                                 val replacement = WatchPartyChatEmojiCatalog.tryConvertCompletedShortcodeAtCursor(
                                     text = nextValue.text,
                                     cursorIndex = nextValue.selection.end
@@ -1877,7 +1909,7 @@ fun WatchPartyChatDrawer(
                                 } else {
                                     lastEmojiUndo = null
                                 }
-                            } else if (insertedChar == ' ' || insertedChar == '\n') {
+                            } else if ((insertedChar == ' ' || insertedChar == '\n') && DesktopAppSettings.state.chatAutoConvertShortcodes) {
                                 val replacement = WatchPartyChatEmojiCatalog.tryConvertCompletedEmoticonBeforeWhitespace(
                                     text = nextValue.text,
                                     cursorIndex = nextValue.selection.end
@@ -2121,7 +2153,7 @@ fun WatchPartyChatDrawer(
                     )
                 }
             }
-            } // end FooterBottomFade Column
+            } // end Footer Column
             } // end inner 340.dp Column
         } // end feathered 420.dp Box
 

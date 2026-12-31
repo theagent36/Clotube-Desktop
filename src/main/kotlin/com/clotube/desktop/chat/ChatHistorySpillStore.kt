@@ -3,13 +3,11 @@ package com.clotube.desktop.chat
 import com.google.gson.Gson
 import java.io.File
 import java.io.FileOutputStream
-import java.io.InputStream
 import java.io.RandomAccessFile
 import java.nio.charset.StandardCharsets
 import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
-import java.security.MessageDigest
 import java.util.UUID
 import java.util.zip.Deflater
 import java.util.zip.Inflater
@@ -56,19 +54,6 @@ class ChatHistorySpillStore(
     private var createdAtMs: Long = System.currentTimeMillis()
     private var spilledDiskBytes: Long = 0L
     private var savedKeyManifest: WatchPartyChatCrypto.ArchiveKeyManifest? = null
-
-    // Bounded live-transfer snapshot & mutation journal state (guarded by chatStateLock).
-    @Volatile private var transferFrozen: Boolean = false
-    private var activeTransferOfferId: String? = null
-    private var activeTransferEpoch: Long = 0L
-    private var activeTransferCutSeq: Long = 0L
-    private var transferSnapshotDir: File? = null
-    private var mutationJournalOverflowed: Boolean = false
-    private val journalNewRecords = ArrayList<ChatMessageRecord>()
-    private val journalEditRecords = ArrayList<ChatMessageRecord>()
-    private val journalReactionRecords = ArrayList<ChatMessageRecord>()
-    private val journalPinRecords = ArrayList<ChatMessageRecord>()
-    private val journalHardDeletes = LinkedHashMap<String, TransferHardDeleteTombstone>()
 
     private val capBytes: Long = heapCapMb.coerceAtLeast(1) * 1024L * 1024L
     private val softSpillBytes: Long = spillTriggerBytesOverride ?: (capBytes * ChatProtocolConstants.SOFT_SPILL_RATIO).toLong()
@@ -154,15 +139,12 @@ class ChatHistorySpillStore(
         }
     }
 
-    class TransferInProgressException(message: String) : RuntimeException(message)
-
     sealed class EditCommitResult {
         data class Committed(val record: ChatMessageRecord) : EditCommitResult()
         data object NotFoundOrDeleted : EditCommitResult()
         data object SystemMessage : EditCommitResult()
         data object ForbiddenNotSender : EditCommitResult()
         data class RevisionConflict(val currentRevision: Int) : EditCommitResult()
-        data object TransferInProgress : EditCommitResult()
     }
 
     /**
@@ -184,7 +166,6 @@ class ChatHistorySpillStore(
     ): EditCommitResult {
         if (targetMsgId.isBlank()) return EditCommitResult.NotFoundOrDeleted
         synchronized(chatStateLock) {
-            if (transferFrozen) return EditCommitResult.TransferInProgress
             val target = findMaterializedLocked(targetMsgId) ?: return EditCommitResult.NotFoundOrDeleted
             if (target.deleted) return EditCommitResult.NotFoundOrDeleted
             if (target.recordType == ChatProtocolConstants.RECORD_SYSTEM) return EditCommitResult.SystemMessage
@@ -223,7 +204,6 @@ class ChatHistorySpillStore(
             lastSeq = seq
             hotRecords.addLast(rec)
             hotEstimatedBytes += accountedRecordBytes(rec)
-            recordJournalMutationLocked(rec)
             maybeSpillOldestLocked()
             onCommitted?.invoke(rec)
             return EditCommitResult.Committed(rec)
@@ -306,9 +286,6 @@ class ChatHistorySpillStore(
         onCommitted: ((ChatMessageRecord) -> Unit)? = null
     ): ChatMessageRecord {
         synchronized(chatStateLock) {
-            if (transferFrozen) {
-                throw TransferInProgressException("Chat transfer in progress; retry shortly")
-            }
             val seq = lastSeq + 1L
             val record = builder(seq)
             lastSeq = seq
@@ -320,7 +297,6 @@ class ChatHistorySpillStore(
             } else if (record.recordType == ChatProtocolConstants.RECORD_PIN && !record.targetMsgId.isNullOrBlank()) {
                 if (record.pinned) pinnedMsgIds.add(record.targetMsgId) else pinnedMsgIds.remove(record.targetMsgId)
             }
-            recordJournalMutationLocked(record)
 
             maybeSpillOldestLocked()
             onCommitted?.invoke(record)
@@ -563,11 +539,7 @@ class ChatHistorySpillStore(
     ): HardDeleteResult? {
         if (targetMsgId.isBlank()) return null
         synchronized(chatStateLock) {
-            if (transferFrozen) {
-                throw TransferInProgressException("Chat transfer in progress; retry shortly")
-            }
             val result = purgeTargetLocked(targetMsgId, requireExistingBase = true) ?: return null
-            recordJournalHardDeleteLocked(result.msgId, result.msgSeq, result.mediaIds)
             onDeleted?.invoke(result)
             return result
         }
@@ -698,410 +670,6 @@ class ChatHistorySpillStore(
             mediaIds = removedMediaIds.toList(),
             pinnedMsgIds = pinnedMsgIds.toList()
         )
-    }
-
-    // ==================== Live Transfer Snapshot, Delta & Tombstone Reconciliation ====================
-
-    data class TransferSegmentSnapshot(
-        val offerId: String,
-        val transferEpoch: Long,
-        val cutSeq: Long,
-        val totalMessages: Long,
-        val pinnedMsgIds: List<String>,
-        val createdAtMs: Long,
-        val snapshotDir: File,
-        val segments: List<TransferSegmentFileEntry>,
-        val keyManifest: WatchPartyChatCrypto.ArchiveKeyManifest?
-    )
-
-    data class DeltaApplyResult(
-        val finalLastSeq: Long,
-        val purgedMediaIds: List<String>,
-        val appliedNewCount: Int,
-        val appliedEditCount: Int,
-        val appliedHardDeleteCount: Int
-    )
-
-    fun isTransferFrozen(): Boolean = synchronized(chatStateLock) { transferFrozen }
-
-    fun beginTransferSnapshot(offerId: String, transferEpoch: Long): TransferSegmentSnapshot {
-        require(offerId.isNotBlank()) { "offerId must not be blank" }
-        synchronized(chatStateLock) {
-            clearTransferStateLocked()
-            flushHotTailToDisk()
-
-            val snapDir = File(sessionRootDir, "transfer-snap-${transferEpoch}_${UUID.randomUUID().toString().take(6)}")
-            val snapSegDir = File(snapDir, "segments").apply { mkdirs() }
-            val segmentEntries = ArrayList<TransferSegmentFileEntry>(indexEntries.size)
-
-            for (entry in indexEntries) {
-                val safeName = File(entry.fileName).name
-                val srcFile = File(segmentsDir, safeName)
-                if (!srcFile.exists() || !srcFile.isFile) continue
-                val dstFile = File(snapSegDir, safeName)
-                linkOrCopyFile(srcFile, dstFile)
-                val sha = computeFileSha256Hex(dstFile)
-                segmentEntries.add(
-                    TransferSegmentFileEntry(
-                        fileName = safeName,
-                        firstSeq = entry.firstSeq,
-                        lastSeq = entry.lastSeq,
-                        firstTimestampMs = entry.firstTimestampMs,
-                        lastTimestampMs = entry.lastTimestampMs,
-                        senderAccountUsernames = entry.senderAccountUsernames,
-                        senderPeerIds = entry.senderPeerIds,
-                        byteSize = dstFile.length(),
-                        recordCount = entry.recordCount,
-                        sha256Hex = sha
-                    )
-                )
-            }
-
-            activeTransferOfferId = offerId
-            activeTransferEpoch = transferEpoch
-            activeTransferCutSeq = lastSeq
-            transferSnapshotDir = snapDir
-            mutationJournalOverflowed = false
-
-            return TransferSegmentSnapshot(
-                offerId = offerId,
-                transferEpoch = transferEpoch,
-                cutSeq = lastSeq,
-                totalMessages = totalMessageCount,
-                pinnedMsgIds = pinnedMsgIds.toList(),
-                createdAtMs = createdAtMs,
-                snapshotDir = snapDir,
-                segments = segmentEntries,
-                keyManifest = savedKeyManifest
-            )
-        }
-    }
-
-    fun resolveSnapshotSegmentFile(fileName: String): File? {
-        if (fileName.isBlank() || fileName.contains('/') || fileName.contains('\\') || fileName.contains("..")) return null
-        if (!fileName.endsWith(".jsonl")) return null
-        val safeName = File(fileName).name
-        if (safeName != fileName) return null
-        val snapSegDir = synchronized(chatStateLock) { transferSnapshotDir?.let { File(it, "segments") } } ?: return null
-        val candidate = File(snapSegDir, safeName)
-        return try {
-            val canonicalDir = snapSegDir.canonicalFile
-            val canonicalFile = candidate.canonicalFile
-            if (canonicalFile.parentFile == canonicalDir && canonicalFile.exists() && canonicalFile.isFile) {
-                canonicalFile
-            } else {
-                null
-            }
-        } catch (_: Exception) {
-            null
-        }
-    }
-
-    fun freezeForTransferAndExportDelta(
-        offerId: String,
-        manifestSha256: String,
-        rosterUpdates: List<TransferRosterEntry> = emptyList(),
-        mutedPeerIds: List<String> = emptyList(),
-        bannedIps: Map<String, Long> = emptyMap()
-    ): TransferDeltaBundle {
-        synchronized(chatStateLock) {
-            check(activeTransferOfferId == offerId) { "No active transfer snapshot for offerId=$offerId" }
-            check(!mutationJournalOverflowed) { "Transfer mutation journal exceeded maximum capacity" }
-            transferFrozen = true
-
-            val pins = pinnedMsgIds.toList()
-            val unsigned = TransferDeltaBundle(
-                offerId = offerId,
-                transferEpoch = activeTransferEpoch,
-                cutSeq = activeTransferCutSeq,
-                finalLastSeq = lastSeq,
-                manifestSha256 = manifestSha256,
-                newRecords = journalNewRecords.sortedBy { it.msgSeq },
-                editRecords = selectHighestEditRevisions(journalEditRecords),
-                reactionRecords = journalReactionRecords.sortedBy { it.msgSeq },
-                pinRecords = journalPinRecords.sortedBy { it.msgSeq },
-                pinnedMessageIds = pins,
-                pinnedMessageId = pins.firstOrNull(),
-                hardDeleteTombstones = journalHardDeletes.values.toList(),
-                rosterUpdates = rosterUpdates,
-                mutedPeerIds = mutedPeerIds,
-                bannedIps = bannedIps,
-                payloadSha256 = ""
-            )
-            return unsigned.copy(payloadSha256 = computeDeltaPayloadSha256(unsigned))
-        }
-    }
-
-    fun unfreezeAndClearTransfer(offerId: String? = null) {
-        synchronized(chatStateLock) {
-            if (offerId != null && activeTransferOfferId != null && activeTransferOfferId != offerId) return
-            clearTransferStateLocked()
-        }
-    }
-
-    fun importSegmentFileFromStream(entry: TransferSegmentFileEntry, input: InputStream): ChatSegmentIndexEntry {
-        val rawName = entry.fileName
-        if (rawName.isBlank() || rawName.contains('/') || rawName.contains('\\') || rawName.contains("..") || !rawName.endsWith(".jsonl")) {
-            throw SecurityException("Rejected unsafe segment filename: $rawName")
-        }
-        val safeName = File(rawName).name
-        if (safeName != rawName || entry.byteSize < 0L || entry.sha256Hex.length != 64) {
-            throw SecurityException("Rejected malformed segment manifest entry: $rawName")
-        }
-        val canonicalDir = segmentsDir.canonicalFile
-        val targetFile = File(segmentsDir, safeName)
-        if (targetFile.canonicalFile.parentFile != canonicalDir) {
-            throw SecurityException("Segment path traversal blocked: $rawName")
-        }
-        val tmpFile = File(segmentsDir, "$safeName.tmp")
-        val digest = MessageDigest.getInstance("SHA-256")
-        val buf = ByteArray(ChatProtocolConstants.STREAM_CHUNK_BYTES)
-        var totalBytes = 0L
-        try {
-            FileOutputStream(tmpFile).use { fos ->
-                while (true) {
-                    val read = input.read(buf)
-                    if (read == -1) break
-                    totalBytes += read
-                    if (totalBytes > entry.byteSize) {
-                        throw SecurityException("Segment exceeded declared byte size: $safeName")
-                    }
-                    digest.update(buf, 0, read)
-                    fos.write(buf, 0, read)
-                }
-                fos.flush()
-                fos.fd.sync()
-            }
-            if (totalBytes != entry.byteSize) {
-                throw SecurityException("Segment size mismatch for $safeName (expected ${entry.byteSize}, got $totalBytes)")
-            }
-            val actualSha = bytesToHex(digest.digest())
-            if (!WatchPartyChatCrypto.constantTimeEquals(actualSha, entry.sha256Hex.lowercase())) {
-                throw SecurityException("Segment SHA-256 mismatch for $safeName")
-            }
-            try {
-                Files.move(tmpFile.toPath(), targetFile.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
-            } catch (_: AtomicMoveNotSupportedException) {
-                Files.move(tmpFile.toPath(), targetFile.toPath(), StandardCopyOption.REPLACE_EXISTING)
-            }
-        } catch (t: Throwable) {
-            tmpFile.delete()
-            throw t
-        } finally {
-            buf.fill(0)
-        }
-        return ChatSegmentIndexEntry(
-            fileName = safeName,
-            firstSeq = entry.firstSeq,
-            lastSeq = entry.lastSeq,
-            firstTimestampMs = entry.firstTimestampMs,
-            lastTimestampMs = entry.lastTimestampMs,
-            senderAccountUsernames = entry.senderAccountUsernames,
-            senderPeerIds = entry.senderPeerIds,
-            byteSize = totalBytes,
-            recordCount = entry.recordCount
-        )
-    }
-
-    fun hydrateFromImportedManifest(
-        manifest: TransferBundleManifest,
-        importedEntries: List<ChatSegmentIndexEntry>
-    ) {
-        synchronized(chatStateLock) {
-            hotRecords.clear()
-            hotEstimatedBytes = 0L
-            indexEntries.clear()
-            indexEntries.addAll(importedEntries.sortedBy { it.firstSeq })
-            spilledDiskBytes = indexEntries.sumOf { it.byteSize }
-            pinnedMsgIds.clear()
-            manifest.pinnedMessageIds.filter { it.isNotBlank() }.forEach { pinnedMsgIds.add(it) }
-            manifest.pinnedMessageId?.takeIf { it.isNotBlank() }?.let { pinnedMsgIds.add(it) }
-            lastSeq = manifest.cutSeq
-            totalMessageCount = manifest.totalMessages.coerceAtLeast(0L)
-            createdAtMs = manifest.createdAtMs.takeIf { it > 0L } ?: createdAtMs
-            savedKeyManifest = if (!manifest.keyCheckNonceB64.isNullOrBlank() && !manifest.keyCheckCiphertextB64.isNullOrBlank()) {
-                WatchPartyChatCrypto.ArchiveKeyManifest(
-                    keyMode = manifest.keyMode ?: WatchPartyChatCrypto.ARCHIVE_KEY_MODE_RECOVERY_KEY,
-                    kdfSaltB64 = manifest.kdfSaltB64,
-                    kdfIterations = manifest.kdfIterations,
-                    keyCheckNonceB64 = manifest.keyCheckNonceB64,
-                    keyCheckCiphertextB64 = manifest.keyCheckCiphertextB64,
-                    wrappedRoomKeyIvB64 = manifest.wrappedRoomKeyIvB64,
-                    wrappedRoomKeyCtB64 = manifest.wrappedRoomKeyCtB64
-                )
-            } else {
-                null
-            }
-            rewriteIndexFileAtomicLocked()
-            writeMetaLocked(keepMedia = false)
-        }
-    }
-
-    fun applyTransferDelta(
-        delta: TransferDeltaBundle,
-        expectedManifestSha256: String
-    ): DeltaApplyResult {
-        if (delta.manifestSha256.isBlank() ||
-            !WatchPartyChatCrypto.constantTimeEquals(delta.manifestSha256.lowercase(), expectedManifestSha256.lowercase())
-        ) {
-            throw SecurityException("Delta manifest SHA-256 mismatch")
-        }
-        val expectedPayloadSha = computeDeltaPayloadSha256(delta)
-        if (delta.payloadSha256.isBlank() ||
-            !WatchPartyChatCrypto.constantTimeEquals(delta.payloadSha256.lowercase(), expectedPayloadSha)
-        ) {
-            throw SecurityException("Delta payload SHA-256 mismatch")
-        }
-        if (delta.finalLastSeq < delta.cutSeq) {
-            throw IllegalArgumentException("Delta finalLastSeq (${delta.finalLastSeq}) < cutSeq (${delta.cutSeq})")
-        }
-
-        synchronized(chatStateLock) {
-            if (delta.cutSeq != lastSeq) {
-                throw IllegalStateException("Delta cutSeq (${delta.cutSeq}) does not match staged lastSeq ($lastSeq)")
-            }
-
-            val hardDeletedIds = delta.hardDeleteTombstones.map { it.msgId }.filter { it.isNotBlank() }.toSet()
-            val allPurgedMediaIds = linkedSetOf<String>()
-            for (t in delta.hardDeleteTombstones) {
-                t.purgedMediaIds.filter { it.isNotBlank() }.forEach { allPurgedMediaIds.add(it) }
-            }
-
-            val existingHotIds = hotRecords.mapTo(HashSet()) { it.msgId }
-            var appliedNew = 0
-            for (rec in delta.newRecords.sortedBy { it.msgSeq }) {
-                if (rec.msgSeq <= delta.cutSeq) continue
-                if (rec.msgId in hardDeletedIds) {
-                    rec.allAttachments.forEach { a -> a.mediaId.takeIf { it.isNotBlank() }?.let { allPurgedMediaIds.add(it) } }
-                    continue
-                }
-                if (rec.msgId.isNotBlank() && !existingHotIds.add(rec.msgId)) continue
-                hotRecords.addLast(rec)
-                hotEstimatedBytes += accountedRecordBytes(rec)
-                if (rec.recordType == ChatProtocolConstants.RECORD_MESSAGE) {
-                    totalMessageCount += 1L
-                }
-                appliedNew++
-            }
-
-            var appliedEdits = 0
-            val bestEdits = selectHighestEditRevisions(delta.editRecords)
-            for (edit in bestEdits) {
-                val targetId = edit.targetMsgId?.takeIf { it.isNotBlank() } ?: continue
-                if (targetId in hardDeletedIds || edit.msgId in hardDeletedIds) continue
-                if (edit.msgId.isNotBlank() && !existingHotIds.add(edit.msgId)) continue
-                val current = findMaterializedLocked(targetId) ?: continue
-                if (current.deleted) continue
-                val shouldApply = when {
-                    edit.editRevision > current.editRevision -> true
-                    edit.editRevision == 0 && current.editRevision == 0 && edit.msgSeq > current.msgSeq -> true
-                    else -> false
-                }
-                if (shouldApply) {
-                    hotRecords.addLast(edit)
-                    hotEstimatedBytes += accountedRecordBytes(edit)
-                    appliedEdits++
-                }
-            }
-
-            for (rx in delta.reactionRecords.sortedBy { it.msgSeq }) {
-                val targetId = rx.targetMsgId?.takeIf { it.isNotBlank() } ?: continue
-                if (targetId in hardDeletedIds || rx.msgId in hardDeletedIds) continue
-                if (rx.msgId.isNotBlank() && !existingHotIds.add(rx.msgId)) continue
-                hotRecords.addLast(rx)
-                hotEstimatedBytes += accountedRecordBytes(rx)
-            }
-
-            for (pin in delta.pinRecords.sortedBy { it.msgSeq }) {
-                val targetId = pin.targetMsgId?.takeIf { it.isNotBlank() } ?: continue
-                if (targetId in hardDeletedIds || pin.msgId in hardDeletedIds) continue
-                if (pin.msgId.isNotBlank() && !existingHotIds.add(pin.msgId)) continue
-                hotRecords.addLast(pin)
-                hotEstimatedBytes += accountedRecordBytes(pin)
-            }
-
-            pinnedMsgIds.clear()
-            delta.pinnedMessageIds.filter { it.isNotBlank() && it !in hardDeletedIds }.forEach { pinnedMsgIds.add(it) }
-            delta.pinnedMessageId?.takeIf { it.isNotBlank() && it !in hardDeletedIds }?.let { pinnedMsgIds.add(it) }
-
-            var appliedHardDeletes = 0
-            for (tombstone in delta.hardDeleteTombstones) {
-                if (tombstone.msgId.isBlank()) continue
-                val purged = purgeTargetLocked(tombstone.msgId, requireExistingBase = false)
-                purged?.mediaIds?.filter { it.isNotBlank() }?.forEach { allPurgedMediaIds.add(it) }
-                pinnedMsgIds.remove(tombstone.msgId)
-                appliedHardDeletes++
-            }
-
-            lastSeq = maxOf(lastSeq, delta.finalLastSeq)
-            maybeSpillOldestLocked()
-            writeMetaLocked(keepMedia = false)
-
-            return DeltaApplyResult(
-                finalLastSeq = lastSeq,
-                purgedMediaIds = allPurgedMediaIds.toList(),
-                appliedNewCount = appliedNew,
-                appliedEditCount = appliedEdits,
-                appliedHardDeleteCount = appliedHardDeletes
-            )
-        }
-    }
-
-    private fun recordJournalMutationLocked(record: ChatMessageRecord) {
-        if (activeTransferOfferId == null || mutationJournalOverflowed) return
-        val total = journalNewRecords.size + journalEditRecords.size + journalReactionRecords.size +
-            journalPinRecords.size + journalHardDeletes.size
-        if (total >= ChatProtocolConstants.MAX_TRANSFER_JOURNAL_ENTRIES) {
-            mutationJournalOverflowed = true
-            return
-        }
-        when (record.recordType) {
-            ChatProtocolConstants.RECORD_MESSAGE, ChatProtocolConstants.RECORD_SYSTEM -> journalNewRecords.add(record)
-            ChatProtocolConstants.RECORD_EDIT -> journalEditRecords.add(record)
-            ChatProtocolConstants.RECORD_REACTION -> journalReactionRecords.add(record)
-            ChatProtocolConstants.RECORD_PIN -> journalPinRecords.add(record)
-        }
-    }
-
-    private fun recordJournalHardDeleteLocked(targetMsgId: String, removedSeq: Long, removedMediaIds: Collection<String>) {
-        if (activeTransferOfferId == null || mutationJournalOverflowed) return
-        journalNewRecords.removeAll { it.msgId == targetMsgId }
-        for (i in journalNewRecords.indices) {
-            val rec = journalNewRecords[i]
-            if (rec.replyToMsgId == targetMsgId) {
-                journalNewRecords[i] = rec.copy(replyToMsgId = null, replyToDisplayName = null, replyToSnippet = null)
-            }
-        }
-        journalEditRecords.removeAll { it.targetMsgId == targetMsgId || it.msgId == targetMsgId }
-        journalReactionRecords.removeAll { it.targetMsgId == targetMsgId || it.msgId == targetMsgId }
-        journalPinRecords.removeAll { it.targetMsgId == targetMsgId || it.msgId == targetMsgId }
-        val prev = journalHardDeletes[targetMsgId]
-        val mergedMedia = linkedSetOf<String>()
-        prev?.purgedMediaIds?.let { mergedMedia.addAll(it) }
-        mergedMedia.addAll(removedMediaIds.filter { it.isNotBlank() })
-        journalHardDeletes[targetMsgId] = TransferHardDeleteTombstone(
-            msgId = targetMsgId,
-            msgSeq = if (removedSeq > 0L) removedSeq else (prev?.msgSeq ?: 0L),
-            purgedMediaIds = mergedMedia.toList()
-        )
-    }
-
-    private fun clearTransferStateLocked() {
-        transferFrozen = false
-        activeTransferOfferId = null
-        activeTransferEpoch = 0L
-        activeTransferCutSeq = 0L
-        mutationJournalOverflowed = false
-        journalNewRecords.clear()
-        journalEditRecords.clear()
-        journalReactionRecords.clear()
-        journalPinRecords.clear()
-        journalHardDeletes.clear()
-        val oldDir = transferSnapshotDir
-        transferSnapshotDir = null
-        if (oldDir != null && oldDir.exists()) {
-            try { oldDir.deleteRecursively() } catch (_: Exception) {}
-        }
     }
 
     private fun rewriteSegmentFileAtomicLocked(segFile: File, records: List<ChatMessageRecord>): ChatSegmentIndexEntry {
@@ -1456,77 +1024,10 @@ class ChatHistorySpillStore(
 
     companion object {
         private val ARCHIVE_ID_REGEX = Regex("[^a-zA-Z0-9_-]")
-        private val HEX_CHARS = "0123456789abcdef".toCharArray()
         const val PAYLOAD_FLAG_RAW: Byte = 0x00
         const val PAYLOAD_FLAG_DEFLATE: Byte = 0x01
         const val COMPRESS_MIN_BYTES = 64
         const val MAX_DECOMPRESSED_PAYLOAD_BYTES = 32 * 1024
-
-        fun bytesToHex(bytes: ByteArray): String {
-            val out = CharArray(bytes.size * 2)
-            for (i in bytes.indices) {
-                val v = bytes[i].toInt() and 0xFF
-                out[i * 2] = HEX_CHARS[v ushr 4]
-                out[i * 2 + 1] = HEX_CHARS[v and 0x0F]
-            }
-            return String(out)
-        }
-
-        fun computeFileSha256Hex(file: File): String {
-            val digest = MessageDigest.getInstance("SHA-256")
-            val buf = ByteArray(ChatProtocolConstants.STREAM_CHUNK_BYTES)
-            try {
-                file.inputStream().use { fis ->
-                    while (true) {
-                        val read = fis.read(buf)
-                        if (read == -1) break
-                        digest.update(buf, 0, read)
-                    }
-                }
-            } finally {
-                buf.fill(0)
-            }
-            return bytesToHex(digest.digest())
-        }
-
-        fun computeBytesSha256Hex(bytes: ByteArray): String {
-            return bytesToHex(MessageDigest.getInstance("SHA-256").digest(bytes))
-        }
-
-        fun computeDeltaPayloadSha256(delta: TransferDeltaBundle): String {
-            val canonicalJson = Gson().toJson(delta.copy(payloadSha256 = ""))
-            return computeBytesSha256Hex(canonicalJson.toByteArray(StandardCharsets.UTF_8))
-        }
-
-        fun computeManifestSha256(manifest: TransferBundleManifest): String {
-            val canonicalJson = Gson().toJson(manifest)
-            return computeBytesSha256Hex(canonicalJson.toByteArray(StandardCharsets.UTF_8))
-        }
-
-        internal fun linkOrCopyFile(src: File, dst: File) {
-            dst.parentFile?.mkdirs()
-            if (dst.exists()) dst.delete()
-            try {
-                Files.createLink(dst.toPath(), src.toPath())
-            } catch (_: Exception) {
-                src.copyTo(dst, overwrite = true)
-            }
-        }
-
-        private fun selectHighestEditRevisions(edits: List<ChatMessageRecord>): List<ChatMessageRecord> {
-            val bestByTarget = LinkedHashMap<String, ChatMessageRecord>()
-            for (edit in edits) {
-                val targetId = edit.targetMsgId?.takeIf { it.isNotBlank() } ?: continue
-                val prev = bestByTarget[targetId]
-                if (prev == null ||
-                    edit.editRevision > prev.editRevision ||
-                    (edit.editRevision == prev.editRevision && edit.msgSeq > prev.msgSeq)
-                ) {
-                    bestByTarget[targetId] = edit
-                }
-            }
-            return bestByTarget.values.sortedBy { it.msgSeq }
-        }
 
         /**
          * Tight UTF-8 byte accounting of actual chat record data (avoids inflated UTF-16 estimates).

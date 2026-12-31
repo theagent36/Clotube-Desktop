@@ -25,7 +25,7 @@ object DesktopUpdateManager {
         "https://api.github.com/repos/theagent36/Clotube-Desktop/releases/latest"
 
     // Fallback version used only when running via `.\gradlew.bat run` (where jpackage.app-version is null)
-    private const val DEV_FALLBACK_VERSION = "3.0.2"
+    private const val DEV_FALLBACK_VERSION = "3.0.4"
 
     private const val MAX_DOWNLOAD_ATTEMPTS = 5
     private const val CONNECT_TIMEOUT_SEC = 30L
@@ -72,42 +72,41 @@ object DesktopUpdateManager {
     }
 
     private fun getEmbeddedLatestRelease(version: String): CachedReleaseNoteEntry {
-        val targetVersion = if (version.isBlank() || version in listOf("2.0.9", "2.1.1", "2.1.2", "2.1.3", "2.1.4", "2.1.5", "2.1.6", "2.1.7", "2.1.8", "2.2.0", "2.2.1", "2.2.2", "2.2.3", "2.3.0", "2.3.1", "2.4.0", "2.4.1", "2.4.2", "2.4.3", "2.4.4", "2.4.5", "2.4.6", "2.4.7", "2.4.8", "2.4.9", "2.4.10", "2.4.11", "3.0.0", "3.0.1", "3.0.2")) "3.0.2" else version
-        val title = if (targetVersion == "3.0.2") {
-            "Live Chat Host Transfer, Discord-Style Chat, Stickers, Multi-Image & Readable Text"
+        val targetVersion = if (version.isBlank() || version in listOf("2.0.9", "2.1.1", "2.1.2", "2.1.3", "2.1.4", "2.1.5", "2.1.6", "2.1.7", "2.1.8", "2.2.0", "2.2.1", "2.2.2", "2.2.3", "2.3.0", "2.3.1", "2.4.0", "2.4.1", "2.4.2", "2.4.3", "2.4.4", "2.4.5", "2.4.6", "2.4.7", "2.4.8", "2.4.9", "2.4.10", "2.4.11", "3.0.0", "3.0.1", "3.0.2", "3.0.3", "3.0.4")) "3.0.4" else version
+        val title = if (targetVersion == "3.0.4") {
+            "Transparent Chat, Zero-Banding Scrim & Open Party Chat"
         } else {
             "What's New in Clotube v$targetVersion"
         }
 
         val body = """
-## What's New in Clotube Desktop v3.0.2
+## What's New in Clotube Desktop v3.0.4
 
-Watch Party Chat release introducing live Chat Server ownership transfer, Discord-style messaging, local custom stickers, 20-image staging & gallery previews, encrypted sender-only message editing, zero-knowledge archive resume, and larger readable chat typography (all changes since `v3.0.0`).
+Release introducing a fully transparent normal-mode chat background, a zero-banding dithered fullscreen shadow fade, **Open to Watch Party** chat discovery with **X25519 key-sealed invites**, and the new **Accessibility & Watch Party** settings workspace (all changes since `v3.0.2`).
 
-### Live Chat Server Ownership Transfer (Backend, Client & Liquid Glass UI)
-- **5-Phase Seamless Handoff (`B → C`):** Transfer active Chat Host ownership to any eligible connected peer (`supportsChatTransfer = true`) with **Transfer** (stay as viewer) or **Transfer & Leave** (cleanly exits only after ownership moves away).
-- **Snapshot + Delta + Zero-Trace Tombstones:** Immutable hard-link/copy segment snapshots (`flushHotTailToDisk()` + streaming SHA-256), bounded in-memory mutation journal (`cutSeq + 1 .. finalLastSeq`), write-freeze (`TRANSFER_IN_PROGRESS` deferred to client outbox), highest-`editRevision` reconciliation, physical purge of hard-deleted messages/tombstones/`*.enc` blobs, and monotonic resume at `finalLastSeq + 1`.
-- **Quota-Aware Media Streaming & Security:** Constant-memory chunked `*.enc` / `*.thumb.enc` transfer with oldest-by-LRU quota enforcement, RFC 1918 LAN / Tailscale CGNAT (`100.64/10`) validation, HMAC-SHA256 authenticated endpoints with ±60 s skew & single-use nonce anti-replay, `STAGING_MODE` (`503`) protection until promotion, and single-use per-peer `reconnectTicket`s bypassing PIN/Knock while preserving `peerId`, canonical `senderAccountUsername`, mutes/bans, and sender-only edit/delete ownership.
-- **Client Outbox, Reachability Probe & Silent Cutover:** Buffers outgoing messages/edits/reactions/deletes during `TRANSFER_PREPARING` (gating uploads briefly), probes `/chat/transfer-health`, reconnects silently on `TRANSFER_COMMIT`, handles `CHAT_TRANSFERRED` distinctly from `CHAT_SERVER_CLOSED` without popup/sound spam, and rolls back cleanly on `TRANSFER_CANCELLED`.
-- **Liquid Glass Transfer UI:** Added `Transfer Host` controls, inline confirmation (`Transfer` / `Transfer & Leave` / `Cancel`), `tnum` progress/rollback banner, incoming **Accept Chat Host Role?** consent modal with LRU quota warning & private adapter picker, and subtle inline drawer transfer pill.
+### Chat Visual Polish (Transparent Normal Mode & Zero-Banding Fullscreen)
+- **Transparent Normal Mode:** Removed the docked chat background scrim, rounded box seam, and header/footer/scroll-edge dark gradient bands so chat floats cleanly over the ambient backdrop. Scroll edges now use a smooth `DstIn` alpha fade mask.
+- **Zero-Banding Fullscreen Scrim:** Kept the right-to-left shadow fade out anchored to `VoidCanvas`, upgraded to a floating-point `Color4f` 33-stop quintic smootherstep Skia linear gradient with `isDither = true` and a matching 18-stop dithered vertical `DstIn` feather mask (`36.dp`) to eliminate Mach bands and 8-bit vertical/horizontal lines.
+- **Smoothed Settings Preview:** Updated `buildFullscreenScrimBrush` to the same 21-stop quintic smootherstep curve.
 
-### Discord-Style Chat, `@mentions` & Improved Readability
-- **Flush-Left Discord Layout & Borderless Fullscreen Blend:** Left-aligned rows, deterministic initial avatars, 5-minute consecutive grouping, date dividers, L-shaped reply connectors, floating hover actions, smooth 8-stop fullscreen scrim with `DstIn` feathering, and zero overlap above `Share snapshot`.
-- **`@mention` Autocomplete & Amber Highlights:** Public-only `@mention` popup (`@everyone` + nicknames), inline cobalt pills, and warm amber tagged-row highlight with a `3.dp` left accent bar.
-- **Increased Chat Text Sizes:** Bumped message body (`12.5.sp` → `14.5.sp`, line height `20.sp`), sender names (`12.sp` → `13.5.sp`), composer input (`12.sp` → `14.sp`), header title (`13.sp` → `14.5.sp`), and timestamps/reply previews/deleted placeholders for comfortable reading.
+### Open Party Chat Discovery (X25519 Key-Sealed Relay)
+- **Host Toggle (`Open to Watch Party`):** Chat hosts can toggle party chat visibility during setup, live inside the Chat Host Dashboard, or as a default in Settings (`chatOpenToWatchPartyDefault`, off by default).
+- **Blind Stream-Host Relay:** The Watch Party stream host relays only metadata (`roomTitle`, host name, `requirePin`, session ID) — never the chat invite token, E2EE room key (`rk`), or Room PIN. When a viewer clicks **Join**, the chat host seals the invite URL with a single-use X25519 + AES-256-GCM key bound to `chatSessionId|reqId|targetPeerId`.
+- **First-Wins Enforcement & Auto-Cleanup:** Only one open party chat holds the Watch Party slot at a time; leaving, toggling off, or stopping the chat server automatically withdraws the announcement and frees the slot.
+- **Interactive Join / Deny Prompt:** Root-layered bottom-right glass card shown across Library, Movie/Series players, PiP, and fullscreen (clearing the transport bar), with inline 4–6 digit PIN input and persistent per-room dismissal on **Deny**.
 
-### Emoji Shortcodes, Shortcuts, E2EE Editing & Archive Resume
-- **Offline `:emoji:` Shortcodes & ASCII Emoticons:** Over 2,700 built-in shortcodes with floating `:autocomplete`, instant auto-convert on closing `:`, classic emoticons (`:)`, `:D`, `<3`, etc.), boundary guards, and single-step `Backspace` revert; double-click to reply, `Shift` + click **Delete**, and `Up Arrow` to edit your latest message.
-- **Sender-Only E2EE Editing & Zero-Knowledge Resume:** Edit own messages in the footer composer with fresh-IV AES-256-GCM AAD separation, monotonic `editRevision`, `(edited)` tooltip, and tombstone scrubbing; added non-secret archive key-check manifests, Backup Passphrase / Recovery Key unlock, optional Windows DPAPI keystore outside `chat-history/`, and `thumbs/` persistence.
+### Accessibility & Watch Party Settings Workspace
+- **Live Chat Preview & Display Controls:** Added `AccessibilitySettingsWorkspace` in Settings with a live preview card, display mode (`Default` / `Compact`), message group spacing, text scale (`20%–200%`), timestamp badges toggle, backdrop opacity (`Subtle` / `Balanced` / `High Contrast`), auto-open on join, and preferred private adapter selection.
+- **Notification Modes & Custom Sounds:** Added `All Messages` / `Mentions Only` / `Off` notification modes, focus/minimized window gating via `AppLifecycleManager`, configurable viewer notification hold duration, and custom lossless notification sound picker (`.wav`, `.aiff`, `.aif`, `.au`).
 
-### Multi-Image Staging (Up to 20) & Local Custom Stickers
-- **Staged Multi-Image Messages:** `Ctrl+V` paste, drag-and-drop, and picked images stage into a horizontal preview strip (up to `20` images + comment), uploading sequentially (`1 upload/peer`) with progress/cancel, responsive 2–20 thumbnail grids, and Prev/Next lightbox navigation.
-- **Local Custom Stickers (`%APPDATA%\Clotube\stickers\`):** Liquid Glass tabbed **`Emojis | Stickers`** picker with `+ Add` native Win11 dark picker, search, rename, delete confirmation, magic-byte validation, `512 px` PNG normalization (GIF `≤ 2 MB`), SHA-256 dedup, bounded `128 px` LRU cache, borderless in-chat stickers, and **Save as Sticker** actions.
+### Server Simplification & Privacy Hygiene
+- Removed the experimental live Chat Server ownership transfer subsystem introduced in `v3.0.2` to simplify server maintenance and reliability.
+- Scrubbed personal Tailscale IP literals from unit tests in favor of synthetic RFC 6598 CGNAT test addresses.
         """.trimIndent()
 
         return CachedReleaseNoteEntry(
             version = targetVersion,
-            tagName = if (targetVersion == "3.0.2") "v3.0.2" else "v$targetVersion",
+            tagName = if (targetVersion == "3.0.4") "v3.0.4" else "v$targetVersion",
             title = title,
             body = body
         )

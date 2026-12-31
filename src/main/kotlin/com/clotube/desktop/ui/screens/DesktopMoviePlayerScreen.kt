@@ -647,6 +647,7 @@ fun DesktopMoviePlayerScreen(
             viewerNotificationState.clear()
             latestOnWatchPartyStateForPip?.invoke(WatchPartyPipSnapshot())
             try { p?.applyTemporarySyncRate(p.playbackSpeed) } catch (_: Throwable) {}
+            WatchPartyChatManager.detachWatchPartySync(controller)
             try { controller?.stop(broadcastEnd = false) } catch (_: Exception) {}
         } else {
             val p = latestPlayerForSync
@@ -897,6 +898,9 @@ fun DesktopMoviePlayerScreen(
                     }
                 )
                 latestOnWatchPartyStateForPip?.invoke(buildCurrentWatchPartyPipSnapshot())
+                if (DesktopAppSettings.state.chatAutoOpenOnJoin && WatchPartyChatManager.isActiveOrHosting) {
+                    WatchPartyChatManager.openDrawer()
+                }
             }
             settingsMenuPage = PlayerSettingsPage.WATCH_PARTY
             showSettingsMenu = true
@@ -1026,6 +1030,8 @@ fun DesktopMoviePlayerScreen(
         val existingBridge = reusedWatchPartyBridge
         if (existingController != null && existingBridge != null) {
             bindScreenCallbacksToBridge(existingBridge)
+            existingBridge.openChatListener = WatchPartyChatManager.syncOpenChatListener
+            WatchPartyChatManager.attachWatchPartySync(existingController)
             guestCallbackBridge = existingBridge
             guestSyncController = existingController
             guestMediaEpoch = existingController.currentMediaEpoch()
@@ -1042,6 +1048,7 @@ fun DesktopMoviePlayerScreen(
         }
         val bridge = WatchPartyCallbackBridge()
         bindScreenCallbacksToBridge(bridge)
+        bridge.openChatListener = WatchPartyChatManager.syncOpenChatListener
         val controller = WatchPartySyncController(
             listener = bridge,
             stateProvider = { bridge.stateProvider?.invoke() ?: buildScreenSnapshotProvider() },
@@ -1055,6 +1062,7 @@ fun DesktopMoviePlayerScreen(
         )
         guestCallbackBridge = bridge
         guestSyncController = controller
+        WatchPartyChatManager.attachWatchPartySync(controller)
         latestOnWatchPartyStateForPip?.invoke(buildCurrentWatchPartyPipSnapshot())
         val connected = withContext(Dispatchers.IO) {
             controller.connectGuest(
@@ -1070,14 +1078,21 @@ fun DesktopMoviePlayerScreen(
             if (!connected) {
                 guestWatchPartyStatusText = "Sync offline"
                 hasReceivedGuestJoinContext = true
-            } else if (!hasReceivedGuestJoinContext) {
-                guestWatchPartyStatusText = "Connected to Host"
-                // Wait briefly for JOIN_STATE media context; fall back safely if an older host omits it.
-                delay(1200L)
-                if (!hasReceivedGuestJoinContext) hasReceivedGuestJoinContext = true
+            } else {
+                WatchPartyChatManager.onWatchPartySyncConnected(controller)
+                if (DesktopAppSettings.state.chatAutoOpenOnJoin && WatchPartyChatManager.isActiveOrHosting) {
+                    WatchPartyChatManager.openDrawer()
+                }
+                if (!hasReceivedGuestJoinContext) {
+                    guestWatchPartyStatusText = "Connected to Host"
+                    // Wait briefly for JOIN_STATE media context; fall back safely if an older host omits it.
+                    delay(1200L)
+                    if (!hasReceivedGuestJoinContext) hasReceivedGuestJoinContext = true
+                }
             }
             latestOnWatchPartyStateForPip?.invoke(buildCurrentWatchPartyPipSnapshot())
         } else if (!handedOffToPip) {
+            WatchPartyChatManager.detachWatchPartySync(controller)
             controller.stop()
         }
     }

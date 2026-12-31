@@ -29,55 +29,9 @@ object ChatServerLauncher {
         val port: Int
         val inviteUrl: String
         val roomArchiveId: String
-        val isStaging: Boolean get() = false
-        val serverX25519Pub: String get() = ""
         fun sendCommand(cmd: ChatControlCommand)
         fun shutdownAndAwait(reason: String = "chat_host_closed", timeoutMs: Long = 2_200L): ChatControlEvent?
         fun isAlive(): Boolean
-    }
-
-    /**
-     * Launches a dedicated staging chat server instance (child JVM or in-process fallback)
-     * with a fresh ephemeral port, room token, X25519 transport keypair, and one-time
-     * `transferToken` delivered strictly over stdin.
-     */
-    fun launchStaging(
-        bindAddress: String,
-        roomTitle: String,
-        hostAccountUsername: String,
-        hostDisplayName: String,
-        heapCapMb: Int = ChatProtocolConstants.DEFAULT_HEAP_CAP_MB,
-        mediaQuotaMb: Int = ChatProtocolConstants.DEFAULT_MEDIA_QUOTA_MB,
-        tempRootDir: String = "",
-        historyRootDir: String = "",
-        hostBootstrapSecret: String,
-        transferToken: String,
-        transferEpoch: Long,
-        transferOfferId: String,
-        onEvent: (ChatControlEvent) -> Unit,
-        preferInProcessForTests: Boolean = false
-    ): ChatServerHandle {
-        val config = ChatServerStartConfig(
-            bindAddress = bindAddress,
-            port = 0,
-            sessionToken = WatchPartyChatCrypto.generateRandomToken(24),
-            roomTitle = roomTitle,
-            hostAccountUsername = hostAccountUsername,
-            hostDisplayName = hostDisplayName,
-            requireApproval = true,
-            heapCapMb = heapCapMb,
-            mediaQuotaMb = mediaQuotaMb,
-            keepHistoryOnExit = false,
-            keepMediaOnExit = false,
-            tempRootDir = tempRootDir,
-            historyRootDir = historyRootDir,
-            hostBootstrapSecret = hostBootstrapSecret,
-            stagingMode = true,
-            transferToken = transferToken,
-            transferEpoch = transferEpoch,
-            transferOfferId = transferOfferId
-        )
-        return launch(config = config, onEvent = onEvent, preferInProcessForTests = preferInProcessForTests)
     }
 
     fun findJavaLauncherExecutable(): File? {
@@ -155,8 +109,6 @@ object ChatServerLauncher {
         val readyEvent = AtomicReference<ChatControlEvent?>(null)
         val errorEvent = AtomicReference<ChatControlEvent?>(null)
         val shutdownEvent = AtomicReference<ChatControlEvent?>(null)
-        val stagingFlag = AtomicBoolean(config.stagingMode)
-        val liveInviteUrl = AtomicReference<String>("")
 
         val stdoutReader = Thread({
             try {
@@ -172,14 +124,8 @@ object ChatServerLauncher {
                         } ?: continue
                         when (ev.event) {
                             "READY" -> {
-                                stagingFlag.set(ev.staging == true)
-                                ev.inviteUrl?.takeIf { it.isNotBlank() }?.let { liveInviteUrl.set(it) }
                                 readyEvent.set(ev)
                                 readyLatch.countDown()
-                            }
-                            "TRANSFER_PROMOTED" -> {
-                                stagingFlag.set(false)
-                                ev.inviteUrl?.takeIf { it.isNotBlank() }?.let { liveInviteUrl.set(it) }
                             }
                             "ERROR" -> {
                                 if (readyEvent.get() == null) {
@@ -236,12 +182,8 @@ object ChatServerLauncher {
             override val mode: String = "child-jvm"
             override val bindAddress: String = ready.bindAddress ?: config.bindAddress
             override val port: Int = ready.port ?: 0
-            override val inviteUrl: String
-                get() = liveInviteUrl.get().ifBlank { ready.inviteUrl.orEmpty() }
+            override val inviteUrl: String = ready.inviteUrl.orEmpty()
             override val roomArchiveId: String = ready.roomArchiveId.orEmpty()
-            override val isStaging: Boolean
-                get() = stagingFlag.get()
-            override val serverX25519Pub: String = ready.serverX25519Pub.orEmpty()
 
             override fun sendCommand(cmd: ChatControlCommand) {
                 if (closed.get() || !process.isAlive) return
@@ -301,13 +243,8 @@ object ChatServerLauncher {
             override val mode: String = "in-process-fallback"
             override val bindAddress: String = config.bindAddress
             override val port: Int = port
-            override val inviteUrl: String
-                get() = engine.inviteUrl
+            override val inviteUrl: String = engine.inviteUrl
             override val roomArchiveId: String = engine.spillStore.roomArchiveId
-            override val isStaging: Boolean
-                get() = engine.isStaging()
-            override val serverX25519Pub: String
-                get() = engine.transportPublicKeyBase64()
 
             override fun sendCommand(cmd: ChatControlCommand) {
                 if (closed.get()) return

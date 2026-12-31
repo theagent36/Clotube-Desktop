@@ -156,8 +156,21 @@ class WatchPartySyncController(
         MEDIA_SWITCH,
         SESSION_ENDED,
         VIEWER_JOINED,
-        VIEWER_LEFT
+        VIEWER_LEFT,
+        CHAT_ANNOUNCE,
+        CHAT_ANNOUNCE_REJECTED,
+        CHAT_UNANNOUNCE,
+        CHAT_JOIN_REQUEST,
+        CHAT_JOIN_GRANT
     }
+
+    data class OpenChatAnnouncement(
+        val chatSessionId: String,
+        val roomTitle: String,
+        val hostPeerId: String,
+        val hostDisplayName: String,
+        val requirePin: Boolean = false
+    )
 
     data class PlaybackSnapshot(
         val posMs: Long,
@@ -187,7 +200,17 @@ class WatchPartySyncController(
         val viewerName: String = "",
         val peerId: String = "",
         val mediaEpoch: Long = 0L,
-        val mediaKind: String = ""
+        val mediaKind: String = "",
+        val chatSessionId: String = "",
+        val chatRoomTitle: String = "",
+        val requirePin: Boolean = false,
+        val reqId: String = "",
+        val targetPeerId: String = "",
+        val clientPubKey: String = "",
+        val serverPubKey: String = "",
+        val encIv: String = "",
+        val encPayload: String = "",
+        val error: String = ""
     )
 
     interface Listener {
@@ -212,6 +235,24 @@ class WatchPartySyncController(
         fun onViewerJoined(viewerName: String, peerId: String) {}
         fun onViewerLeft(viewerName: String, peerId: String) {}
         fun onViewerAction(viewerName: String, action: String, posMs: Long, peerId: String) {}
+        fun onOpenChatAnnounced(announcement: OpenChatAnnouncement) {}
+        fun onOpenChatUnannounced(chatSessionId: String) {}
+        fun onOpenChatAnnounceRejected(existingAnnouncement: OpenChatAnnouncement?, reason: String) {}
+        fun onOpenChatJoinRequest(
+            chatSessionId: String,
+            reqId: String,
+            requesterPeerId: String,
+            requesterName: String,
+            clientPubKey: String
+        ) {}
+        fun onOpenChatJoinGrant(
+            chatSessionId: String,
+            reqId: String,
+            serverPubKey: String,
+            encIv: String,
+            encPayload: String,
+            error: String
+        ) {}
         fun onDisconnected(reason: String) {}
     }
 
@@ -446,6 +487,10 @@ class WatchPartySyncController(
     @Volatile private var currentMediaEpoch: Long = 1L
     @Volatile private var currentMediaKind: String = MEDIA_KIND_MOVIE
 
+    // Active "open to Watch Party" chat announcement metadata (never stores invite tokens or E2EE keys).
+    private val openChatLock = Any()
+    @Volatile private var activeOpenChat: OpenChatAnnouncement? = null
+
     // Ready-gate state (Host side only, guarded by readyGateLock).
     private val readyGateLock = Any()
     private var pendingReadySeq: Long = -1L
@@ -541,6 +586,249 @@ class WatchPartySyncController(
     fun currentMediaEpoch(): Long = currentMediaEpoch
 
     fun currentMediaKind(): String = currentMediaKind
+
+    fun currentLocalPeerId(): String = if (role == Role.HOST) ORIGIN_HOST else guestAssignedPeerId
+
+    fun currentOpenChatAnnouncement(): OpenChatAnnouncement? = synchronized(openChatLock) { activeOpenChat }
+
+    /**
+     * Announces an open party chat (metadata only — never invite token or E2EE room key).
+     * Enforces **first-wins**: if another peer already holds the open-chat slot, returns `false`
+     * on Host (or emits `CHAT_ANNOUNCE_REJECTED` back to Guest).
+     */
+    fun announceOpenChat(
+        chatSessionId: String,
+        roomTitle: String,
+        requirePin: Boolean
+    ): Boolean {
+        if (!running.get()) return false
+        val safeSessionId = sanitizeChatSessionId(chatSessionId)
+        if (safeSessionId.isEmpty()) return false
+        val safeTitle = sanitizeChatRoomTitle(roomTitle)
+
+        return when (role) {
+            Role.HOST -> {
+                val hostDisplay = sanitizeViewerName(hostViewerName, fallback = DEFAULT_HOST_NAME)
+                val (accepted, result) = tryRegisterOpenChat(
+                    ownerPeerId = ORIGIN_HOST,
+                    ownerDisplayName = hostDisplay,
+                    chatSessionId = safeSessionId,
+                    roomTitle = safeTitle,
+                    requirePin = requirePin
+                )
+                if (accepted) {
+                    broadcastToGuestsAsync(
+                        msg = SyncMessage(
+                            type = MessageType.CHAT_ANNOUNCE,
+                            posMs = 0L,
+                            origin = ORIGIN_HOST,
+                            viewerName = result.hostDisplayName,
+                            peerId = result.hostPeerId,
+                            chatSessionId = result.chatSessionId,
+                            chatRoomTitle = result.roomTitle,
+                            requirePin = result.requirePin
+                        )
+                    )
+                    true
+                } else {
+                    listener.onOpenChatAnnounceRejected(result, REASON_ALREADY_ACTIVE)
+                    false
+                }
+            }
+            Role.GUEST -> {
+                sendToHostAsync(
+                    SyncMessage(
+                        type = MessageType.CHAT_ANNOUNCE,
+                        posMs = 0L,
+                        origin = ORIGIN_GUEST,
+                        chatSessionId = safeSessionId,
+                        chatRoomTitle = safeTitle,
+                        requirePin = requirePin
+                    )
+                )
+                true
+            }
+            Role.NONE -> false
+        }
+    }
+
+    /**
+     * Withdraws an active open party chat owned by this peer.
+     */
+    fun unannounceOpenChat(chatSessionId: String) {
+        if (!running.get()) return
+        val safeSessionId = sanitizeChatSessionId(chatSessionId)
+        if (safeSessionId.isEmpty()) return
+
+        when (role) {
+            Role.HOST -> {
+                val cleared = synchronized(openChatLock) {
+                    val cur = activeOpenChat
+                    if (cur != null && cur.hostPeerId == ORIGIN_HOST && cur.chatSessionId == safeSessionId) {
+                        activeOpenChat = null
+                        cur
+                    } else {
+                        null
+                    }
+                }
+                if (cleared != null) {
+                    broadcastToGuestsAsync(
+                        msg = SyncMessage(
+                            type = MessageType.CHAT_UNANNOUNCE,
+                            posMs = 0L,
+                            origin = ORIGIN_HOST,
+                            peerId = ORIGIN_HOST,
+                            chatSessionId = cleared.chatSessionId
+                        )
+                    )
+                }
+            }
+            Role.GUEST -> {
+                synchronized(openChatLock) {
+                    val cur = activeOpenChat
+                    if (cur != null && cur.chatSessionId == safeSessionId && cur.hostPeerId == guestAssignedPeerId) {
+                        activeOpenChat = null
+                    }
+                }
+                sendToHostAsync(
+                    SyncMessage(
+                        type = MessageType.CHAT_UNANNOUNCE,
+                        posMs = 0L,
+                        origin = ORIGIN_GUEST,
+                        chatSessionId = safeSessionId
+                    )
+                )
+            }
+            Role.NONE -> Unit
+        }
+    }
+
+    /**
+     * Sends an ephemeral X25519 public key to the active chat host (relayed blindly by Host A)
+     * so the chat host can return the invite URL sealed strictly for this requester.
+     */
+    fun requestOpenChatJoin(
+        chatSessionId: String,
+        reqId: String,
+        clientPubKey: String
+    ): Boolean {
+        if (!running.get()) return false
+        val safeSessionId = sanitizeChatSessionId(chatSessionId)
+        val safeReqId = sanitizeRelayToken(reqId, MAX_RELAY_ID_CHARS)
+        val safePub = clientPubKey.trim()
+        if (safeSessionId.isEmpty() || safeReqId.isEmpty() || safePub.isEmpty() || safePub.length > MAX_PUBKEY_CHARS) {
+            return false
+        }
+
+        return when (role) {
+            Role.HOST -> {
+                val active = synchronized(openChatLock) { activeOpenChat } ?: return false
+                if (active.chatSessionId != safeSessionId || active.hostPeerId == ORIGIN_HOST) return false
+                val targetPeer = guestPeers[active.hostPeerId] ?: return false
+                val hostDisplay = sanitizeViewerName(hostViewerName, fallback = DEFAULT_HOST_NAME)
+                sendToPeerAsync(
+                    targetPeer,
+                    SyncMessage(
+                        type = MessageType.CHAT_JOIN_REQUEST,
+                        posMs = 0L,
+                        origin = ORIGIN_HOST,
+                        viewerName = hostDisplay,
+                        peerId = ORIGIN_HOST,
+                        chatSessionId = safeSessionId,
+                        reqId = safeReqId,
+                        clientPubKey = safePub
+                    )
+                )
+                true
+            }
+            Role.GUEST -> {
+                sendToHostAsync(
+                    SyncMessage(
+                        type = MessageType.CHAT_JOIN_REQUEST,
+                        posMs = 0L,
+                        origin = ORIGIN_GUEST,
+                        chatSessionId = safeSessionId,
+                        reqId = safeReqId,
+                        clientPubKey = safePub
+                    )
+                )
+                true
+            }
+            Role.NONE -> false
+        }
+    }
+
+    /**
+     * Returns an X25519+AES-256-GCM sealed chat invite (or error) back to [targetPeerId]
+     * strictly unicast via Host A.
+     */
+    fun sendOpenChatJoinGrant(
+        chatSessionId: String,
+        reqId: String,
+        targetPeerId: String,
+        serverPubKey: String,
+        encIv: String,
+        encPayload: String,
+        error: String = ""
+    ) {
+        if (!running.get()) return
+        val safeSessionId = sanitizeChatSessionId(chatSessionId)
+        val safeReqId = sanitizeRelayToken(reqId, MAX_RELAY_ID_CHARS)
+        val safeTarget = sanitizeRelayToken(targetPeerId, 64)
+        val safePub = serverPubKey.trim().take(MAX_PUBKEY_CHARS)
+        val safeIv = encIv.trim().take(MAX_ENC_IV_CHARS)
+        val safePayload = encPayload.trim().take(MAX_ENC_PAYLOAD_CHARS)
+        val safeError = error.trim().take(160)
+        if (safeSessionId.isEmpty() || safeReqId.isEmpty() || safeTarget.isEmpty()) return
+
+        val msg = SyncMessage(
+            type = MessageType.CHAT_JOIN_GRANT,
+            posMs = 0L,
+            origin = if (role == Role.HOST) ORIGIN_HOST else ORIGIN_GUEST,
+            chatSessionId = safeSessionId,
+            reqId = safeReqId,
+            targetPeerId = safeTarget,
+            serverPubKey = safePub,
+            encIv = safeIv,
+            encPayload = safePayload,
+            error = safeError
+        )
+        when (role) {
+            Role.HOST -> {
+                val targetPeer = guestPeers[safeTarget] ?: return
+                sendToPeerAsync(targetPeer, msg)
+            }
+            Role.GUEST -> {
+                sendToHostAsync(msg)
+            }
+            Role.NONE -> Unit
+        }
+    }
+
+    private fun tryRegisterOpenChat(
+        ownerPeerId: String,
+        ownerDisplayName: String,
+        chatSessionId: String,
+        roomTitle: String,
+        requirePin: Boolean
+    ): Pair<Boolean, OpenChatAnnouncement> {
+        return synchronized(openChatLock) {
+            val current = activeOpenChat
+            if (current == null || current.hostPeerId == ownerPeerId) {
+                val next = OpenChatAnnouncement(
+                    chatSessionId = chatSessionId,
+                    roomTitle = roomTitle,
+                    hostPeerId = ownerPeerId,
+                    hostDisplayName = ownerDisplayName,
+                    requirePin = requirePin
+                )
+                activeOpenChat = next
+                true to next
+            } else {
+                false to current
+            }
+        }
+    }
 
     /**
      * Executes [block] under the echo-loop guard so remote `play()` / `pause()` / `seek()`
@@ -1261,6 +1549,7 @@ class WatchPartySyncController(
             role = Role.NONE
             expectedTokenBytes = null
             currentHostEndpoint = null
+            synchronized(openChatLock) { activeOpenChat = null }
             resetReadyGate()
 
             try { heartbeatTask?.cancel(true) } catch (_: Exception) {}
@@ -1340,6 +1629,7 @@ class WatchPartySyncController(
         role = Role.NONE
         expectedTokenBytes = null
         currentHostEndpoint = null
+        synchronized(openChatLock) { activeOpenChat = null }
         resetReadyGate()
         resetGuestDriftState(notifyReset = wasGuest)
         guestAssignedPeerId = ""
@@ -1548,6 +1838,24 @@ class WatchPartySyncController(
                 mediaKind = currentMediaKind
             )
             created.sendText(encodeMessage(joinMsg))
+
+            val currentOpenChat = synchronized(openChatLock) { activeOpenChat }
+            if (currentOpenChat != null && currentOpenChat.hostPeerId != peerId) {
+                created.sendText(
+                    encodeMessage(
+                        SyncMessage(
+                            type = MessageType.CHAT_ANNOUNCE,
+                            posMs = 0L,
+                            origin = ORIGIN_HOST,
+                            viewerName = currentOpenChat.hostDisplayName,
+                            peerId = currentOpenChat.hostPeerId,
+                            chatSessionId = currentOpenChat.chatSessionId,
+                            chatRoomTitle = currentOpenChat.roomTitle,
+                            requirePin = currentOpenChat.requirePin
+                        )
+                    )
+                )
+            }
 
             hostPeerReadLoop(created)
         } catch (_: InterruptedException) {
@@ -1811,13 +2119,179 @@ class WatchPartySyncController(
                     } catch (_: Exception) {}
                 }
             }
+            MessageType.CHAT_ANNOUNCE -> {
+                val safeSessionId = sanitizeChatSessionId(msg.chatSessionId)
+                if (safeSessionId.isEmpty()) return
+                val safeTitle = sanitizeChatRoomTitle(msg.chatRoomTitle)
+                val ownerName = sanitizeViewerName(peer.viewerName)
+                val (accepted, result) = tryRegisterOpenChat(
+                    ownerPeerId = peer.id,
+                    ownerDisplayName = ownerName,
+                    chatSessionId = safeSessionId,
+                    roomTitle = safeTitle,
+                    requirePin = msg.requirePin
+                )
+                if (accepted) {
+                    println("[WatchPartySync] open-chat registered owner=${peer.id} title='${result.roomTitle}' pin=${result.requirePin}")
+                    broadcastToGuestsAsync(
+                        msg = SyncMessage(
+                            type = MessageType.CHAT_ANNOUNCE,
+                            posMs = 0L,
+                            origin = ORIGIN_HOST,
+                            viewerName = result.hostDisplayName,
+                            peerId = result.hostPeerId,
+                            chatSessionId = result.chatSessionId,
+                            chatRoomTitle = result.roomTitle,
+                            requirePin = result.requirePin
+                        ),
+                        excludePeerId = peer.id
+                    )
+                    listener.onOpenChatAnnounced(result)
+                } else {
+                    println("[WatchPartySync] open-chat rejected (first-wins) requester=${peer.id} existingOwner=${result.hostPeerId}")
+                    sendToPeerAsync(
+                        peer,
+                        SyncMessage(
+                            type = MessageType.CHAT_ANNOUNCE_REJECTED,
+                            posMs = 0L,
+                            origin = ORIGIN_HOST,
+                            reason = REASON_ALREADY_ACTIVE,
+                            viewerName = result.hostDisplayName,
+                            peerId = result.hostPeerId,
+                            chatSessionId = result.chatSessionId,
+                            chatRoomTitle = result.roomTitle,
+                            requirePin = result.requirePin
+                        )
+                    )
+                }
+            }
+            MessageType.CHAT_UNANNOUNCE -> {
+                val safeSessionId = sanitizeChatSessionId(msg.chatSessionId)
+                if (safeSessionId.isEmpty()) return
+                val cleared = synchronized(openChatLock) {
+                    val cur = activeOpenChat
+                    if (cur != null && cur.hostPeerId == peer.id && cur.chatSessionId == safeSessionId) {
+                        activeOpenChat = null
+                        cur
+                    } else {
+                        null
+                    }
+                }
+                if (cleared != null) {
+                    println("[WatchPartySync] open-chat cleared by owner=${peer.id}")
+                    broadcastToGuestsAsync(
+                        msg = SyncMessage(
+                            type = MessageType.CHAT_UNANNOUNCE,
+                            posMs = 0L,
+                            origin = ORIGIN_HOST,
+                            peerId = peer.id,
+                            chatSessionId = cleared.chatSessionId
+                        ),
+                        excludePeerId = peer.id
+                    )
+                    listener.onOpenChatUnannounced(cleared.chatSessionId)
+                }
+            }
+            MessageType.CHAT_JOIN_REQUEST -> {
+                val safeSessionId = sanitizeChatSessionId(msg.chatSessionId)
+                val safeReqId = sanitizeRelayToken(msg.reqId, MAX_RELAY_ID_CHARS)
+                val safePub = msg.clientPubKey.trim()
+                if (safeSessionId.isEmpty() || safeReqId.isEmpty() || safePub.isEmpty() || safePub.length > MAX_PUBKEY_CHARS) {
+                    return
+                }
+                val active = synchronized(openChatLock) { activeOpenChat }
+                if (active == null || active.chatSessionId != safeSessionId) {
+                    sendToPeerAsync(
+                        peer,
+                        SyncMessage(
+                            type = MessageType.CHAT_JOIN_GRANT,
+                            posMs = 0L,
+                            origin = ORIGIN_HOST,
+                            chatSessionId = safeSessionId,
+                            reqId = safeReqId,
+                            targetPeerId = peer.id,
+                            error = "That party chat is no longer open."
+                        )
+                    )
+                    return
+                }
+                if (active.hostPeerId == peer.id) return
+                val requesterName = sanitizeViewerName(peer.viewerName)
+                if (active.hostPeerId == ORIGIN_HOST) {
+                    listener.onOpenChatJoinRequest(safeSessionId, safeReqId, peer.id, requesterName, safePub)
+                } else {
+                    val ownerPeer = guestPeers[active.hostPeerId]
+                    if (ownerPeer == null || ownerPeer.closed.get()) {
+                        sendToPeerAsync(
+                            peer,
+                            SyncMessage(
+                                type = MessageType.CHAT_JOIN_GRANT,
+                                posMs = 0L,
+                                origin = ORIGIN_HOST,
+                                chatSessionId = safeSessionId,
+                                reqId = safeReqId,
+                                targetPeerId = peer.id,
+                                error = "The chat host is no longer connected."
+                            )
+                        )
+                        return
+                    }
+                    sendToPeerAsync(
+                        ownerPeer,
+                        SyncMessage(
+                            type = MessageType.CHAT_JOIN_REQUEST,
+                            posMs = 0L,
+                            origin = ORIGIN_HOST,
+                            viewerName = requesterName,
+                            peerId = peer.id,
+                            chatSessionId = safeSessionId,
+                            reqId = safeReqId,
+                            clientPubKey = safePub
+                        )
+                    )
+                }
+            }
+            MessageType.CHAT_JOIN_GRANT -> {
+                val safeSessionId = sanitizeChatSessionId(msg.chatSessionId)
+                val safeReqId = sanitizeRelayToken(msg.reqId, MAX_RELAY_ID_CHARS)
+                val safeTarget = sanitizeRelayToken(msg.targetPeerId, 64)
+                if (safeSessionId.isEmpty() || safeReqId.isEmpty() || safeTarget.isEmpty()) return
+                val active = synchronized(openChatLock) { activeOpenChat } ?: return
+                // Only the authoritative active chat owner may relay grants.
+                if (active.hostPeerId != peer.id || active.chatSessionId != safeSessionId) return
+                val safePub = msg.serverPubKey.trim().take(MAX_PUBKEY_CHARS)
+                val safeIv = msg.encIv.trim().take(MAX_ENC_IV_CHARS)
+                val safePayload = msg.encPayload.trim().take(MAX_ENC_PAYLOAD_CHARS)
+                val safeError = msg.error.trim().take(160)
+                if (safeTarget == ORIGIN_HOST) {
+                    listener.onOpenChatJoinGrant(safeSessionId, safeReqId, safePub, safeIv, safePayload, safeError)
+                } else {
+                    val targetPeer = guestPeers[safeTarget] ?: return
+                    sendToPeerAsync(
+                        targetPeer,
+                        SyncMessage(
+                            type = MessageType.CHAT_JOIN_GRANT,
+                            posMs = 0L,
+                            origin = ORIGIN_HOST,
+                            chatSessionId = safeSessionId,
+                            reqId = safeReqId,
+                            targetPeerId = safeTarget,
+                            serverPubKey = safePub,
+                            encIv = safeIv,
+                            encPayload = safePayload,
+                            error = safeError
+                        )
+                    )
+                }
+            }
             MessageType.JOIN_STATE,
             MessageType.SYNC_SNAPSHOT,
             MessageType.META_UPDATE,
             MessageType.MEDIA_SWITCH,
             MessageType.SESSION_ENDED,
             MessageType.VIEWER_JOINED,
-            MessageType.VIEWER_LEFT -> Unit
+            MessageType.VIEWER_LEFT,
+            MessageType.CHAT_ANNOUNCE_REJECTED -> Unit
         }
     }
 
@@ -1929,6 +2403,14 @@ class WatchPartySyncController(
             }
             MessageType.SESSION_ENDED -> {
                 val reason = msg.reason.trim().ifBlank { "host_closed" }
+                val clearedChatId = synchronized(openChatLock) {
+                    val prev = activeOpenChat?.chatSessionId
+                    activeOpenChat = null
+                    prev
+                }
+                if (!clearedChatId.isNullOrEmpty()) {
+                    listener.onOpenChatUnannounced(clearedChatId)
+                }
                 resetGuestDriftState(notifyReset = true)
                 if (sessionEndedByHost.compareAndSet(false, true)) {
                     println("[WatchPartySync] session ended by host (reason=$reason)")
@@ -1942,6 +2424,73 @@ class WatchPartySyncController(
             MessageType.VIEWER_LEFT -> {
                 val name = sanitizeViewerName(msg.viewerName)
                 listener.onViewerLeft(name, msg.peerId)
+            }
+            MessageType.CHAT_ANNOUNCE -> {
+                val safeSessionId = sanitizeChatSessionId(msg.chatSessionId)
+                if (safeSessionId.isEmpty()) return
+                val announcement = OpenChatAnnouncement(
+                    chatSessionId = safeSessionId,
+                    roomTitle = sanitizeChatRoomTitle(msg.chatRoomTitle),
+                    hostPeerId = msg.peerId.trim().take(64),
+                    hostDisplayName = sanitizeViewerName(msg.viewerName, fallback = DEFAULT_HOST_NAME),
+                    requirePin = msg.requirePin
+                )
+                synchronized(openChatLock) {
+                    activeOpenChat = announcement
+                }
+                if (guestAssignedPeerId.isEmpty() || announcement.hostPeerId != guestAssignedPeerId) {
+                    listener.onOpenChatAnnounced(announcement)
+                }
+            }
+            MessageType.CHAT_ANNOUNCE_REJECTED -> {
+                val existing = sanitizeChatSessionId(msg.chatSessionId).takeIf { it.isNotEmpty() }?.let { sid ->
+                    OpenChatAnnouncement(
+                        chatSessionId = sid,
+                        roomTitle = sanitizeChatRoomTitle(msg.chatRoomTitle),
+                        hostPeerId = msg.peerId.trim().take(64),
+                        hostDisplayName = sanitizeViewerName(msg.viewerName, fallback = DEFAULT_HOST_NAME),
+                        requirePin = msg.requirePin
+                    )
+                }
+                listener.onOpenChatAnnounceRejected(existing, msg.reason.trim().ifBlank { REASON_ALREADY_ACTIVE })
+            }
+            MessageType.CHAT_UNANNOUNCE -> {
+                val safeSessionId = sanitizeChatSessionId(msg.chatSessionId)
+                if (safeSessionId.isEmpty()) return
+                synchronized(openChatLock) {
+                    if (activeOpenChat?.chatSessionId == safeSessionId) {
+                        activeOpenChat = null
+                    }
+                }
+                listener.onOpenChatUnannounced(safeSessionId)
+            }
+            MessageType.CHAT_JOIN_REQUEST -> {
+                val safeSessionId = sanitizeChatSessionId(msg.chatSessionId)
+                val safeReqId = sanitizeRelayToken(msg.reqId, MAX_RELAY_ID_CHARS)
+                val safePub = msg.clientPubKey.trim()
+                if (safeSessionId.isEmpty() || safeReqId.isEmpty() || safePub.isEmpty() || safePub.length > MAX_PUBKEY_CHARS) {
+                    return
+                }
+                listener.onOpenChatJoinRequest(
+                    chatSessionId = safeSessionId,
+                    reqId = safeReqId,
+                    requesterPeerId = sanitizeRelayToken(msg.peerId, 64),
+                    requesterName = sanitizeViewerName(msg.viewerName),
+                    clientPubKey = safePub
+                )
+            }
+            MessageType.CHAT_JOIN_GRANT -> {
+                val safeSessionId = sanitizeChatSessionId(msg.chatSessionId)
+                val safeReqId = sanitizeRelayToken(msg.reqId, MAX_RELAY_ID_CHARS)
+                if (safeSessionId.isEmpty() || safeReqId.isEmpty()) return
+                listener.onOpenChatJoinGrant(
+                    chatSessionId = safeSessionId,
+                    reqId = safeReqId,
+                    serverPubKey = msg.serverPubKey.trim().take(MAX_PUBKEY_CHARS),
+                    encIv = msg.encIv.trim().take(MAX_ENC_IV_CHARS),
+                    encPayload = msg.encPayload.trim().take(MAX_ENC_PAYLOAD_CHARS),
+                    error = msg.error.trim().take(160)
+                )
             }
             MessageType.PLAY,
             MessageType.PAUSE -> {
@@ -2418,6 +2967,15 @@ class WatchPartySyncController(
         if (!removed) return
         val remaining = guestPeers.size
         println("[WatchPartySync] Host peer disconnected peer=${peer.id} display=${peer.viewerName} user=${peer.accountUsername} reason=$disconnectReason connected=$remaining")
+        val clearedOpenChat = synchronized(openChatLock) {
+            val cur = activeOpenChat
+            if (cur != null && cur.hostPeerId == peer.id) {
+                activeOpenChat = null
+                cur
+            } else {
+                null
+            }
+        }
         listener.onPeerCountChanged(remaining)
         if (running.get()) {
             listener.onViewerLeft(peer.viewerName, peer.id)
@@ -2426,6 +2984,19 @@ class WatchPartySyncController(
                 viewerName = peer.viewerName,
                 peerId = peer.id
             )
+            if (clearedOpenChat != null) {
+                println("[WatchPartySync] open-chat auto-cleared because owner=${peer.id} disconnected")
+                broadcastToGuestsAsync(
+                    SyncMessage(
+                        type = MessageType.CHAT_UNANNOUNCE,
+                        posMs = 0L,
+                        origin = ORIGIN_HOST,
+                        peerId = peer.id,
+                        chatSessionId = clearedOpenChat.chatSessionId
+                    )
+                )
+                listener.onOpenChatUnannounced(clearedOpenChat.chatSessionId)
+            }
         }
         evaluateReadyGate()
     }
@@ -2461,6 +3032,21 @@ class WatchPartySyncController(
                     if (!peer.sendText(encoded)) {
                         notifyPeerLeftOnce(peer, "send_failed")
                     }
+                }
+            }
+        } catch (_: Exception) {
+            // Executor shutting down.
+        }
+    }
+
+    private fun sendToPeerAsync(peer: WsConnection, msg: SyncMessage) {
+        val executor = outboundExecutor ?: return
+        if (!running.get() || peer.closed.get()) return
+        val encoded = encodeMessage(msg)
+        try {
+            executor.execute {
+                if (!peer.sendText(encoded)) {
+                    notifyPeerLeftOnce(peer, "send_failed")
                 }
             }
         } catch (_: Exception) {
@@ -2589,6 +3175,13 @@ class WatchPartySyncController(
         const val DEFAULT_VIEWER_NAME = "Guest"
         const val DEFAULT_HOST_NAME = "Host"
         const val MAX_VIEWER_NAME_CHARS = 48
+        const val REASON_ALREADY_ACTIVE = "already_active"
+        private const val MAX_CHAT_SESSION_ID_CHARS = 64
+        private const val MAX_CHAT_ROOM_TITLE_CHARS = 80
+        private const val MAX_RELAY_ID_CHARS = 64
+        private const val MAX_PUBKEY_CHARS = 128
+        private const val MAX_ENC_IV_CHARS = 64
+        private const val MAX_ENC_PAYLOAD_CHARS = 2048
         const val DEFAULT_DRIFT_TOLERANCE_MS = 2_500L
         const val DEFAULT_HARD_SEEK_DRIFT_MS = 2_500L
         const val DEFAULT_HEARTBEAT_INTERVAL_MS = 1_000L
@@ -2665,6 +3258,27 @@ class WatchPartySyncController(
             val cleanNick = sanitizeViewerName(nickname, fallback = "")
             if (cleanNick.isNotEmpty()) return cleanNick
             return sanitizeViewerName(accountUsername, fallback = fallback)
+        }
+
+        private fun sanitizeChatSessionId(raw: String): String {
+            return raw.trim().take(MAX_CHAT_SESSION_ID_CHARS).filter {
+                it.isLetterOrDigit() || it == '-' || it == '_'
+            }
+        }
+
+        private fun sanitizeRelayToken(raw: String, maxLen: Int): String {
+            return raw.trim().take(maxLen).filter {
+                it.isLetterOrDigit() || it == '-' || it == '_'
+            }
+        }
+
+        private fun sanitizeChatRoomTitle(raw: String): String {
+            val cleaned = buildString(raw.length) {
+                for (ch in raw) {
+                    append(if (ch.isISOControl()) ' ' else ch)
+                }
+            }.replace(WHITESPACE_REGEX, " ").trim().take(MAX_CHAT_ROOM_TITLE_CHARS).trim()
+            return cleaned.ifEmpty { "Watch Party Chat" }
         }
 
         private fun monotonicNowMs(): Long = System.nanoTime() / 1_000_000L
@@ -2756,6 +3370,54 @@ class WatchPartySyncController(
                 if (msg.forceSeek) {
                     append(",\"forceSeek\":true")
                 }
+                if (msg.chatSessionId.isNotEmpty()) {
+                    append(",\"chatSessionId\":\"")
+                    append(escapeJson(msg.chatSessionId))
+                    append('"')
+                }
+                if (msg.chatRoomTitle.isNotEmpty()) {
+                    append(",\"chatRoomTitle\":\"")
+                    append(escapeJson(msg.chatRoomTitle))
+                    append('"')
+                }
+                if (msg.requirePin) {
+                    append(",\"requirePin\":true")
+                }
+                if (msg.reqId.isNotEmpty()) {
+                    append(",\"reqId\":\"")
+                    append(escapeJson(msg.reqId))
+                    append('"')
+                }
+                if (msg.targetPeerId.isNotEmpty()) {
+                    append(",\"targetPeerId\":\"")
+                    append(escapeJson(msg.targetPeerId))
+                    append('"')
+                }
+                if (msg.clientPubKey.isNotEmpty()) {
+                    append(",\"clientPubKey\":\"")
+                    append(escapeJson(msg.clientPubKey))
+                    append('"')
+                }
+                if (msg.serverPubKey.isNotEmpty()) {
+                    append(",\"serverPubKey\":\"")
+                    append(escapeJson(msg.serverPubKey))
+                    append('"')
+                }
+                if (msg.encIv.isNotEmpty()) {
+                    append(",\"encIv\":\"")
+                    append(escapeJson(msg.encIv))
+                    append('"')
+                }
+                if (msg.encPayload.isNotEmpty()) {
+                    append(",\"encPayload\":\"")
+                    append(escapeJson(msg.encPayload))
+                    append('"')
+                }
+                if (msg.error.isNotEmpty()) {
+                    append(",\"error\":\"")
+                    append(escapeJson(msg.error))
+                    append('"')
+                }
                 if (safeMeta != null) {
                     if (safeMeta.title.isNotBlank()) {
                         append(",\"title\":\"")
@@ -2823,6 +3485,16 @@ class WatchPartySyncController(
             val peerId = (fields["peerId"] as? String).orEmpty()
             val mediaEpoch = (fields["mediaEpoch"] as? Number)?.toLong() ?: 0L
             val mediaKind = (fields["mediaKind"] as? String).orEmpty()
+            val chatSessionId = (fields["chatSessionId"] as? String).orEmpty()
+            val chatRoomTitle = (fields["chatRoomTitle"] as? String).orEmpty()
+            val requirePin = (fields["requirePin"] as? Boolean) ?: false
+            val reqId = (fields["reqId"] as? String).orEmpty()
+            val targetPeerId = (fields["targetPeerId"] as? String).orEmpty()
+            val clientPubKey = (fields["clientPubKey"] as? String).orEmpty()
+            val serverPubKey = (fields["serverPubKey"] as? String).orEmpty()
+            val encIv = (fields["encIv"] as? String).orEmpty()
+            val encPayload = (fields["encPayload"] as? String).orEmpty()
+            val error = (fields["error"] as? String).orEmpty()
             val meta = WatchPartyMediaMetadata(
                 title = (fields["title"] as? String).orEmpty(),
                 durationMs = durationMs,
@@ -2851,7 +3523,17 @@ class WatchPartySyncController(
                 viewerName = viewerName,
                 peerId = peerId,
                 mediaEpoch = mediaEpoch,
-                mediaKind = mediaKind
+                mediaKind = mediaKind,
+                chatSessionId = chatSessionId,
+                chatRoomTitle = chatRoomTitle,
+                requirePin = requirePin,
+                reqId = reqId,
+                targetPeerId = targetPeerId,
+                clientPubKey = clientPubKey,
+                serverPubKey = serverPubKey,
+                encIv = encIv,
+                encPayload = encPayload,
+                error = error
             )
         }
 

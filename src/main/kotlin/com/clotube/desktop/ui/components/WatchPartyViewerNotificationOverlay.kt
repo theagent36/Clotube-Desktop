@@ -43,6 +43,7 @@ import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.clotube.desktop.data.DesktopAppSettings
 import com.clotube.desktop.lifecycle.AppLifecycleManager
 import com.clotube.desktop.media.VideoPlayer
 import com.clotube.desktop.media.WatchPartySyncController
@@ -96,8 +97,8 @@ internal class KillfeedScheduler(
     private val maxPending: Int = WatchPartyViewerNotificationState.MAX_PENDING_NOTIFICATIONS,
     private val enterSlideDurationMs: Long = WatchPartyViewerNotificationState.ENTER_SLIDE_DURATION_MS.toLong(),
     private val enterStaggerMs: Long = WatchPartyViewerNotificationState.ENTER_STAGGER_MS,
-    private val holdDurationMs: Long = WatchPartyViewerNotificationState.HOLD_DURATION_MS,
-    private val holdBurstDurationMs: Long = WatchPartyViewerNotificationState.HOLD_BURST_DURATION_MS,
+    private var holdDurationMs: Long = WatchPartyViewerNotificationState.HOLD_DURATION_MS,
+    private var holdBurstDurationMs: Long = WatchPartyViewerNotificationState.HOLD_BURST_DURATION_MS,
     private val exitLeadBeforeCollapseMs: Long = WatchPartyViewerNotificationState.EXIT_LEAD_BEFORE_COLLAPSE_MS,
     private val minExitSpacingMs: Long = WatchPartyViewerNotificationState.MIN_EXIT_SPACING_MS,
     private val removeAfterExitMs: Long = WatchPartyViewerNotificationState.REMOVE_AFTER_EXIT_MS
@@ -122,6 +123,14 @@ internal class KillfeedScheduler(
             pending.removeFirst()
         }
         pending.addLast(notification)
+    }
+
+    fun updateHoldDuration(
+        holdMs: Long,
+        burstHoldMs: Long = minOf(holdMs, WatchPartyViewerNotificationState.HOLD_BURST_DURATION_MS)
+    ) {
+        holdDurationMs = holdMs.coerceAtLeast(1000L)
+        holdBurstDurationMs = burstHoldMs.coerceIn(500L, holdDurationMs)
     }
 
     fun clear() {
@@ -268,6 +277,7 @@ class WatchPartyViewerNotificationState {
     val activeEntries = mutableStateListOf<WatchPartyViewerFeedEntry>()
 
     fun enqueue(viewerName: String, isJoin: Boolean) {
+        if (!DesktopAppSettings.state.chatPlaybackTelemetryToasts) return
         val cleanName = WatchPartySyncController.sanitizeViewerName(viewerName)
         scheduler.enqueue(
             WatchPartyViewerNotification(
@@ -280,6 +290,7 @@ class WatchPartyViewerNotificationState {
     }
 
     fun enqueueAction(viewerName: String, action: String, posMs: Long = -1L) {
+        if (!DesktopAppSettings.state.chatPlaybackTelemetryToasts) return
         val cleanName = WatchPartySyncController.sanitizeViewerName(viewerName)
         val label = formatWatchPartyActionLabel(action, posMs) ?: return
         scheduler.enqueue(
@@ -359,6 +370,16 @@ private fun monotonicNowMs(): Long = System.nanoTime() / 1_000_000L
 @Composable
 fun rememberWatchPartyViewerNotificationState(key: Any?): WatchPartyViewerNotificationState {
     val state = remember(key) { WatchPartyViewerNotificationState() }
+    val toastDurationSec = DesktopAppSettings.state.chatToastDurationSec
+
+    LaunchedEffect(state, toastDurationSec) {
+        val holdMs = toastDurationSec.coerceIn(3, 15) * 1000L
+        state.scheduler.updateHoldDuration(
+            holdMs = holdMs,
+            burstHoldMs = minOf(holdMs, WatchPartyViewerNotificationState.HOLD_BURST_DURATION_MS)
+        )
+        state.wakeSignal.trySend(Unit)
+    }
 
     LaunchedEffect(state) {
         while (isActive) {

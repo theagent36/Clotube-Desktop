@@ -84,9 +84,9 @@ class WatchPartyChatSecurityTest {
         assertTrue(lanSec.isRemoteIpAllowed("192.168.1.55"))
         assertTrue(lanSec.isRemoteIpAllowed("127.0.0.1"))
         assertFalse(lanSec.isRemoteIpAllowed("8.8.8.8"))
-        assertFalse(lanSec.isRemoteIpAllowed("100.118.41.96"))
+        assertFalse(lanSec.isRemoteIpAllowed("100.64.0.10"))
 
-        val tsSec = WatchPartyChatSecurity(bindAddress = "100.118.41.96", initialSessionToken = token)
+        val tsSec = WatchPartyChatSecurity(bindAddress = "100.64.0.10", initialSessionToken = token)
         assertTrue(tsSec.isRemoteIpAllowed("100.64.0.5"))
         assertFalse(tsSec.isRemoteIpAllowed("192.168.1.2"))
 

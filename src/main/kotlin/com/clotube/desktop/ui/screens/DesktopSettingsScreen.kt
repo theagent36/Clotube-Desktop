@@ -30,6 +30,8 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.*
@@ -72,31 +74,54 @@ import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
+import com.clotube.desktop.chat.ChatProtocolConstants
+import com.clotube.desktop.chat.WatchPartyChatManager
+import com.clotube.desktop.chat.WatchPartyChatSoundPlayer
+import com.clotube.desktop.data.ChatBackdropOpacity
+import com.clotube.desktop.data.ChatDisplayMode
+import com.clotube.desktop.data.ChatNotificationMode
+import com.clotube.desktop.data.ChatNotificationSound
+import com.clotube.desktop.data.ClotubeSettings
 import com.clotube.desktop.data.DesktopAppSettings
 import com.clotube.desktop.data.DesktopTmdbKeyManager
 import com.clotube.desktop.data.DesktopWatchHistorySync
 import com.clotube.desktop.media.VideoEngineType
+import com.clotube.desktop.media.WatchPartySyncController
 import com.clotube.desktop.ui.components.PacedLoadingSpinner
+import com.clotube.desktop.ui.components.SleekSlider
+import com.clotube.desktop.ui.components.TaggedRowAccentBar
+import com.clotube.desktop.ui.components.TaggedRowBg
 import com.clotube.desktop.ui.components.TmdbGlassPalette
 import com.clotube.desktop.ui.components.TmdbPrimaryCobaltButton
 import com.clotube.desktop.ui.components.TmdbSecondaryGlassButton
 import com.clotube.desktop.ui.components.TmdbStatusPill
+import com.clotube.desktop.ui.components.WatchPartyChatInitialAvatar
+import com.clotube.desktop.ui.components.buildFullscreenScrimBrush
+import com.clotube.desktop.ui.components.chatSenderNameColor
+import com.clotube.desktop.ui.components.formatChatBytes
 import com.clotube.desktop.ui.motion.FluidMotionKit
 import com.clotube.desktop.ui.motion.LiquidGlassPill
 import com.clotube.desktop.ui.motion.LocalAmbientGlassConfig
 import com.clotube.desktop.ui.motion.rememberFocusGatedRotation
 import com.clotube.desktop.ui.motion.symbolBounce
 import com.clotube.desktop.ui.theme.ClotubeStudioTokens
+import com.clotube.desktop.ui.utils.NativeDarkFilePicker
 import com.clotube.desktop.update.DesktopUpdateManager
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.util.Locale
+import kotlin.math.roundToInt
 
 /**
  * Mirrors LiquidGlassMotionKit's live DefaultGlassBase / halo tokens so every
@@ -402,6 +427,7 @@ private enum class SettingsTab(val label: String, val icon: ImageVector) {
     PLAYBACK("Playback Engine", Icons.Rounded.PlayCircle),
     DISPLAY("Display & Power", Icons.Rounded.Monitor),
     AUDIO_SUBS("Audio & Subtitles", Icons.Rounded.Subtitles),
+    ACCESSIBILITY("Accessibility", Icons.Rounded.AccessibilityNew),
     STORAGE("Storage & Cache", Icons.Rounded.Storage),
     ABOUT("About & Engine", Icons.Rounded.Info)
 }
@@ -607,6 +633,16 @@ fun DesktopSettingsScreen(
     var showSignOutDialog by remember { mutableStateOf(false) }
     var showClearHistoryDialog by remember { mutableStateOf(false) }
     var showClearCacheDialog by remember { mutableStateOf(false) }
+    var showDeleteAllArchivesDialog by remember { mutableStateOf(false) }
+    var showResetWatchPartyDialog by remember { mutableStateOf(false) }
+    var isDeletingArchives by remember { mutableStateOf(false) }
+
+    LaunchedEffect(activeTab) {
+        if (activeTab == SettingsTab.ACCESSIBILITY) {
+            WatchPartyChatManager.refreshInterfaces()
+            WatchPartyChatManager.refreshSavedArchives()
+        }
+    }
 
     var toastMessage by remember { mutableStateOf<String?>(null) }
     var toastJob by remember { mutableStateOf<Job?>(null) }
@@ -832,6 +868,15 @@ fun DesktopSettingsScreen(
                 },
                 label = "SettingsPageTransition"
             ) { currentTab ->
+                if (currentTab == SettingsTab.ACCESSIBILITY) {
+                    AccessibilitySettingsWorkspace(
+                        settings = settings,
+                        isDeletingArchives = isDeletingArchives,
+                        onRequestDeleteAllArchives = { showDeleteAllArchivesDialog = true },
+                        onRequestResetDefaults = { showResetWatchPartyDialog = true },
+                        onShowToast = ::showToast
+                    )
+                } else {
                 val tabScrollState = if (currentTab == SettingsTab.ACCOUNT) accountScrollState else rememberScrollState()
                 Column(
                     modifier = Modifier
@@ -1224,6 +1269,8 @@ fun DesktopSettingsScreen(
                             }
                         }
 
+                        SettingsTab.ACCESSIBILITY -> Unit
+
                         SettingsTab.STORAGE -> {
                             SettingsCard {
                                 Row(
@@ -1396,6 +1443,7 @@ fun DesktopSettingsScreen(
                         }
                     }
                 }
+                }
             }
         }
 
@@ -1510,6 +1558,52 @@ fun DesktopSettingsScreen(
                     }
                 },
                 onDismiss = { showClearCacheDialog = false }
+            )
+        }
+
+        // CONFIRMATION DIALOG: Delete All Saved Chat Archives
+        AnimatedSettingsModal(
+            visible = showDeleteAllArchivesDialog,
+            onDismissRequest = { showDeleteAllArchivesDialog = false }
+        ) {
+            val archives = WatchPartyChatManager.savedArchives
+            val totalSizeLabel = formatChatBytes(archives.sumOf { it.diskBytes })
+            DestructiveConfirmationDialog(
+                title = "Delete All Chat Archives?",
+                description = "This will permanently delete ${archives.size} saved archive${if (archives.size == 1) "" else "s"} ($totalSizeLabel) under %APPDATA%\\Clotube\\chat-history\\ and any sealed Windows DPAPI unlock keys.",
+                confirmButtonText = "Delete All Archives",
+                onConfirm = {
+                    showDeleteAllArchivesDialog = false
+                    isDeletingArchives = true
+                    WatchPartyChatManager.deleteAllSavedArchives { count, bytes ->
+                        isDeletingArchives = false
+                        showToast("Deleted $count chat archive${if (count == 1) "" else "s"} (${formatChatBytes(bytes)} freed)")
+                    }
+                },
+                onDismiss = { showDeleteAllArchivesDialog = false }
+            )
+        }
+
+        // CONFIRMATION DIALOG: Reset Watch Party Defaults
+        AnimatedSettingsModal(
+            visible = showResetWatchPartyDialog,
+            onDismissRequest = { showResetWatchPartyDialog = false }
+        ) {
+            DestructiveConfirmationDialog(
+                title = "Reset Watch Party Defaults?",
+                description = "This will reset all Watch Party chat appearance, notification, composer, and host server defaults back to factory values. Account, Playback Engine, Display & Power, and Audio & Subtitles settings will stay untouched.",
+                confirmButtonText = "Reset Defaults",
+                onConfirm = {
+                    showResetWatchPartyDialog = false
+                    val existingCustomSoundPath = DesktopAppSettings.state.chatCustomSoundPath
+                    scope.launch(Dispatchers.IO) {
+                        WatchPartyChatSoundPlayer.clearCustomSoundFile(existingCustomSoundPath)
+                    }
+                    DesktopAppSettings.resetWatchPartyDefaults()
+                    WatchPartyChatManager.applyPreferredInterfaceAddress("")
+                    showToast("Watch Party defaults restored")
+                },
+                onDismiss = { showResetWatchPartyDialog = false }
             )
         }
     }
@@ -2675,5 +2769,1360 @@ private fun AnimatedSettingsPopover(
             )
     ) {
         content()
+    }
+}
+
+@Composable
+private fun AccessibilitySettingsWorkspace(
+    settings: ClotubeSettings,
+    isDeletingArchives: Boolean,
+    onRequestDeleteAllArchives: () -> Unit,
+    onRequestResetDefaults: () -> Unit,
+    onShowToast: (String) -> Unit
+) {
+    val scope = rememberCoroutineScope()
+    val scrollState = rememberScrollState()
+    val rimBoost = LocalAmbientGlassConfig.current.rimIntensity
+    val savedArchives = WatchPartyChatManager.savedArchives
+    val availableInterfaces = WatchPartyChatManager.availableInterfaces
+    val totalArchiveBytes = remember(savedArchives) { savedArchives.sumOf { it.diskBytes } }
+
+    var nicknameDraft by remember { mutableStateOf(settings.watchPartyNickname) }
+    var lastSyncedNickname by remember { mutableStateOf(settings.watchPartyNickname) }
+    var isNicknameFocused by remember { mutableStateOf(false) }
+    var customSoundError by remember { mutableStateOf<String?>(null) }
+    var isInstallingSound by remember { mutableStateOf(false) }
+    val customSoundAvailable = remember(settings.chatCustomSoundPath) {
+        WatchPartyChatSoundPlayer.isCustomSoundFileAvailable(settings.chatCustomSoundPath)
+    }
+
+    LaunchedEffect(settings.watchPartyNickname) {
+        if (settings.watchPartyNickname != lastSyncedNickname) {
+            nicknameDraft = settings.watchPartyNickname
+            lastSyncedNickname = settings.watchPartyNickname
+        }
+    }
+
+    fun commitNickname(notify: Boolean = false) {
+        val sanitized = WatchPartySyncController.sanitizeViewerName(nicknameDraft, fallback = "")
+            .let { if (it.contains('@')) "" else it }
+        nicknameDraft = sanitized
+        if (sanitized != settings.watchPartyNickname) {
+            lastSyncedNickname = sanitized
+            DesktopAppSettings.update { copy(watchPartyNickname = sanitized) }
+            if (notify) {
+                onShowToast(
+                    if (sanitized.isBlank()) "Default display name cleared"
+                    else "Default display name set to $sanitized"
+                )
+            }
+        }
+    }
+
+    Column(modifier = Modifier.fillMaxSize()) {
+        // Pinned Header + Live Chat Preview Strip (non-scrolling)
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 36.dp, end = 36.dp, top = 28.dp, bottom = 14.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Text(
+                    text = SettingsTab.ACCESSIBILITY.label,
+                    color = ClotubeStudioTokens.TextPrimary,
+                    fontSize = 22.sp,
+                    fontWeight = FontWeight.Bold,
+                    letterSpacing = (-0.4).sp
+                )
+                LiquidGlassPill(cornerRadius = 999.dp) {
+                    Text(
+                        text = "Watch Party Chat",
+                        color = ClotubeStudioTokens.SoftIce,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                    )
+                }
+            }
+
+            AccessibilityChatPreviewCard(
+                settings = settings,
+                displayNamePreview = nicknameDraft
+            )
+        }
+
+        HorizontalDivider(
+            color = Color.White.copy(alpha = (0.08f * rimBoost).coerceIn(0f, 1f)),
+            modifier = Modifier.padding(horizontal = 36.dp)
+        )
+
+        // Scrollable 4 SettingsCard Sections
+        Column(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth()
+                .verticalScroll(scrollState)
+                .padding(start = 36.dp, end = 36.dp, top = 20.dp, bottom = 28.dp),
+            verticalArrangement = Arrangement.spacedBy(24.dp)
+        ) {
+            // Card 1 — Chat Appearance & Readability
+            SettingsCard {
+                AccessibilityCardSectionHeader(
+                    icon = Icons.Rounded.Palette,
+                    title = "Chat Appearance & Readability",
+                    subtitle = "Live-updates the preview above and the Watch Party Chat drawer."
+                )
+                Spacer(modifier = Modifier.height(14.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f).padding(end = 16.dp)) {
+                        Text("Message Display Mode", color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                        Text(
+                            "Switch between avatar-gutter cards and tight inline rows.",
+                            color = ClotubeStudioTokens.TextSecondary,
+                            fontSize = 11.sp
+                        )
+                    }
+                    StudioSegmentedControl(
+                        items = ChatDisplayMode.entries,
+                        selectedItem = settings.chatDisplayMode,
+                        onItemSelected = { mode ->
+                            DesktopAppSettings.update { copy(chatDisplayMode = mode) }
+                        },
+                        labelProvider = { if (it == ChatDisplayMode.COMPACT) "Compact" else "Default" }
+                    )
+                }
+                HorizontalDivider(color = SettingsGlassPalette.Divider, modifier = Modifier.padding(vertical = 12.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f).padding(end = 16.dp)) {
+                        Text("Space Between Message Groups", color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                        Text(
+                            "Vertical gap between sender/time groups in the message feed.",
+                            color = ClotubeStudioTokens.TextSecondary,
+                            fontSize = 11.sp
+                        )
+                    }
+                    StudioSegmentedControl(
+                        items = listOf(4, 8, 12, 16),
+                        selectedItem = settings.chatGroupSpacingDp,
+                        onItemSelected = { gap ->
+                            DesktopAppSettings.update { copy(chatGroupSpacingDp = gap) }
+                        },
+                        labelProvider = { "${it} dp" }
+                    )
+                }
+                HorizontalDivider(color = SettingsGlassPalette.Divider, modifier = Modifier.padding(vertical = 12.dp))
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f).padding(end = 16.dp)) {
+                            Text("Chat Text Scale", color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                            Text(
+                                "Scales chat message text and reply previews independently (20%–200%).",
+                                color = ClotubeStudioTokens.TextSecondary,
+                                fontSize = 11.sp
+                            )
+                        }
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            listOf(50, 100, 150, 200).forEach { preset ->
+                                val selected = settings.chatTextScalePercent == preset
+                                val chipShape = remember { RoundedCornerShape(7.dp) }
+                                Box(
+                                    modifier = Modifier
+                                        .clip(chipShape)
+                                        .background(
+                                            if (selected) ClotubeStudioTokens.CinemaCobalt.copy(alpha = 0.24f)
+                                            else Color.White.copy(alpha = 0.05f)
+                                        )
+                                        .border(
+                                            1.dp,
+                                            if (selected) ClotubeStudioTokens.CinemaCobalt.copy(alpha = 0.65f)
+                                            else Color.White.copy(alpha = 0.10f),
+                                            chipShape
+                                        )
+                                        .clickable {
+                                            DesktopAppSettings.update { copy(chatTextScalePercent = preset) }
+                                        }
+                                        .pointerHoverIcon(PointerIcon.Hand)
+                                        .padding(horizontal = 8.dp, vertical = 4.dp)
+                                ) {
+                                    Text(
+                                        text = "${preset}%",
+                                        color = if (selected) ClotubeStudioTokens.SoftIce else ClotubeStudioTokens.TextSecondary,
+                                        fontSize = 10.5.sp,
+                                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                        style = ClotubeStudioTokens.TabularNumericStyle
+                                    )
+                                }
+                            }
+                            Text(
+                                text = "${settings.chatTextScalePercent}%",
+                                color = Color.White,
+                                fontSize = 12.5.sp,
+                                fontWeight = FontWeight.Bold,
+                                style = ClotubeStudioTokens.TabularNumericStyle,
+                                modifier = Modifier.widthIn(min = 42.dp)
+                            )
+                        }
+                    }
+                    val scaleFraction = ((settings.chatTextScalePercent.coerceIn(20, 200) - 20f) / 180f).coerceIn(0f, 1f)
+                    SleekSlider(
+                        value = scaleFraction,
+                        onValueChange = { fraction ->
+                            val rawPercent = 20f + fraction.coerceIn(0f, 1f) * 180f
+                            val snapped = ((rawPercent / 5f).roundToInt() * 5).coerceIn(20, 200)
+                            if (snapped != settings.chatTextScalePercent) {
+                                DesktopAppSettings.update { copy(chatTextScalePercent = snapped) }
+                            }
+                        },
+                        trackHeight = 4.dp,
+                        thumbSize = 12.dp,
+                        inactiveTrackColor = Color(0xFF1A2234),
+                        activeTrackBrush = Brush.horizontalGradient(
+                            colors = listOf(SettingsGlassPalette.CobaltStart, ClotubeStudioTokens.CinemaCobalt, ClotubeStudioTokens.SoftIce)
+                        ),
+                        thumbColor = ClotubeStudioTokens.StudioWhite,
+                        thumbBorderColor = ClotubeStudioTokens.CinemaCobalt,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+                HorizontalDivider(color = SettingsGlassPalette.Divider, modifier = Modifier.padding(vertical = 12.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f).padding(end = 16.dp)) {
+                        Text("Fullscreen Backdrop Opacity", color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                        Text(
+                            "Adjusts right-edge gradient scrim opacity in fullscreen overlay mode only.",
+                            color = ClotubeStudioTokens.TextSecondary,
+                            fontSize = 11.sp
+                        )
+                    }
+                    StudioSegmentedControl(
+                        items = ChatBackdropOpacity.entries,
+                        selectedItem = settings.chatBackdropOpacity,
+                        onItemSelected = { opacity ->
+                            DesktopAppSettings.update { copy(chatBackdropOpacity = opacity) }
+                        },
+                        labelProvider = { it.label }
+                    )
+                }
+                HorizontalDivider(color = SettingsGlassPalette.Divider, modifier = Modifier.padding(vertical = 12.dp))
+                SettingsToggleRow(
+                    title = "Show Timestamp Badges",
+                    subtitle = "Display passive movie timestamp badges (e.g. at 1:44:53) on shared snapshots and clips.",
+                    checked = settings.chatShowTimestampBadges,
+                    onCheckedChange = { enabled ->
+                        DesktopAppSettings.update { copy(chatShowTimestampBadges = enabled) }
+                    }
+                )
+            }
+
+            // Card 2 — Notifications & Sounds
+            SettingsCard {
+                AccessibilityCardSectionHeader(
+                    icon = Icons.Rounded.NotificationsActive,
+                    title = "Notifications & Sounds",
+                    subtitle = "Separate controls per event type to avoid alert fatigue while watching."
+                )
+                Spacer(modifier = Modifier.height(14.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f).padding(end = 16.dp)) {
+                        Text("Chat Message Notifications", color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                        Text(
+                            "Top-right overlay toasts (always suppressed for your own messages and while chat is open).",
+                            color = ClotubeStudioTokens.TextSecondary,
+                            fontSize = 11.sp
+                        )
+                    }
+                    StudioSegmentedControl(
+                        items = ChatNotificationMode.entries,
+                        selectedItem = settings.chatNotificationMode,
+                        onItemSelected = { mode ->
+                            DesktopAppSettings.update {
+                                copy(
+                                    chatNotificationMode = mode,
+                                    chatNotificationsEnabled = mode != ChatNotificationMode.OFF
+                                )
+                            }
+                            onShowToast("Chat notifications: ${mode.label}")
+                        },
+                        labelProvider = { it.label }
+                    )
+                }
+                HorizontalDivider(color = SettingsGlassPalette.Divider, modifier = Modifier.padding(vertical = 12.dp))
+                SettingsToggleRow(
+                    title = "Playback Telemetry Toasts",
+                    subtitle = "Show joined, left, played, paused, and seeked overlay notifications independently from chat.",
+                    checked = settings.chatPlaybackTelemetryToasts,
+                    onCheckedChange = { enabled ->
+                        DesktopAppSettings.update { copy(chatPlaybackTelemetryToasts = enabled) }
+                        onShowToast(if (enabled) "Playback telemetry toasts enabled" else "Playback telemetry toasts muted")
+                    }
+                )
+                HorizontalDivider(color = SettingsGlassPalette.Divider, modifier = Modifier.padding(vertical = 12.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f).padding(end = 16.dp)) {
+                        Text("Notification Duration", color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                        Text(
+                            "Minimum on-screen hold time for top-right Watch Party overlay toasts.",
+                            color = ClotubeStudioTokens.TextSecondary,
+                            fontSize = 11.sp
+                        )
+                    }
+                    StudioSegmentedControl(
+                        items = listOf(3, 5, 10, 15),
+                        selectedItem = settings.chatToastDurationSec,
+                        onItemSelected = { sec ->
+                            DesktopAppSettings.update { copy(chatToastDurationSec = sec) }
+                            onShowToast("Toast duration set to ${sec}s")
+                        },
+                        labelProvider = { "${it}s" }
+                    )
+                }
+                HorizontalDivider(color = SettingsGlassPalette.Divider, modifier = Modifier.padding(vertical = 12.dp))
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f).padding(end = 16.dp)) {
+                            Text("Notification Sound", color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                            Text(
+                                "Choose Muted, Default Chime, or a custom WAV/AIFF/AU file (max 5 MB, 10s). Falls back to Default Chime automatically if unavailable.",
+                                color = ClotubeStudioTokens.TextSecondary,
+                                fontSize = 11.sp
+                            )
+                        }
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            StudioSegmentedControl(
+                                items = ChatNotificationSound.entries,
+                                selectedItem = settings.chatNotificationSound,
+                                onItemSelected = { sound ->
+                                    customSoundError = null
+                                    DesktopAppSettings.update {
+                                        copy(
+                                            chatNotificationSound = sound,
+                                            chatSoundMuted = sound == ChatNotificationSound.MUTED
+                                        )
+                                    }
+                                },
+                                labelProvider = { it.label }
+                            )
+                            SettingsGlassActionButton(
+                                label = "Preview",
+                                enabled = settings.chatNotificationSound != ChatNotificationSound.MUTED,
+                                horizontalPadding = 11.dp,
+                                verticalPadding = 6.dp,
+                                fontSizeSp = 11f,
+                                leadingContent = {
+                                    Icon(
+                                        imageVector = Icons.Rounded.VolumeUp,
+                                        contentDescription = null,
+                                        tint = if (settings.chatNotificationSound != ChatNotificationSound.MUTED) {
+                                            ClotubeStudioTokens.SoftIce
+                                        } else {
+                                            ClotubeStudioTokens.TextMuted
+                                        },
+                                        modifier = Modifier.size(13.dp)
+                                    )
+                                },
+                                onClick = {
+                                    val sound = settings.chatNotificationSound
+                                    val customPath = settings.chatCustomSoundPath
+                                    scope.launch {
+                                        val playedCustom = withContext(Dispatchers.IO) {
+                                            WatchPartyChatSoundPlayer.playPreview(sound, customPath)
+                                        }
+                                        if (sound == ChatNotificationSound.CUSTOM && !playedCustom) {
+                                            onShowToast("Custom sound unavailable — previewed Default Chime fallback")
+                                        }
+                                    }
+                                }
+                            )
+                        }
+                    }
+
+                    // Custom sound picker row (matches Studio Obsidian frosted glass; no alarm yellow when unset)
+                    if (settings.chatNotificationSound == ChatNotificationSound.CUSTOM || settings.chatCustomSoundPath.isNotBlank()) {
+                        val soundBoxShape = remember { RoundedCornerShape(12.dp) }
+                        val hasCustomEntry = settings.chatCustomSoundPath.isNotBlank()
+                        val isMissingSavedFile = hasCustomEntry && !customSoundAvailable
+                        val isCustomActiveReady = settings.chatNotificationSound == ChatNotificationSound.CUSTOM && hasCustomEntry && customSoundAvailable
+                        val rimBoost = LocalAmbientGlassConfig.current.rimIntensity
+
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(soundBoxShape)
+                                .background(SettingsGlassPalette.TrackFill.copy(alpha = 0.62f))
+                                .border(
+                                    width = 1.dp,
+                                    brush = Brush.linearGradient(
+                                        colors = listOf(
+                                            Color.White.copy(alpha = (0.11f * rimBoost).coerceIn(0f, 1f)),
+                                            Color.White.copy(alpha = (0.04f * rimBoost).coerceIn(0f, 1f)),
+                                            ClotubeStudioTokens.SoftIce.copy(alpha = (0.07f * rimBoost).coerceIn(0f, 1f))
+                                        )
+                                    ),
+                                    shape = soundBoxShape
+                                )
+                                .padding(horizontal = 14.dp, vertical = 11.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp)
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(32.dp)
+                                        .clip(RoundedCornerShape(9.dp))
+                                        .background(
+                                            when {
+                                                isCustomActiveReady -> ClotubeStudioTokens.CinemaCobalt.copy(alpha = 0.14f)
+                                                isMissingSavedFile -> SettingsGlassPalette.DestructiveFill
+                                                else -> Color.White.copy(alpha = 0.055f)
+                                            }
+                                        )
+                                        .border(
+                                            width = 1.dp,
+                                            color = when {
+                                                isCustomActiveReady -> ClotubeStudioTokens.CinemaCobalt.copy(alpha = 0.30f)
+                                                isMissingSavedFile -> SettingsGlassPalette.DestructiveBorder.copy(alpha = 0.55f)
+                                                else -> Color.White.copy(alpha = 0.08f)
+                                            },
+                                            shape = RoundedCornerShape(9.dp)
+                                        ),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.MusicNote,
+                                        contentDescription = null,
+                                        tint = when {
+                                            isCustomActiveReady -> ClotubeStudioTokens.CinemaCobalt
+                                            isMissingSavedFile -> SettingsGlassPalette.DestructiveText
+                                            else -> ClotubeStudioTokens.TextSecondary
+                                        },
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                }
+                                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    Text(
+                                        text = when {
+                                            hasCustomEntry && customSoundAvailable ->
+                                                settings.chatCustomSoundName.ifBlank { "Custom sound" }
+                                            isMissingSavedFile ->
+                                                "${settings.chatCustomSoundName.ifBlank { "Saved audio file" }} (not found)"
+                                            else -> "No custom sound selected"
+                                        },
+                                        color = if (isMissingSavedFile) Color(0xFFF1F5F9) else Color.White,
+                                        fontSize = 12.5.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = when {
+                                            isCustomActiveReady ->
+                                                "Active · Stored locally · Falls back to Default Chime if unavailable"
+                                            hasCustomEntry && customSoundAvailable ->
+                                                "Saved locally · Switch to Custom above to enable"
+                                            isMissingSavedFile ->
+                                                "File missing — playing Default Chime until you pick another file"
+                                            else ->
+                                                "Playing Default Chime until you choose a WAV, AIFF, or AU file"
+                                        },
+                                        color = if (isMissingSavedFile) {
+                                            SettingsGlassPalette.DestructiveText.copy(alpha = 0.85f)
+                                        } else {
+                                            ClotubeStudioTokens.TextMuted
+                                        },
+                                        fontSize = 11.sp
+                                    )
+                                }
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    SettingsGlassActionButton(
+                                        label = if (isInstallingSound) "Loading..." else if (hasCustomEntry) "Replace…" else "Choose Sound…",
+                                        variant = if (!hasCustomEntry) SettingsButtonVariant.PRIMARY_STUDIO else SettingsButtonVariant.SECONDARY_GLASS,
+                                        enabled = !isInstallingSound,
+                                        horizontalPadding = 12.dp,
+                                        verticalPadding = 6.dp,
+                                        fontSizeSp = 11f,
+                                        leadingContent = {
+                                            Icon(
+                                                imageVector = Icons.Rounded.FolderOpen,
+                                                contentDescription = null,
+                                                tint = if (!hasCustomEntry) ClotubeStudioTokens.StudioWhiteInk else ClotubeStudioTokens.SoftIce,
+                                                modifier = Modifier.size(13.dp)
+                                            )
+                                        },
+                                        onClick = {
+                                            customSoundError = null
+                                            NativeDarkFilePicker.pickNotificationSoundFile { selectedFile ->
+                                                scope.launch {
+                                                    isInstallingSound = true
+                                                    val result = withContext(Dispatchers.IO) {
+                                                        WatchPartyChatSoundPlayer.installCustomSoundFile(selectedFile)
+                                                    }
+                                                    isInstallingSound = false
+                                                    when (result) {
+                                                        is WatchPartyChatSoundPlayer.CustomSoundInstallResult.Success -> {
+                                                            customSoundError = null
+                                                            DesktopAppSettings.update {
+                                                                copy(
+                                                                    chatNotificationSound = ChatNotificationSound.CUSTOM,
+                                                                    chatCustomSoundPath = result.managedPath,
+                                                                    chatCustomSoundName = result.displayName,
+                                                                    chatSoundMuted = false
+                                                                )
+                                                            }
+                                                            val sec = "%.1f".format(Locale.US, result.durationMs / 1000.0)
+                                                            onShowToast("Custom sound set: ${result.displayName} (${sec}s)")
+                                                        }
+                                                        is WatchPartyChatSoundPlayer.CustomSoundInstallResult.Error -> {
+                                                            customSoundError = result.message
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    )
+                                    if (hasCustomEntry) {
+                                        SettingsGlassActionButton(
+                                            label = "Clear",
+                                            variant = SettingsButtonVariant.SECONDARY_GLASS,
+                                            enabled = !isInstallingSound,
+                                            horizontalPadding = 11.dp,
+                                            verticalPadding = 6.dp,
+                                            fontSizeSp = 11f,
+                                            onClick = {
+                                                customSoundError = null
+                                                val oldPath = settings.chatCustomSoundPath
+                                                scope.launch(Dispatchers.IO) {
+                                                    WatchPartyChatSoundPlayer.clearCustomSoundFile(oldPath)
+                                                }
+                                                DesktopAppSettings.update {
+                                                    copy(
+                                                        chatNotificationSound = ChatNotificationSound.DEFAULT_CHIME,
+                                                        chatCustomSoundPath = "",
+                                                        chatCustomSoundName = "",
+                                                        chatSoundMuted = false
+                                                    )
+                                                }
+                                                onShowToast("Reverted to Default Chime")
+                                            }
+                                        )
+                                    }
+                                }
+                            }
+
+                            if (!customSoundError.isNullOrBlank()) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(9.dp))
+                                        .background(SettingsGlassPalette.DestructiveFill)
+                                        .border(1.dp, SettingsGlassPalette.DestructiveBorder.copy(alpha = 0.55f), RoundedCornerShape(9.dp))
+                                        .padding(horizontal = 10.dp, vertical = 7.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.ErrorOutline,
+                                        contentDescription = null,
+                                        tint = SettingsGlassPalette.DestructiveText,
+                                        modifier = Modifier.size(14.dp)
+                                    )
+                                    Text(
+                                        text = customSoundError!!,
+                                        color = Color(0xFFFECDD3),
+                                        fontSize = 11.sp,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Card 3 — Identity & Composer Behavior
+            SettingsCard {
+                AccessibilityCardSectionHeader(
+                    icon = Icons.Rounded.Person,
+                    title = "Identity & Composer Behavior",
+                    subtitle = "Control your public room name and composer typing ergonomics."
+                )
+                Spacer(modifier = Modifier.height(14.dp))
+                Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
+                    Text("Default Display Name", color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                    Text(
+                        "Pre-fills your public display name in messages, roster, and @mention autocomplete. Your Google email is never exposed.",
+                        color = ClotubeStudioTokens.TextSecondary,
+                        fontSize = 11.sp
+                    )
+                    val focusProgress by animateFloatAsState(
+                        targetValue = if (isNicknameFocused) 1f else 0f,
+                        animationSpec = tween(durationMillis = 200, easing = FluidMotionKit.CinemaDecel),
+                        label = "wp_nick_focus"
+                    )
+                    val inputShape = remember { RoundedCornerShape(11.dp) }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(inputShape)
+                                .background(SettingsGlassPalette.TrackFill.copy(alpha = 0.82f))
+                                .border(
+                                    width = (1f + 0.3f * focusProgress).dp,
+                                    brush = Brush.linearGradient(
+                                        colors = listOf(
+                                            lerp(Color.White.copy(alpha = 0.16f), SettingsGlassPalette.CobaltStart, focusProgress),
+                                            lerp(Color.White.copy(alpha = 0.08f), ClotubeStudioTokens.CinemaCobalt, focusProgress),
+                                            lerp(Color.White.copy(alpha = 0.06f), ClotubeStudioTokens.SoftIce, focusProgress)
+                                        )
+                                    ),
+                                    shape = inputShape
+                                )
+                                .padding(horizontal = 13.dp, vertical = 9.dp),
+                            contentAlignment = Alignment.CenterStart
+                        ) {
+                            if (nicknameDraft.isEmpty()) {
+                                Text(
+                                    text = "Leave blank to use your account name",
+                                    color = ClotubeStudioTokens.TextMuted,
+                                    fontSize = 12.sp
+                                )
+                            }
+                            BasicTextField(
+                                value = nicknameDraft,
+                                onValueChange = { incoming ->
+                                    nicknameDraft = incoming.replace("\n", "").replace("\r", "").take(WatchPartySyncController.MAX_VIEWER_NAME_CHARS)
+                                },
+                                singleLine = true,
+                                textStyle = TextStyle(
+                                    color = ClotubeStudioTokens.TextPrimary,
+                                    fontSize = 12.5.sp,
+                                    fontWeight = FontWeight.Medium
+                                ),
+                                cursorBrush = SolidColor(ClotubeStudioTokens.SoftIce),
+                                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                                keyboardActions = KeyboardActions(onDone = { commitNickname(notify = true) }),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .onFocusChanged { state ->
+                                        val lostFocus = isNicknameFocused && !state.isFocused
+                                        isNicknameFocused = state.isFocused
+                                        if (lostFocus) commitNickname(notify = false)
+                                    }
+                            )
+                        }
+                        SettingsGlassActionButton(
+                            label = "Save",
+                            variant = SettingsButtonVariant.PRIMARY_COBALT,
+                            enabled = nicknameDraft != settings.watchPartyNickname,
+                            horizontalPadding = 14.dp,
+                            verticalPadding = 8.dp,
+                            onClick = { commitNickname(notify = true) }
+                        )
+                    }
+                }
+                HorizontalDivider(color = SettingsGlassPalette.Divider, modifier = Modifier.padding(vertical = 12.dp))
+                SettingsToggleRow(
+                    title = "Show Typing Indicator",
+                    subtitle = "Broadcast your live typing pulse to other members (always paused when the app is unfocused).",
+                    checked = settings.chatShowTypingIndicator,
+                    onCheckedChange = { enabled ->
+                        DesktopAppSettings.update { copy(chatShowTypingIndicator = enabled) }
+                        if (!enabled) WatchPartyChatManager.notifyTyping(false)
+                    }
+                )
+                HorizontalDivider(color = SettingsGlassPalette.Divider, modifier = Modifier.padding(vertical = 12.dp))
+                SettingsToggleRow(
+                    title = "Auto-Convert :emoji: Shortcodes",
+                    subtitle = "Convert :joy: and ASCII emoticons automatically while keeping the :autocomplete popup and emoji tray usable.",
+                    checked = settings.chatAutoConvertShortcodes,
+                    onCheckedChange = { enabled ->
+                        DesktopAppSettings.update { copy(chatAutoConvertShortcodes = enabled) }
+                    }
+                )
+                HorizontalDivider(color = SettingsGlassPalette.Divider, modifier = Modifier.padding(vertical = 12.dp))
+                SettingsToggleRow(
+                    title = "Auto-Open Chat on Watch Party Join",
+                    subtitle = "Open the chat drawer automatically when starting or joining a Watch Party (requires active chat).",
+                    checked = settings.chatAutoOpenOnJoin,
+                    onCheckedChange = { enabled ->
+                        DesktopAppSettings.update { copy(chatAutoOpenOnJoin = enabled) }
+                    }
+                )
+            }
+
+            // Card 4 — Host Server & Storage Defaults
+            SettingsCard {
+                AccessibilityCardSectionHeader(
+                    icon = Icons.Rounded.Dns,
+                    title = "Host Server & Storage Defaults",
+                    subtitle = "Pre-fills the Host Chat Server modal every time you start a room. Room PINs and E2EE keys remain strictly ephemeral in RAM."
+                )
+                Spacer(modifier = Modifier.height(14.dp))
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("Preferred Network Adapter", color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                    Text(
+                        "Private RFC 1918 LAN or Tailscale CGNAT (100.64/10) interface — never binds to 0.0.0.0.",
+                        color = ClotubeStudioTokens.TextSecondary,
+                        fontSize = 11.sp
+                    )
+                    val preferredAddr = settings.chatPreferredAdapter
+                    Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                        AdapterOptionRow(
+                            badge = "AUTO",
+                            label = "Auto (Private LAN)",
+                            selected = preferredAddr.isEmpty(),
+                            onClick = {
+                                DesktopAppSettings.update { copy(chatPreferredAdapter = "") }
+                                WatchPartyChatManager.applyPreferredInterfaceAddress("")
+                            }
+                        )
+                        availableInterfaces.forEach { nic ->
+                            AdapterOptionRow(
+                                badge = nic.kind.name,
+                                label = nic.address,
+                                selected = preferredAddr == nic.address,
+                                onClick = {
+                                    val clean = DesktopAppSettings.sanitizePreferredAdapter(nic.address)
+                                    DesktopAppSettings.update { copy(chatPreferredAdapter = clean) }
+                                    WatchPartyChatManager.applyPreferredInterfaceAddress(clean)
+                                }
+                            )
+                        }
+                        if (preferredAddr.isNotEmpty() && availableInterfaces.none { it.address == preferredAddr }) {
+                            Text(
+                                text = "Saved adapter $preferredAddr is currently offline — hosting will fall back to Auto until it reconnects.",
+                                color = SettingsGlassPalette.WarningText,
+                                fontSize = 10.5.sp,
+                                style = ClotubeStudioTokens.TabularNumericStyle
+                            )
+                        }
+                    }
+                }
+                HorizontalDivider(color = SettingsGlassPalette.Divider, modifier = Modifier.padding(vertical = 12.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f).padding(end = 16.dp)) {
+                        Text("Default Chat Server Heap Cap", color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                        Text(
+                            "Spills older chat segments to disk automatically at 70%.",
+                            color = ClotubeStudioTokens.TextSecondary,
+                            fontSize = 11.sp
+                        )
+                    }
+                    StudioSegmentedControl(
+                        items = ChatProtocolConstants.HEAP_CAP_PRESETS_MB,
+                        selectedItem = settings.chatHeapCapMb,
+                        onItemSelected = { mb ->
+                            DesktopAppSettings.update { copy(chatHeapCapMb = mb) }
+                        },
+                        labelProvider = { "$it MB" }
+                    )
+                }
+                HorizontalDivider(color = SettingsGlassPalette.Divider, modifier = Modifier.padding(vertical = 12.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f).padding(end = 16.dp)) {
+                        Text("Default Temp Media Disk Quota", color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                        Text(
+                            "Per-room temporary encrypted media limit (max 10 MB per file).",
+                            color = ClotubeStudioTokens.TextSecondary,
+                            fontSize = 11.sp
+                        )
+                    }
+                    StudioSegmentedControl(
+                        items = ChatProtocolConstants.MEDIA_QUOTA_PRESETS_MB,
+                        selectedItem = settings.chatMediaQuotaMb,
+                        onItemSelected = { mb ->
+                            DesktopAppSettings.update { copy(chatMediaQuotaMb = mb) }
+                        },
+                        labelProvider = { "$it MB" }
+                    )
+                }
+                HorizontalDivider(color = SettingsGlassPalette.Divider, modifier = Modifier.padding(vertical = 12.dp))
+                SettingsToggleRow(
+                    title = "Knock-to-Join Approval by Default",
+                    subtitle = "Require your Approve / Reject click before new participants enter a room you host.",
+                    checked = settings.chatRequireApprovalDefault,
+                    onCheckedChange = { enabled ->
+                        DesktopAppSettings.update { copy(chatRequireApprovalDefault = enabled) }
+                    }
+                )
+                HorizontalDivider(color = SettingsGlassPalette.Divider, modifier = Modifier.padding(vertical = 12.dp))
+                SettingsToggleRow(
+                    title = "Open Hosted Chat to Watch Party by Default",
+                    subtitle = "Notify Watch Party members with an interactive Join / Deny prompt using X25519-sealed invite delivery.",
+                    checked = settings.chatOpenToWatchPartyDefault,
+                    onCheckedChange = { enabled ->
+                        DesktopAppSettings.update { copy(chatOpenToWatchPartyDefault = enabled) }
+                    }
+                )
+                HorizontalDivider(color = SettingsGlassPalette.Divider, modifier = Modifier.padding(vertical = 12.dp))
+                SettingsToggleRow(
+                    title = "Keep Chat History on Exit by Default",
+                    subtitle = "Save encrypted indexed chat segments locally so you can resume rooms later.",
+                    checked = settings.chatKeepHistoryOnExit,
+                    onCheckedChange = { enabled ->
+                        DesktopAppSettings.update { copy(chatKeepHistoryOnExit = enabled) }
+                    }
+                )
+                Spacer(modifier = Modifier.height(10.dp))
+                val keepMediaEnabled = settings.chatKeepHistoryOnExit
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 18.dp)
+                        .graphicsLayer { alpha = if (keepMediaEnabled) 1f else 0.45f },
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f).padding(end = 16.dp)) {
+                        Text("Also Keep Shared Media", color = Color.White, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
+                        Spacer(modifier = Modifier.height(2.dp))
+                        Text(
+                            text = if (keepMediaEnabled) "Retain photos and clips inside saved archives (uses extra disk space)."
+                            else "Enable Keep Chat History on Exit above to retain shared media.",
+                            color = ClotubeStudioTokens.TextSecondary,
+                            fontSize = 11.sp
+                        )
+                    }
+                    StudioToggleSwitch(
+                        checked = settings.chatKeepMediaOnExit,
+                        onCheckedChange = { enabled ->
+                            if (keepMediaEnabled) {
+                                DesktopAppSettings.update { copy(chatKeepMediaOnExit = enabled) }
+                            }
+                        }
+                    )
+                }
+                HorizontalDivider(color = SettingsGlassPalette.Divider, modifier = Modifier.padding(vertical = 12.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f).padding(end = 16.dp)) {
+                        Text("Saved Chat Archives", color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                        Text(
+                            text = "${savedArchives.size} archive${if (savedArchives.size == 1) "" else "s"} • ${formatChatBytes(totalArchiveBytes)} under %APPDATA%\\Clotube\\chat-history\\",
+                            color = ClotubeStudioTokens.TextSecondary,
+                            fontSize = 11.sp,
+                            style = ClotubeStudioTokens.TabularNumericStyle
+                        )
+                    }
+                    SettingsGlassActionButton(
+                        label = if (isDeletingArchives) "Deleting..." else "Delete All Archives",
+                        variant = SettingsButtonVariant.DESTRUCTIVE_SOFT,
+                        enabled = savedArchives.isNotEmpty() && !isDeletingArchives,
+                        horizontalPadding = 12.dp,
+                        verticalPadding = 7.dp,
+                        leadingContent = {
+                            Icon(
+                                imageVector = Icons.Rounded.DeleteSweep,
+                                contentDescription = null,
+                                tint = if (savedArchives.isNotEmpty() && !isDeletingArchives) {
+                                    SettingsGlassPalette.DestructiveText
+                                } else {
+                                    ClotubeStudioTokens.TextMuted
+                                },
+                                modifier = Modifier.size(14.dp)
+                            )
+                        },
+                        onClick = onRequestDeleteAllArchives
+                    )
+                }
+                HorizontalDivider(color = SettingsGlassPalette.Divider, modifier = Modifier.padding(vertical = 12.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f).padding(end = 16.dp)) {
+                        Text("Reset Watch Party Defaults", color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                        Text(
+                            "Restores only Watch Party & Accessibility settings without affecting Account, Playback, or Audio.",
+                            color = ClotubeStudioTokens.TextSecondary,
+                            fontSize = 11.sp
+                        )
+                    }
+                    SettingsGlassActionButton(
+                        label = "Reset Watch Party Defaults",
+                        variant = SettingsButtonVariant.SECONDARY_GLASS,
+                        horizontalPadding = 12.dp,
+                        verticalPadding = 7.dp,
+                        onClick = onRequestResetDefaults
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun AccessibilityCardSectionHeader(
+    icon: ImageVector,
+    title: String,
+    subtitle: String
+) {
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(11.dp)
+    ) {
+        Box(
+            modifier = Modifier
+                .size(32.dp)
+                .clip(RoundedCornerShape(9.dp))
+                .background(ClotubeStudioTokens.CinemaCobalt.copy(alpha = 0.14f))
+                .border(1.dp, ClotubeStudioTokens.CinemaCobalt.copy(alpha = 0.30f), RoundedCornerShape(9.dp)),
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = ClotubeStudioTokens.CinemaCobalt,
+                modifier = Modifier.size(17.dp)
+            )
+        }
+        Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
+            Text(
+                text = title,
+                color = Color.White,
+                fontSize = 14.sp,
+                fontWeight = FontWeight.Bold
+            )
+            Text(
+                text = subtitle,
+                color = ClotubeStudioTokens.TextMuted,
+                fontSize = 11.sp
+            )
+        }
+    }
+}
+
+@Composable
+private fun AdapterOptionRow(
+    badge: String,
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit
+) {
+    val shape = remember { RoundedCornerShape(10.dp) }
+    val interaction = remember { MutableInteractionSource() }
+    val hovered by interaction.collectIsHoveredAsState()
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(shape)
+            .background(
+                when {
+                    selected -> ClotubeStudioTokens.CinemaCobalt.copy(alpha = 0.16f)
+                    hovered -> Color.White.copy(alpha = 0.06f)
+                    else -> SettingsGlassPalette.TrackFill.copy(alpha = 0.60f)
+                }
+            )
+            .border(
+                width = 1.dp,
+                color = when {
+                    selected -> ClotubeStudioTokens.CinemaCobalt.copy(alpha = 0.55f)
+                    hovered -> Color.White.copy(alpha = 0.16f)
+                    else -> Color.White.copy(alpha = 0.07f)
+                },
+                shape = shape
+            )
+            .clickable(interactionSource = interaction, indication = null, onClick = onClick)
+            .pointerHoverIcon(PointerIcon.Hand)
+            .padding(horizontal = 12.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        Text(
+            text = badge,
+            color = if (selected) ClotubeStudioTokens.SoftIce else ClotubeStudioTokens.TextMuted,
+            fontSize = 9.5.sp,
+            fontWeight = FontWeight.Bold,
+            letterSpacing = 0.6.sp
+        )
+        Text(
+            text = label,
+            color = if (selected) Color.White else ClotubeStudioTokens.TextSecondary,
+            fontSize = 12.sp,
+            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+            style = ClotubeStudioTokens.TabularNumericStyle,
+            modifier = Modifier.weight(1f)
+        )
+        if (selected) {
+            Icon(
+                imageVector = Icons.Rounded.Check,
+                contentDescription = "Selected",
+                tint = ClotubeStudioTokens.CinemaCobalt,
+                modifier = Modifier.size(15.dp)
+            )
+        }
+    }
+}
+
+@Composable
+private fun AccessibilityChatPreviewCard(
+    settings: ClotubeSettings,
+    displayNamePreview: String
+) {
+    val isCompact = settings.chatDisplayMode == ChatDisplayMode.COMPACT
+    val scale = settings.chatTextScalePercent.coerceIn(20, 200) / 100f
+    val groupGap = settings.chatGroupSpacingDp.coerceIn(0, 24).dp
+    val scrimBrush = remember(settings.chatBackdropOpacity) {
+        buildFullscreenScrimBrush(settings.chatBackdropOpacity.edgeAlpha)
+    }
+    val sender1Color = remember { chatSenderNameColor("preview_maya") }
+    val sender2Color = remember { chatSenderNameColor("preview_arjun") }
+    val cleanMentionTarget = remember(displayNamePreview) {
+        val candidate = WatchPartySyncController.sanitizeViewerName(displayNamePreview, fallback = "You")
+        if (candidate.contains('@') || candidate.isBlank()) "You" else candidate
+    }
+    val bodySize = (14.5f * scale).sp
+    val bodyLine = (20f * scale).sp
+    val senderSize = ((if (isCompact) 12.5f else 13.5f) * scale).sp
+    val timeSize = (10f * scale).coerceAtLeast(7.5f).sp
+    val shape = remember { RoundedCornerShape(16.dp) }
+    val internalScroll = rememberScrollState()
+
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 124.dp, max = 164.dp)
+            .clip(shape)
+            .background(
+                Brush.horizontalGradient(
+                    colors = listOf(
+                        Color(0xFF1D2940),
+                        Color(0xFF162135),
+                        Color(0xFF0E1422)
+                    )
+                )
+            )
+            .background(scrimBrush)
+            .border(
+                width = 1.dp,
+                brush = Brush.linearGradient(
+                    listOf(
+                        Color.White.copy(alpha = 0.16f),
+                        Color.White.copy(alpha = 0.05f),
+                        ClotubeStudioTokens.SoftIce.copy(alpha = 0.10f)
+                    )
+                ),
+                shape = shape
+            )
+    ) {
+        // Subtle "LIVE PREVIEW" corner badge
+        Box(
+            modifier = Modifier
+                .align(Alignment.TopEnd)
+                .padding(top = 8.dp, end = 12.dp)
+                .zIndex(2f)
+                .clip(RoundedCornerShape(6.dp))
+                .background(Color(0x8807090E))
+                .border(0.5.dp, Color.White.copy(alpha = 0.14f), RoundedCornerShape(6.dp))
+                .padding(horizontal = 7.dp, vertical = 2.dp)
+        ) {
+            Text(
+                text = "LIVE PREVIEW • ${settings.chatBackdropOpacity.label.uppercase()} • ${settings.chatTextScalePercent}%",
+                color = ClotubeStudioTokens.TextSecondary,
+                fontSize = 9.sp,
+                fontWeight = FontWeight.Bold,
+                letterSpacing = 0.6.sp,
+                style = ClotubeStudioTokens.TabularNumericStyle
+            )
+        }
+
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .verticalScroll(internalScroll)
+                .padding(horizontal = 12.dp, vertical = 10.dp)
+        ) {
+            // Row 1: Regular message with HOST badge, passive snapshot timestamp badge, and reaction pill
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.Top
+            ) {
+                if (!isCompact) {
+                    Box(modifier = Modifier.width(38.dp), contentAlignment = Alignment.TopCenter) {
+                        WatchPartyChatInitialAvatar(
+                            displayName = "Maya",
+                            colorKey = "preview_maya",
+                            size = 28.dp,
+                            fontSize = 10.sp
+                        )
+                    }
+                }
+                Column(
+                    modifier = Modifier.weight(1f).padding(start = if (isCompact) 2.dp else 4.dp),
+                    verticalArrangement = Arrangement.spacedBy(if (isCompact) 1.dp else 2.5.dp)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                    ) {
+                        if (isCompact) {
+                            Text(
+                                text = "9:42",
+                                color = ClotubeStudioTokens.TextMuted.copy(alpha = 0.78f),
+                                fontSize = timeSize,
+                                style = ClotubeStudioTokens.TabularNumericStyle
+                            )
+                        }
+                        Text(
+                            text = "Maya",
+                            color = sender1Color,
+                            fontSize = senderSize,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1
+                        )
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(4.dp))
+                                .background(Color(0x2E5B9BF8))
+                                .border(0.5.dp, ClotubeStudioTokens.CinemaCobalt.copy(alpha = 0.45f), RoundedCornerShape(4.dp))
+                                .padding(horizontal = 4.dp, vertical = 1.dp)
+                        ) {
+                            Text(
+                                text = "HOST",
+                                color = Color(0xFF93C5FD),
+                                fontSize = (7.5f * scale).coerceIn(6f, 11f).sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                        if (!isCompact) {
+                            Text(
+                                text = "9:42 PM",
+                                color = ClotubeStudioTokens.TextMuted,
+                                fontSize = timeSize,
+                                style = ClotubeStudioTokens.TabularNumericStyle
+                            )
+                        }
+                    }
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            text = "Wait till you see this twist",
+                            color = Color(0xFFE5EAF2),
+                            fontSize = bodySize,
+                            lineHeight = bodyLine,
+                            modifier = Modifier.weight(1f, fill = false)
+                        )
+                        if (settings.chatShowTimestampBadges) {
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(Color(0xB8070A10))
+                                    .padding(horizontal = 6.dp, vertical = 2.dp)
+                            ) {
+                                Text(
+                                    text = "at 1:44:53",
+                                    color = Color(0xFFE2E8F0),
+                                    fontSize = 9.sp,
+                                    style = ClotubeStudioTokens.TabularNumericStyle,
+                                    maxLines = 1
+                                )
+                            }
+                        }
+                    }
+                    // Reaction pill
+                    Row(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(Color(0x335B9BF8))
+                            .border(0.75.dp, ClotubeStudioTokens.CinemaCobalt, RoundedCornerShape(8.dp))
+                            .padding(horizontal = 6.dp, vertical = 1.5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(3.dp)
+                    ) {
+                        Text("🔥", fontSize = 10.sp)
+                        Text(
+                            text = "2",
+                            color = Color(0xFFBFDBFE),
+                            fontSize = 9.5.sp,
+                            fontWeight = FontWeight.Medium,
+                            style = ClotubeStudioTokens.TabularNumericStyle
+                        )
+                    }
+                }
+            }
+
+            // Row 2: Grouped follow-up line from the same sender
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = if (isCompact) 1.dp else 2.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                if (!isCompact) {
+                    Spacer(modifier = Modifier.width(38.dp))
+                }
+                Text(
+                    text = "That lighting shot is unreal.",
+                    color = Color(0xFFE5EAF2),
+                    fontSize = bodySize,
+                    lineHeight = bodyLine,
+                    modifier = Modifier.padding(start = if (isCompact) 2.dp else 4.dp)
+                )
+            }
+
+            // Row 3: @mention amber-highlighted row separated by chatGroupSpacingDp
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = groupGap)
+                    .background(TaggedRowBg)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .matchParentSize()
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .width(3.dp)
+                            .fillMaxHeight()
+                            .background(TaggedRowAccentBar)
+                    )
+                }
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 8.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
+                    verticalAlignment = Alignment.Top
+                ) {
+                    if (!isCompact) {
+                        Box(modifier = Modifier.width(30.dp), contentAlignment = Alignment.TopCenter) {
+                            WatchPartyChatInitialAvatar(
+                                displayName = "Arjun",
+                                colorKey = "preview_arjun",
+                                size = 24.dp,
+                                fontSize = 9.sp
+                            )
+                        }
+                    }
+                    Column(
+                        modifier = Modifier.weight(1f).padding(start = if (isCompact) 2.dp else 6.dp),
+                        verticalArrangement = Arrangement.spacedBy(if (isCompact) 1.dp else 2.dp)
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp)
+                        ) {
+                            if (isCompact) {
+                                Text(
+                                    text = "9:43",
+                                    color = ClotubeStudioTokens.TextMuted.copy(alpha = 0.78f),
+                                    fontSize = timeSize,
+                                    style = ClotubeStudioTokens.TabularNumericStyle
+                                )
+                            }
+                            Text(
+                                text = "Arjun",
+                                color = sender2Color,
+                                fontSize = senderSize,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1
+                            )
+                            if (!isCompact) {
+                                Text(
+                                    text = "9:43 PM",
+                                    color = ClotubeStudioTokens.TextMuted,
+                                    fontSize = timeSize,
+                                    style = ClotubeStudioTokens.TabularNumericStyle
+                                )
+                            }
+                        }
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(4.5.dp))
+                                    .background(Color(0x385B9BF8))
+                                    .padding(horizontal = 4.dp, vertical = 1.dp)
+                            ) {
+                                Text(
+                                    text = "@$cleanMentionTarget",
+                                    color = Color(0xFFBFDBFE),
+                                    fontSize = bodySize,
+                                    lineHeight = bodyLine,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1
+                                )
+                            }
+                            Text(
+                                text = "don't blink right now!",
+                                color = Color(0xFFE5EAF2),
+                                fontSize = bodySize,
+                                lineHeight = bodyLine,
+                                modifier = Modifier.weight(1f, fill = false)
+                            )
+                        }
+                    }
+                }
+            }
+        }
     }
 }

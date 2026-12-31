@@ -52,21 +52,6 @@ object ChatProtocolConstants {
     const val THUMB_PATH_PREFIX = "/chat/thumb/"
     const val INVITE_PATH = "/chat-join"
 
-    const val TRANSFER_HEALTH_PATH = "/chat/transfer-health"
-    const val TRANSFER_MANIFEST_PATH = "/chat/transfer/manifest"
-    const val TRANSFER_SEGMENT_PATH_PREFIX = "/chat/transfer/segments/"
-    const val TRANSFER_MEDIA_PATH_PREFIX = "/chat/transfer/media/"
-    const val TRANSFER_THUMB_PATH_PREFIX = "/chat/transfer/thumb/"
-    const val TRANSFER_DELTA_PATH = "/chat/transfer/delta"
-
-    const val TRANSFER_AUTH_CLOCK_SKEW_MS = 60_000L
-    const val TRANSFER_OFFER_TTL_MS = 60_000L
-    const val RECONNECT_TICKET_TTL_MS = 45_000L
-    const val TRANSFER_FREEZE_TIMEOUT_MS = 5_000L
-    const val TRANSFER_SHUTDOWN_GRACE_MS = 4_000L
-    const val MAX_TRANSFER_JOURNAL_ENTRIES = 10_000
-    const val MAX_TRANSFER_DELTA_BYTES = 16 * 1024 * 1024
-
     const val TYPE_HELLO = "HELLO"
     const val TYPE_AUTH = "AUTH"
     const val TYPE_AUTH_OK = "AUTH_OK"
@@ -90,20 +75,6 @@ object ChatProtocolConstants {
     const val TYPE_PONG = "PONG"
     const val TYPE_KICKED = "KICKED"
     const val TYPE_SESSION_ENDED = "SESSION_ENDED"
-
-    const val TYPE_TRANSFER_OFFER = "TRANSFER_OFFER"
-    const val TYPE_TRANSFER_ACCEPT = "TRANSFER_ACCEPT"
-    const val TYPE_TRANSFER_DECLINE = "TRANSFER_DECLINE"
-    const val TYPE_TRANSFER_PREPARING = "TRANSFER_PREPARING"
-    const val TYPE_TRANSFER_CANCELLED = "TRANSFER_CANCELLED"
-    const val TYPE_TRANSFER_COMMIT = "TRANSFER_COMMIT"
-    const val TYPE_CHAT_TRANSFERRED = "CHAT_TRANSFERRED"
-
-    const val CODE_TRANSFER_IN_PROGRESS = "TRANSFER_IN_PROGRESS"
-    const val CODE_TICKET_EXPIRED = "TICKET_EXPIRED"
-    const val CODE_TICKET_REPLAYED = "TICKET_REPLAYED"
-    const val CODE_TICKET_INVALID = "TICKET_INVALID"
-    const val CODE_STAGING_MODE = "STAGING_MODE"
 
     const val RECORD_MESSAGE = "MSG"
     const val RECORD_EDIT = "EDIT"
@@ -428,204 +399,7 @@ data class ChatServerStartConfig(
     val tempRootDir: String = "",
     val historyRootDir: String = "",
     val resumeRoomArchiveId: String? = null,
-    val hostBootstrapSecret: String = "",
-    val stagingMode: Boolean = false,
-    val transferToken: String = "",
-    val transferEpoch: Long = 0L,
-    val transferOfferId: String = ""
-)
-
-data class TransferOfferDto(
-    val offerId: String = "",
-    val targetPeerId: String = "",
-    val chatDataBytes: Long = 0L,
-    val mediaBytes: Long = 0L,
-    val messageCount: Long = 0L,
-    val mediaCount: Int = 0,
-    val roomArchiveId: String = "",
-    val transferEpoch: Long = 0L,
-    val expiresAtMs: Long = 0L
-)
-
-data class TransferAcceptDto(
-    val offerId: String = "",
-    val targetEndpointUrl: String = "",
-    val targetPort: Int = 0,
-    val targetTransferToken: String = "",
-    val targetHeapCapMb: Int = ChatProtocolConstants.DEFAULT_HEAP_CAP_MB,
-    val targetMediaQuotaMb: Int = ChatProtocolConstants.DEFAULT_MEDIA_QUOTA_MB,
-    val willDropMediaForQuota: Boolean = false,
-    val droppedMediaBytes: Long = 0L
-)
-
-data class TransferDeclineDto(
-    val offerId: String = "",
-    val reason: String = ""
-)
-
-data class TransferPreparingDto(
-    val offerId: String = "",
-    val transferEpoch: Long = 0L,
-    val freezeStartedAtMs: Long = 0L
-)
-
-data class TransferCancelledDto(
-    val offerId: String = "",
-    val reason: String = ""
-)
-
-data class TransferCommitDto(
-    val offerId: String = "",
-    val transferEpoch: Long = 0L,
-    val newEndpointUrl: String = "",
-    val newRoomToken: String = "",
-    val newTransportPublicKey: String = "",
-    val finalLastSeq: Long = 0L,
-    /**
-     * Delivered strictly per-peer so no peer ever receives another peer's single-use ticket.
-     */
-    val reconnectTicket: String = ""
-)
-
-data class ChatTransferredDto(
-    val offerId: String = "",
-    val transferEpoch: Long = 0L,
-    val newHostDisplayName: String = ""
-)
-
-data class TransferReconnectTicketPayload(
-    val ticketId: String = "",
-    val transferEpoch: Long = 0L,
-    val peerId: String = "",
-    val accountUsername: String = "",
-    val displayName: String = "",
-    val isHost: Boolean = false,
-    val isMuted: Boolean = false,
-    val expiresAtMs: Long = 0L
-)
-
-data class TransferRosterEntry(
-    val peerId: String = "",
-    val senderAccountUsername: String = "",
-    val senderDisplayName: String = "",
-    val isMuted: Boolean = false,
-    val remoteIp: String = "",
-    val wasHost: Boolean = false
-)
-
-data class TransferPinPolicy(
-    val hasPin: Boolean = false,
-    val pinHashB64: String? = null,
-    val pinSaltB64: String? = null
-)
-
-data class TransferSegmentFileEntry(
-    val fileName: String = "",
-    val firstSeq: Long = 0L,
-    val lastSeq: Long = 0L,
-    val firstTimestampMs: Long = 0L,
-    val lastTimestampMs: Long = 0L,
-    val senderAccountUsernames: List<String> = emptyList(),
-    val senderPeerIds: List<String> = emptyList(),
-    val byteSize: Long = 0L,
-    val recordCount: Int = 0,
-    val sha256Hex: String = ""
-)
-
-data class TransferMediaFileEntry(
-    val mediaId: String = "",
-    val fileName: String = "",
-    val thumbFileName: String? = null,
-    val sizeBytes: Long = 0L,
-    val thumbSizeBytes: Long = 0L,
-    val sha256Hex: String = "",
-    val thumbSha256Hex: String? = null,
-    val lastAccessTs: Long = 0L
-)
-
-data class TransferBundleManifest(
-    val roomArchiveId: String = "",
-    val roomTitle: String = "Watch Party Chat",
-    val cutSeq: Long = 0L,
-    val totalMessages: Long = 0L,
-    val pinnedMessageIds: List<String> = emptyList(),
-    val pinnedMessageId: String? = null,
-    val roster: List<TransferRosterEntry> = emptyList(),
-    val mutedPeerIds: List<String> = emptyList(),
-    val bannedIps: Map<String, Long> = emptyMap(),
-    val pinPolicy: TransferPinPolicy = TransferPinPolicy(),
-    val requireApproval: Boolean = true,
-    val createdAtMs: Long = 0L,
-    val keyMode: String? = null,
-    val kdfSaltB64: String? = null,
-    val kdfIterations: Int = 0,
-    val keyCheckNonceB64: String? = null,
-    val keyCheckCiphertextB64: String? = null,
-    val wrappedRoomKeyIvB64: String? = null,
-    val wrappedRoomKeyCtB64: String? = null,
-    val segments: List<TransferSegmentFileEntry> = emptyList(),
-    val media: List<TransferMediaFileEntry> = emptyList()
-)
-
-data class TransferHardDeleteTombstone(
-    val msgId: String = "",
-    val msgSeq: Long = 0L,
-    val purgedMediaIds: List<String> = emptyList()
-)
-
-data class TransferDeltaBundle(
-    val offerId: String = "",
-    val transferEpoch: Long = 0L,
-    val cutSeq: Long = 0L,
-    val finalLastSeq: Long = 0L,
-    val manifestSha256: String = "",
-    val newRecords: List<ChatMessageRecord> = emptyList(),
-    val editRecords: List<ChatMessageRecord> = emptyList(),
-    val reactionRecords: List<ChatMessageRecord> = emptyList(),
-    val pinRecords: List<ChatMessageRecord> = emptyList(),
-    val pinnedMessageIds: List<String> = emptyList(),
-    val pinnedMessageId: String? = null,
-    val hardDeleteTombstones: List<TransferHardDeleteTombstone> = emptyList(),
-    val rosterUpdates: List<TransferRosterEntry> = emptyList(),
-    val mutedPeerIds: List<String> = emptyList(),
-    val bannedIps: Map<String, Long> = emptyMap(),
-    val payloadSha256: String = ""
-)
-
-data class TransferDeltaAck(
-    val ok: Boolean = false,
-    val error: String? = null,
-    val offerId: String = "",
-    val transferEpoch: Long = 0L,
-    val finalLastSeq: Long = 0L,
-    val manifestSha256: String = "",
-    val droppedMediaCount: Int = 0,
-    val droppedMediaBytes: Long = 0L,
-    val newEndpointUrl: String = "",
-    val newPort: Int = 0,
-    val newRoomToken: String = "",
-    val newTransportPublicKey: String = "",
-    val reconnectTickets: Map<String, String> = emptyMap()
-)
-
-data class TransferImportResult(
-    val importedMessages: Long = 0L,
-    val importedSegments: Int = 0,
-    val importedMediaCount: Int = 0,
-    val importedMediaBytes: Long = 0L,
-    val droppedMediaCount: Int = 0,
-    val droppedMediaBytes: Long = 0L,
-    val cutSeq: Long = 0L,
-    val manifestSha256: String = ""
-)
-
-data class TransferHealthResponse(
-    val ok: Boolean = false,
-    val transferEpoch: Long = 0L,
-    val staging: Boolean = false,
-    val ready: Boolean = false,
-    val heapCapMb: Int = ChatProtocolConstants.DEFAULT_HEAP_CAP_MB,
-    val mediaQuotaMb: Int = ChatProtocolConstants.DEFAULT_MEDIA_QUOTA_MB
+    val hostBootstrapSecret: String = ""
 )
 
 data class ChatEnvelope(
@@ -644,14 +418,12 @@ data class ChatEnvelope(
     val maxUploadBytes: Long? = null,
     val mediaQuotaBytes: Long? = null,
     val heapCapMb: Int? = null,
-    val supportsChatTransfer: Boolean = false,
     // Auth payloads (inside encrypted envelope)
     val token: String? = null,
     val pin: String? = null,
     val accountUsername: String? = null,
     val displayName: String? = null,
     val reconnectKey: String? = null,
-    val reconnectTicket: String? = null,
     val peerId: String? = null,
     val isHost: Boolean? = null,
     val knockId: String? = null,
@@ -686,15 +458,7 @@ data class ChatEnvelope(
     // Presence & system
     val participants: List<ChatParticipant>? = null,
     val timestampMs: Long? = null,
-    val reason: String? = null,
-    // Live host ownership transfer payloads
-    val transferOffer: TransferOfferDto? = null,
-    val transferAccept: TransferAcceptDto? = null,
-    val transferDecline: TransferDeclineDto? = null,
-    val transferPreparing: TransferPreparingDto? = null,
-    val transferCancelled: TransferCancelledDto? = null,
-    val transferCommit: TransferCommitDto? = null,
-    val chatTransferred: ChatTransferredDto? = null
+    val reason: String? = null
 )
 
 data class ChatControlCommand(
@@ -708,14 +472,7 @@ data class ChatControlCommand(
     val keepHistoryOnExit: Boolean? = null,
     val keepMediaOnExit: Boolean? = null,
     val mediaQuotaMb: Int? = null,
-    val reason: String? = null,
-    val offerId: String? = null,
-    val transferEpoch: Long? = null,
-    val transferSourceUrl: String? = null,
-    val transferToken: String? = null,
-    val targetEndpointUrl: String? = null,
-    val targetTransferToken: String? = null,
-    val targetPeerId: String? = null
+    val reason: String? = null
 )
 
 data class ChatControlEvent(
@@ -730,19 +487,7 @@ data class ChatControlEvent(
     val securityAlert: ChatSecurityAlert? = null,
     val error: String? = null,
     val savedArchiveId: String? = null,
-    val savedMessageCount: Long? = null,
-    val staging: Boolean? = null,
-    val transferEpoch: Long? = null,
-    val offerId: String? = null,
-    val serverX25519Pub: String? = null,
-    val transferReady: Boolean? = null,
-    val chatDataBytes: Long? = null,
-    val mediaBytes: Long? = null,
-    val droppedMediaCount: Int? = null,
-    val droppedMediaBytes: Long? = null,
-    val finalLastSeq: Long? = null,
-    val mediaQuotaMb: Int? = null,
-    val transferError: String? = null
+    val savedMessageCount: Long? = null
 )
 
 /**

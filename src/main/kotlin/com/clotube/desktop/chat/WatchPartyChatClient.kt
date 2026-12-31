@@ -12,18 +12,12 @@ import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
 import java.io.InputStream
-import java.net.HttpURLConnection
-import java.net.Inet4Address
-import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Socket
-import java.net.URI
-import java.net.URL
 import java.nio.charset.StandardCharsets
 import java.security.SecureRandom
 import java.util.Base64
 import java.util.UUID
-import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.TimeUnit
@@ -37,25 +31,16 @@ import javax.imageio.ImageIO
  * Completely independent of `WatchPartySyncController`, `LanShareServer`, and active video players.
  */
 class WatchPartyChatClient(
-    host: String,
-    port: Int,
-    token: String,
-    pin: String,
+    val host: String,
+    val port: Int,
+    val token: String,
+    val pin: String,
     val accountUsername: String,
     val displayName: String,
     private val initialReconnectKey: String? = null,
     roomContentKey: ByteArray? = null,
     private val listener: Listener
 ) {
-    @Volatile var host: String = host
-        private set
-    @Volatile var port: Int = port
-        private set
-    @Volatile var token: String = token
-        private set
-    @Volatile var pin: String = pin
-        private set
-
     interface Listener {
         fun onConnecting()
         fun onKnocking(knockId: String, roomTitle: String)
@@ -74,23 +59,12 @@ class WatchPartyChatClient(
         fun onError(message: String)
         fun onHostClosedChat(reason: String) {}
         fun onDisconnected(reason: String, wasKickedOrRejected: Boolean)
-        fun onTransferOffer(offer: TransferOfferDto) {}
-        fun onTransferAccept(accept: TransferAcceptDto) {}
-        fun onTransferDecline(decline: TransferDeclineDto) {}
-        fun onTransferPreparing(preparing: TransferPreparingDto) {}
-        fun onTransferCancelled(cancelled: TransferCancelledDto) {}
-        fun onTransferCommitted(commit: TransferCommitDto) {}
-        fun onTransferReconnectSucceeded(authOk: ChatEnvelope) {}
-        fun onChatTransferred(transferred: ChatTransferredDto) {}
     }
 
     private val gson = Gson()
     private val secureRandom = SecureRandom()
     private val closed = AtomicBoolean(false)
     private val writeLock = Any()
-    private val outboxLock = Any()
-    private val outbox = ArrayDeque<ChatEnvelope>()
-    private val inFlightMutableFrames = LinkedHashMap<String, ChatEnvelope>(24)
     private val executor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "Clotube-ChatClient-IO").apply { isDaemon = true }
     }
@@ -106,20 +80,9 @@ class WatchPartyChatClient(
     @Volatile var peerId: String = ""
         private set
     @Volatile private var savedReconnectKey: String? = initialReconnectKey
-    @Volatile private var pendingReconnectTicket: String? = null
-    @Volatile private var pendingTransferCommit: TransferCommitDto? = null
-    @Volatile private var isTransferPreparing: Boolean = false
-    @Volatile private var cutoverInProgress: Boolean = false
-    @Volatile private var isTransferReconnectAttempt: Boolean = false
-    @Volatile private var uploadGateLatch: CountDownLatch = CountDownLatch(0)
     @Volatile private var isConnectedFlag: Boolean = false
     @Volatile private var hostClosedHandled: Boolean = false
-    @Volatile private var transferredHandled: Boolean = false
     @Volatile private var lastTypingSentMs: Long = 0L
-
-    fun isTransferBuffering(): Boolean = isTransferPreparing || cutoverInProgress
-
-    fun bufferedOutboxCount(): Int = synchronized(outboxLock) { outbox.size }
 
     fun start() {
         executor.execute {
@@ -140,65 +103,29 @@ class WatchPartyChatClient(
         var attempt = 0
         while (!closed.get()) {
             try {
-                if (isTransferReconnectAttempt) {
-                    // Silent cutover reconnect: do not emit CONNECTING/RECONNECTING noise.
-                } else if (attempt == 0) {
-                    listener.onConnecting()
-                } else {
-                    listener.onReconnecting(attempt)
-                }
+                if (attempt == 0) listener.onConnecting() else listener.onReconnecting(attempt)
                 val outcome = connectAndPump()
-
-                // If TRANSFER_COMMIT arrived, immediately perform a silent cutover to the new Host
-                // without emitting onHostClosedChat or onDisconnected.
-                val commit = pendingTransferCommit
-                if (commit != null && !closed.get()) {
-                    pendingTransferCommit = null
-                    val parsedUri = validatePrivateTransferUri(commit.newEndpointUrl)
-                    if (parsedUri != null) {
-                        host = parsedUri.host
-                        port = parsedUri.port
-                        token = commit.newRoomToken
-                        pendingReconnectTicket = commit.reconnectTicket.takeIf { it.isNotBlank() }
-                        isTransferReconnectAttempt = true
-                        cutoverInProgress = true
-                        transferredHandled = false
-                        attempt = 0
-                        continue
-                    } else {
-                        cutoverInProgress = false
-                        isTransferPreparing = false
-                        isTransferReconnectAttempt = false
-                        releaseUploadGate()
-                        listener.onError("Rejected non-private transfer target endpoint")
-                        break
-                    }
-                }
-
-                if (closed.get() || outcome.terminal || transferredHandled) {
-                    releaseUploadGate()
-                    if (!closed.get() && !hostClosedHandled && !transferredHandled) {
+                if (closed.get() || outcome.terminal) {
+                    if (!closed.get() && !hostClosedHandled) {
                         listener.onDisconnected(outcome.reason, outcome.terminal)
                     }
                     break
                 }
             } catch (e: Exception) {
                 if (closed.get()) break
-                if (transferredHandled && pendingTransferCommit == null) break
+                if (attempt == 0 && savedReconnectKey == initialReconnectKey && initialReconnectKey != "HOST_LOCAL_BOOTSTRAP") {
+                    // Fail fast if initial connection cannot even reach host.
+                }
             }
             attempt++
             if (attempt > 4) {
-                cutoverInProgress = false
-                isTransferPreparing = false
-                isTransferReconnectAttempt = false
-                releaseUploadGate()
-                if (!closed.get() && !transferredHandled) {
+                if (!closed.get()) {
                     listener.onDisconnected("Lost connection to chat server", false)
                 }
                 break
             }
             try {
-                Thread.sleep(minOf(4_000L, if (isTransferReconnectAttempt) 250L * attempt else 700L * attempt))
+                Thread.sleep(minOf(4_000L, 700L * attempt))
             } catch (_: InterruptedException) {
                 break
             }
@@ -251,15 +178,12 @@ class WatchPartyChatClient(
         val derivedKey = WatchPartyChatCrypto.deriveSessionKey(shared, token)
         sessionKey = derivedKey
 
-        val ticketForThisAttempt = pendingReconnectTicket
         val innerAuth = ChatEnvelope(
             token = token,
-            pin = if (!ticketForThisAttempt.isNullOrBlank()) "" else pin,
+            pin = pin,
             accountUsername = accountUsername,
             displayName = displayName,
-            reconnectKey = if (!ticketForThisAttempt.isNullOrBlank()) null else savedReconnectKey,
-            reconnectTicket = ticketForThisAttempt,
-            supportsChatTransfer = true
+            reconnectKey = savedReconnectKey
         )
         val blob = WatchPartyChatCrypto.encryptText(derivedKey, gson.toJson(innerAuth), aad = "clotube-chat-auth-v1")
         val outerAuth = ChatEnvelope(
@@ -299,22 +223,10 @@ class WatchPartyChatClient(
                     val assignedPeerId = env.peerId.orEmpty()
                     peerId = assignedPeerId
                     savedReconnectKey = env.reconnectKey ?: savedReconnectKey
-                    pendingReconnectTicket = null
                     mediaKey = WatchPartyChatCrypto.deriveMediaKey(derivedKey, assignedPeerId)
                     isConnectedFlag = true
-                    val wasTransferReconnect = isTransferReconnectAttempt
-                    isTransferReconnectAttempt = false
-                    cutoverInProgress = false
-                    isTransferPreparing = false
-                    releaseUploadGate()
                     val decryptedTail = env.messages.orEmpty().map { decryptRecord(it) }
-                    val authOkEnv = env.copy(messages = decryptedTail)
-                    if (wasTransferReconnect) {
-                        listener.onTransferReconnectSucceeded(authOkEnv)
-                    } else {
-                        listener.onConnected(authOkEnv)
-                    }
-                    flushOutboxLockedOrUnlocked()
+                    listener.onConnected(env.copy(messages = decryptedTail))
                 }
                 ChatProtocolConstants.TYPE_MSG_BROADCAST -> env.message?.let { listener.onMessageAdded(decryptRecord(it)) }
                 ChatProtocolConstants.TYPE_MSG_EDITED,
@@ -345,66 +257,8 @@ class WatchPartyChatClient(
                         oldestSeq = env.oldestSeq ?: 0L
                     )
                 }
-                ChatProtocolConstants.TYPE_TRANSFER_OFFER -> {
-                    env.transferOffer?.let { listener.onTransferOffer(it) }
-                }
-                ChatProtocolConstants.TYPE_TRANSFER_ACCEPT -> {
-                    env.transferAccept?.let { listener.onTransferAccept(it) }
-                }
-                ChatProtocolConstants.TYPE_TRANSFER_DECLINE -> {
-                    env.transferDecline?.let { listener.onTransferDecline(it) }
-                }
-                ChatProtocolConstants.TYPE_TRANSFER_PREPARING -> {
-                    val prep = env.transferPreparing
-                    if (prep != null) {
-                        enterTransferPreparing()
-                        listener.onTransferPreparing(prep)
-                    }
-                }
-                ChatProtocolConstants.TYPE_TRANSFER_CANCELLED -> {
-                    exitTransferPreparingAndFlush()
-                    env.transferCancelled?.let { listener.onTransferCancelled(it) }
-                }
-                ChatProtocolConstants.TYPE_TRANSFER_COMMIT -> {
-                    val commit = env.transferCommit
-                    if (commit != null) {
-                        enterTransferPreparing()
-                        cutoverInProgress = true
-                        pendingTransferCommit = commit
-                        isConnectedFlag = false
-                        listener.onTransferCommitted(commit)
-                        // Break out cleanly to open the fresh WebSocket to C with reconnectTicket.
-                        return PumpOutcome("transfer_commit", false)
-                    }
-                }
-                ChatProtocolConstants.TYPE_CHAT_TRANSFERRED -> {
-                    val dto = env.chatTransferred ?: ChatTransferredDto()
-                    isConnectedFlag = false
-                    transferredHandled = true
-                    if (pendingTransferCommit == null) {
-                        isTransferPreparing = false
-                        releaseUploadGate()
-                    }
-                    // Strictly distinct from CHAT_SERVER_CLOSED: do NOT zeroize roomKey, do NOT fire onHostClosedChat.
-                    listener.onChatTransferred(dto)
-                    return PumpOutcome("chat_transferred", true)
-                }
                 ChatProtocolConstants.TYPE_ERROR -> {
-                    if (env.code == ChatProtocolConstants.CODE_TRANSFER_IN_PROGRESS) {
-                        // Silently re-queue the rejected frame into the FIFO outbox for flush after cutover/rollback.
-                        val reqId = env.reqId
-                        if (!reqId.isNullOrBlank()) {
-                            synchronized(outboxLock) {
-                                inFlightMutableFrames.remove(reqId)?.let { retryEnv ->
-                                    enqueueOutboxLocked(retryEnv)
-                                }
-                            }
-                        }
-                        enterTransferPreparing()
-                    } else {
-                        env.reqId?.let { id -> synchronized(outboxLock) { inFlightMutableFrames.remove(id) } }
-                        env.error?.takeIf { it.isNotBlank() }?.let { listener.onError(it) }
-                    }
+                    env.error?.takeIf { it.isNotBlank() }?.let { listener.onError(it) }
                 }
                 ChatProtocolConstants.TYPE_KICKED -> {
                     isConnectedFlag = false
@@ -412,9 +266,6 @@ class WatchPartyChatClient(
                 }
                 ChatServerEngine.TYPE_CHAT_SERVER_CLOSED,
                 ChatProtocolConstants.TYPE_SESSION_ENDED -> {
-                    if (transferredHandled || cutoverInProgress || pendingTransferCommit != null) {
-                        return PumpOutcome("transfer_in_progress", false)
-                    }
                     isConnectedFlag = false
                     hostClosedHandled = true
                     val msg = env.reason?.takeIf { it.isNotBlank() && it != "chat_host_closed" } ?: "The host closed the chat"
@@ -650,167 +501,15 @@ class WatchPartyChatClient(
     }
 
     fun sendDelete(targetMsgId: String) {
-        sendEncrypted(ChatEnvelope(type = ChatProtocolConstants.TYPE_MSG_DELETE, reqId = UUID.randomUUID().toString(), targetMsgId = targetMsgId))
+        sendEncrypted(ChatEnvelope(type = ChatProtocolConstants.TYPE_MSG_DELETE, targetMsgId = targetMsgId))
     }
 
     fun sendReactionToggle(targetMsgId: String, emoji: String) {
-        sendEncrypted(ChatEnvelope(type = ChatProtocolConstants.TYPE_REACTION_TOGGLE, reqId = UUID.randomUUID().toString(), targetMsgId = targetMsgId, emoji = emoji))
+        sendEncrypted(ChatEnvelope(type = ChatProtocolConstants.TYPE_REACTION_TOGGLE, targetMsgId = targetMsgId, emoji = emoji))
     }
 
     fun sendPinToggle(targetMsgId: String) {
-        sendEncrypted(ChatEnvelope(type = ChatProtocolConstants.TYPE_PIN_TOGGLE, reqId = UUID.randomUUID().toString(), targetMsgId = targetMsgId))
-    }
-
-    fun sendTransferOffer(offer: TransferOfferDto) {
-        sendEncrypted(ChatEnvelope(type = ChatProtocolConstants.TYPE_TRANSFER_OFFER, reqId = UUID.randomUUID().toString(), transferOffer = offer))
-    }
-
-    fun sendTransferAccept(accept: TransferAcceptDto) {
-        sendEncrypted(ChatEnvelope(type = ChatProtocolConstants.TYPE_TRANSFER_ACCEPT, reqId = UUID.randomUUID().toString(), transferAccept = accept))
-    }
-
-    fun sendTransferDecline(decline: TransferDeclineDto) {
-        sendEncrypted(ChatEnvelope(type = ChatProtocolConstants.TYPE_TRANSFER_DECLINE, reqId = UUID.randomUUID().toString(), transferDecline = decline))
-    }
-
-    /**
-     * Pre-cutover reachability probe against candidate `<ip>:<port>/chat/transfer-health`.
-     * Rejects `0.0.0.0`, public IPs, and loopback advertises on LAN/Tailscale connections.
-     */
-    fun probeTransferHealth(
-        targetEndpointUrl: String,
-        probeToken: String,
-        transferEpoch: Long,
-        timeoutMs: Int = 7_000
-    ): Boolean {
-        if (probeToken.isBlank() || transferEpoch <= 0L) return false
-        val uri = validatePrivateTransferUri(targetEndpointUrl) ?: return false
-        val normalizedBase = "http://${uri.host}:${uri.port}"
-        val headers = ChatServerEngine.signTransferHeaders(
-            token = probeToken,
-            epoch = transferEpoch,
-            method = "GET",
-            path = ChatProtocolConstants.TRANSFER_HEALTH_PATH
-        )
-        val conn = try {
-            (URL("$normalizedBase${ChatProtocolConstants.TRANSFER_HEALTH_PATH}").openConnection() as HttpURLConnection).apply {
-                requestMethod = "GET"
-                connectTimeout = timeoutMs.coerceIn(500, 10_000)
-                readTimeout = timeoutMs.coerceIn(500, 10_000)
-                useCaches = false
-                headers.forEach { (k, v) -> setRequestProperty(k, v) }
-            }
-        } catch (_: Exception) {
-            return false
-        }
-        return try {
-            if (conn.responseCode != 200) return false
-            val body = conn.inputStream.use { it.readNBytes(4096) }
-            val resp = gson.fromJson(String(body, StandardCharsets.UTF_8), TransferHealthResponse::class.java) ?: return false
-            resp.ok && resp.transferEpoch == transferEpoch && resp.staging && resp.ready
-        } catch (_: Exception) {
-            false
-        } finally {
-            conn.disconnect()
-        }
-    }
-
-    /**
-     * Completes a seamless target-side Host promotion on C without dropping message history or drafts.
-     */
-    fun performSilentCutover(commit: TransferCommitDto) {
-        val uri = validatePrivateTransferUri(commit.newEndpointUrl) ?: return
-        enterTransferPreparing()
-        cutoverInProgress = true
-        pendingTransferCommit = commit.copy(newEndpointUrl = "http://${uri.host}:${uri.port}")
-        isConnectedFlag = false
-        try { socket?.close() } catch (_: Exception) {}
-    }
-
-    private fun validatePrivateTransferUri(urlRaw: String): URI? {
-        return try {
-            val uri = URI(urlRaw.trim())
-            if (!uri.scheme.equals("http", ignoreCase = true) && !uri.scheme.equals("ws", ignoreCase = true)) return null
-            if (uri.userInfo != null) return null
-            val candidateHost = uri.host?.trim()?.takeIf { it.isNotEmpty() } ?: return null
-            if (uri.port !in 1..65535) return null
-            if (candidateHost == "0.0.0.0" || candidateHost == "::" || candidateHost == "::0") return null
-            val candidate = InetAddress.getByName(candidateHost)
-            if (candidate.isAnyLocalAddress || candidate.isMulticastAddress || candidate !is Inet4Address) return null
-            val currentBound = try { InetAddress.getByName(host) as? Inet4Address } catch (_: Exception) { null }
-            if (currentBound != null && currentBound.isLoopbackAddress) {
-                if (candidate.isLoopbackAddress) return uri
-            }
-            if (candidate.isLoopbackAddress) return null
-            if (WatchPartyChatSecurity.isPrivateLanIpv4(candidate) || WatchPartyChatSecurity.isTailscaleCgnatIpv4(candidate)) {
-                uri
-            } else {
-                null
-            }
-        } catch (_: Exception) {
-            null
-        }
-    }
-
-    private fun enterTransferPreparing() {
-        synchronized(outboxLock) {
-            isTransferPreparing = true
-            if (uploadGateLatch.count == 0L) {
-                uploadGateLatch = CountDownLatch(1)
-            }
-        }
-    }
-
-    private fun exitTransferPreparingAndFlush() {
-        synchronized(outboxLock) {
-            isTransferPreparing = false
-            releaseUploadGate()
-        }
-        flushOutboxLockedOrUnlocked()
-    }
-
-    private fun releaseUploadGate() {
-        try { uploadGateLatch.countDown() } catch (_: Exception) {}
-    }
-
-    private fun awaitUploadGateIfPreparing(maxWaitMs: Long = 6_000L) {
-        val latch = uploadGateLatch
-        if (isTransferBuffering() && latch.count > 0L) {
-            try { latch.await(maxWaitMs, TimeUnit.MILLISECONDS) } catch (_: InterruptedException) {}
-        }
-    }
-
-    private fun isMutableOutboxType(type: String): Boolean {
-        return type == ChatProtocolConstants.TYPE_MSG_SEND ||
-            type == ChatProtocolConstants.TYPE_MSG_EDIT ||
-            type == ChatProtocolConstants.TYPE_MSG_DELETE ||
-            type == ChatProtocolConstants.TYPE_REACTION_TOGGLE ||
-            type == ChatProtocolConstants.TYPE_PIN_TOGGLE
-    }
-
-    private fun enqueueOutboxLocked(env: ChatEnvelope) {
-        if (outbox.size >= MAX_OUTBOX_SIZE) {
-            outbox.removeFirst()
-        }
-        outbox.addLast(env)
-    }
-
-    private fun trackInFlightLocked(env: ChatEnvelope) {
-        val reqId = env.reqId ?: return
-        if (inFlightMutableFrames.size >= 16) {
-            val firstKey = inFlightMutableFrames.keys.firstOrNull()
-            if (firstKey != null) inFlightMutableFrames.remove(firstKey)
-        }
-        inFlightMutableFrames[reqId] = env
-    }
-
-    private fun flushOutboxLockedOrUnlocked() {
-        while (!closed.get() && isConnectedFlag && !isTransferBuffering()) {
-            val next = synchronized(outboxLock) {
-                if (outbox.isEmpty()) null else outbox.removeFirst()
-            } ?: break
-            sendEncryptedRaw(next)
-        }
+        sendEncrypted(ChatEnvelope(type = ChatProtocolConstants.TYPE_PIN_TOGGLE, targetMsgId = targetMsgId))
     }
 
     fun sendTyping(isTyping: Boolean) {
@@ -836,7 +535,6 @@ class WatchPartyChatClient(
      * The blind server receives and stores strictly opaque `*.enc` / `*.thumb.enc` blobs.
      */
     fun uploadMediaFile(file: File, onProgress: ((Float) -> Unit)? = null): ChatAttachment {
-        awaitUploadGateIfPreparing()
         val activeMediaKey = mediaKey ?: throw IOException("Not connected to chat server")
         if (!file.exists() || !file.isFile) throw IOException("Selected file does not exist")
         val plainSize = file.length()
@@ -1091,26 +789,9 @@ class WatchPartyChatClient(
     }
 
     private fun sendEncrypted(env: ChatEnvelope) {
-        val isMutable = isMutableOutboxType(env.type)
-        if (isMutable && isTransferBuffering()) {
-            synchronized(outboxLock) { enqueueOutboxLocked(env) }
-            return
-        }
-        if (isMutable && !closed.get()) {
-            synchronized(outboxLock) { trackInFlightLocked(env) }
-        }
-        sendEncryptedRaw(env)
-    }
-
-    private fun sendEncryptedRaw(env: ChatEnvelope) {
         val key = sessionKey ?: return
         val out = output ?: return
-        if (closed.get() || !isConnectedFlag) {
-            if (isMutableOutboxType(env.type) && isTransferBuffering()) {
-                synchronized(outboxLock) { enqueueOutboxLocked(env) }
-            }
-            return
-        }
+        if (closed.get() || !isConnectedFlag) return
         try {
             val blob = WatchPartyChatCrypto.encryptText(key, gson.toJson(env))
             val wire = gson.toJson(ChatEnvelope(type = env.type, iv = blob.ivBase64, ciphertext = blob.ciphertextBase64))
@@ -1118,24 +799,13 @@ class WatchPartyChatClient(
                 ChatServerEngine.writeWsTextFrame(out, wire, masked = true)
             }
         } catch (_: Exception) {
-            if (isMutableOutboxType(env.type) && isTransferBuffering()) {
-                synchronized(outboxLock) { enqueueOutboxLocked(env) }
-            } else {
-                try { socket?.close() } catch (_: Exception) {}
-            }
+            try { socket?.close() } catch (_: Exception) {}
         }
     }
 
     fun close() {
         if (!closed.compareAndSet(false, true)) return
         isConnectedFlag = false
-        isTransferPreparing = false
-        cutoverInProgress = false
-        releaseUploadGate()
-        synchronized(outboxLock) {
-            outbox.clear()
-            inFlightMutableFrames.clear()
-        }
         // Wipe ephemeral Layer-2 room content key & transport keys from RAM immediately on chat close.
         WatchPartyChatCrypto.zeroize(roomKey)
         WatchPartyChatCrypto.zeroize(sessionKey)
@@ -1169,6 +839,5 @@ class WatchPartyChatClient(
 
     companion object {
         const val UNDECRYPTABLE_MARKER = "[Unable to decrypt — room key mismatch or tampered AAD]"
-        const val MAX_OUTBOX_SIZE = 128
     }
 }
