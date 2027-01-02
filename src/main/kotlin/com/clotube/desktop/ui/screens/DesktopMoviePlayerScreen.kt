@@ -83,6 +83,8 @@ import com.clotube.desktop.ui.components.DesktopPauseOverlay
 import com.clotube.desktop.ui.components.HoverRevealVolumeControl
 import com.clotube.desktop.ui.components.LiveVideoAmbientProducer
 import com.clotube.desktop.ui.components.PacedBufferingSpinner
+import com.clotube.desktop.ui.components.PlayPauseBezelOverlay
+import com.clotube.desktop.ui.components.PlayPauseFeedbackAction
 import com.clotube.desktop.ui.components.PlayerSettingsMenuOverlay
 import com.clotube.desktop.ui.components.PlayerSettingsPage
 import com.clotube.desktop.ui.components.SettingsGearButton
@@ -1446,6 +1448,8 @@ fun DesktopMoviePlayerScreen(
     var showRemainingTime by remember { mutableStateOf(false) }
     var seekFeedbackDirection by remember { mutableStateOf<SeekFeedbackDirection?>(null) }
     var seekFeedbackTrigger by remember { mutableIntStateOf(0) }
+    var playPauseFeedbackAction by remember(currentPlayingMovie.id) { mutableStateOf<PlayPauseFeedbackAction?>(null) }
+    var playPauseFeedbackTrigger by remember(currentPlayingMovie.id) { mutableIntStateOf(0) }
 
     // Auto-dismiss seek feedback badge after 650ms
     LaunchedEffect(seekFeedbackTrigger) {
@@ -1546,6 +1550,29 @@ fun DesktopMoviePlayerScreen(
         applyPlayerWindowCursor(defaultCursor)
     }
 
+    val handleViewportSingleTap: () -> Unit = {
+        if (showSettingsMenu) {
+            showSettingsMenu = false
+        } else {
+            val p = latestPlayerForSync
+            if (p != null && isVideoFrameReady) {
+                val wasPlaying = p.isPlaying
+                val curPos = p.currentTimeMs
+                val targetPlay = p.togglePlayPauseAndReturnTarget(notifyCallback = false)
+                latestWatchPartySyncController?.sendLocalPlayState(isPlaying = targetPlay, posMs = curPos)
+                controlsVisible = true
+                wakeControlsAndCursor()
+                playPauseFeedbackAction = if (!wasPlaying) PlayPauseFeedbackAction.PLAY else PlayPauseFeedbackAction.PAUSE
+                playPauseFeedbackTrigger++
+            }
+        }
+    }
+    val currentOnSingleTap by rememberUpdatedState(handleViewportSingleTap)
+    val currentTriggerPlayPauseFeedback by rememberUpdatedState { wasPlaying: Boolean ->
+        playPauseFeedbackAction = if (!wasPlaying) PlayPauseFeedbackAction.PLAY else PlayPauseFeedbackAction.PAUSE
+        playPauseFeedbackTrigger++
+    }
+
     DisposableEffect(Unit) {
         var lastX = Int.MIN_VALUE
         var lastY = Int.MIN_VALUE
@@ -1603,8 +1630,8 @@ fun DesktopMoviePlayerScreen(
                         KeyEvent.VK_LEFT -> {
                             val totalMs = p.totalDurationMs
                             if (p.isFirstFrameRendered && totalMs > 0L) {
-                                val newTime = (p.currentTimeMs - seekStepMs).coerceIn(0L, totalMs)
-                                p.seekToTime(newTime)
+                                p.seekRelative(-seekStepMs)
+                                val newTime = p.currentTimeMs.coerceIn(0L, totalMs)
                                 latestWatchPartySyncController?.sendSeek(newTime, isFinal = true)
                                 seekFeedbackDirection = SeekFeedbackDirection.REWIND
                                 seekFeedbackTrigger++
@@ -1614,8 +1641,8 @@ fun DesktopMoviePlayerScreen(
                         KeyEvent.VK_RIGHT -> {
                             val totalMs = p.totalDurationMs
                             if (p.isFirstFrameRendered && totalMs > 0L) {
-                                val newTime = (p.currentTimeMs + seekStepMs).coerceIn(0L, totalMs)
-                                p.seekToTime(newTime)
+                                p.seekRelative(seekStepMs)
+                                val newTime = p.currentTimeMs.coerceIn(0L, totalMs)
                                 latestWatchPartySyncController?.sendSeek(newTime, isFinal = true)
                                 seekFeedbackDirection = SeekFeedbackDirection.FORWARD
                                 seekFeedbackTrigger++
@@ -1623,9 +1650,11 @@ fun DesktopMoviePlayerScreen(
                             true
                         }
                         KeyEvent.VK_SPACE -> {
+                            val wasPlaying = p.isPlaying
                             val curPos = p.currentTimeMs
                             val targetPlay = p.togglePlayPauseAndReturnTarget(notifyCallback = false)
                             latestWatchPartySyncController?.sendLocalPlayState(isPlaying = targetPlay, posMs = curPos)
+                            currentTriggerPlayPauseFeedback(wasPlaying)
                             true
                         }
                         KeyEvent.VK_F -> {
@@ -1754,24 +1783,10 @@ fun DesktopMoviePlayerScreen(
                     modifier = Modifier
                         .fillMaxSize()
                         .onSizeChanged { videoViewportSize = it }
-                        .pointerInput(activePlayer, isVideoFrameReady) {
+                        .pointerInput(currentPlayingMovie.id) {
                             detectTapGestures(
                                 onDoubleTap = { onToggleFullscreen() },
-                                onTap = {
-                                    if (showSettingsMenu) {
-                                        showSettingsMenu = false
-                                    } else {
-                                        val p = latestPlayerForSync
-                                        if (p != null && isVideoFrameReady) {
-                                            val curPos = p.currentTimeMs
-                                            val targetPlay = p.togglePlayPauseAndReturnTarget(notifyCallback = false)
-                                            latestWatchPartySyncController?.sendLocalPlayState(isPlaying = targetPlay, posMs = curPos)
-                                            controlsVisible = true
-                                        } else {
-                                            controlsVisible = !controlsVisible
-                                        }
-                                    }
-                                }
+                                onTap = { currentOnSingleTap() }
                             )
                         },
                     contentScale = ContentScale.Fit,
@@ -1845,6 +1860,13 @@ fun DesktopMoviePlayerScreen(
                         modifier = Modifier
                             .align(Alignment.CenterEnd)
                             .padding(end = 48.dp)
+                    )
+
+                    PlayPauseBezelOverlay(
+                        action = playPauseFeedbackAction,
+                        triggerKey = playPauseFeedbackTrigger,
+                        isCompact = !isFullscreen,
+                        modifier = Modifier.align(Alignment.Center)
                     )
 
                     AnimatedVisibility(
@@ -1971,6 +1993,32 @@ fun DesktopMoviePlayerScreen(
                                             allowZeroOverwrite = true
                                         )
                                         DesktopWatchHistorySync.pushHistoryAsync(force = true)
+                                    }
+                                },
+                                onSeekRelative = { deltaMs ->
+                                    val p = activePlayer
+                                    if (p != null && p.isFirstFrameRendered) {
+                                        val liveDur = p.totalDurationMs
+                                        if (liveDur > 0L && resolvedInitialDurationMs <= 0L) {
+                                            resolvedInitialDurationMs = liveDur
+                                        }
+                                        p.seekRelative(deltaMs)
+                                        val targetMs = if (liveDur > 0L) p.currentTimeMs.coerceIn(0L, liveDur) else p.currentTimeMs.coerceAtLeast(0L)
+                                        resolvedInitialSeekMs = targetMs
+                                        latestWatchPartySyncController?.sendSeek(targetMs, isFinal = true)
+                                        val effDur = if (liveDur > 0L) liveDur else lastKnownDurationMs
+                                        if (!isGuestMode && userEmail.isNotBlank()) {
+                                            DesktopWatchHistoryManager.recordPlaybackProgress(
+                                                email = userEmail,
+                                                fileId = currentPlayingMovie.id,
+                                                title = currentPlayingMovie.title,
+                                                positionMs = targetMs,
+                                                durationMs = effDur,
+                                                isSeries = false,
+                                                allowZeroOverwrite = true
+                                            )
+                                            DesktopWatchHistorySync.pushHistoryAsync(force = true)
+                                        }
                                     }
                                 },
                                 isWatchPartyGuest = isGuestMode,
@@ -2366,22 +2414,10 @@ fun DesktopMoviePlayerScreen(
                                             modifier = Modifier
                                                 .fillMaxSize()
                                                 .onSizeChanged { videoViewportSize = it }
-                                                .pointerInput(activePlayer, isVideoFrameReady) {
+                                                .pointerInput(currentPlayingMovie.id) {
                                                     detectTapGestures(
                                                         onDoubleTap = { onToggleFullscreen() },
-                                                        onTap = {
-                                                            if (showSettingsMenu) {
-                                                                showSettingsMenu = false
-                                                            } else {
-                                                                val p = latestPlayerForSync
-                                                                if (p != null && isVideoFrameReady) {
-                                                                    val curPos = p.currentTimeMs
-                                                                    val targetPlay = p.togglePlayPauseAndReturnTarget(notifyCallback = false)
-                                                                    latestWatchPartySyncController?.sendLocalPlayState(isPlaying = targetPlay, posMs = curPos)
-                                                                    controlsVisible = true
-                                                                }
-                                                            }
-                                                        }
+                                                        onTap = { currentOnSingleTap() }
                                                     )
                                                 },
                                             contentScale = ContentScale.Fit,
@@ -2455,6 +2491,13 @@ fun DesktopMoviePlayerScreen(
                                         modifier = Modifier
                                             .align(Alignment.CenterEnd)
                                             .padding(end = 36.dp)
+                                    )
+
+                                    PlayPauseBezelOverlay(
+                                        action = playPauseFeedbackAction,
+                                        triggerKey = playPauseFeedbackTrigger,
+                                        isCompact = !isFullscreen,
+                                        modifier = Modifier.align(Alignment.Center)
                                     )
 
                                     // Docked Bottom Transport Controls
@@ -2539,6 +2582,32 @@ fun DesktopMoviePlayerScreen(
                                                             allowZeroOverwrite = true
                                                         )
                                                         DesktopWatchHistorySync.pushHistoryAsync(force = true)
+                                                    }
+                                                },
+                                                onSeekRelative = { deltaMs ->
+                                                    val p = activePlayer
+                                                    if (p != null && p.isFirstFrameRendered) {
+                                                        val liveDur = p.totalDurationMs
+                                                        if (liveDur > 0L && resolvedInitialDurationMs <= 0L) {
+                                                            resolvedInitialDurationMs = liveDur
+                                                        }
+                                                        p.seekRelative(deltaMs)
+                                                        val targetMs = if (liveDur > 0L) p.currentTimeMs.coerceIn(0L, liveDur) else p.currentTimeMs.coerceAtLeast(0L)
+                                                        resolvedInitialSeekMs = targetMs
+                                                        latestWatchPartySyncController?.sendSeek(targetMs, isFinal = true)
+                                                        val effDur = if (liveDur > 0L) liveDur else lastKnownDurationMs
+                                                        if (!isGuestMode && userEmail.isNotBlank()) {
+                                                            DesktopWatchHistoryManager.recordPlaybackProgress(
+                                                                email = userEmail,
+                                                                fileId = currentPlayingMovie.id,
+                                                                title = currentPlayingMovie.title,
+                                                                positionMs = targetMs,
+                                                                durationMs = effDur,
+                                                                isSeries = false,
+                                                                allowZeroOverwrite = true
+                                                            )
+                                                            DesktopWatchHistorySync.pushHistoryAsync(force = true)
+                                                        }
                                                     }
                                                 },
                                                 isWatchPartyGuest = isGuestMode,
@@ -4256,6 +4325,7 @@ private fun BottomTransportBar(
     onToggleFullscreen: () -> Unit,
     onEnterPip: (() -> Unit)? = null,
     onSeek: ((Long) -> Unit)? = null,
+    onSeekRelative: ((Long) -> Unit)? = null,
     isWatchPartyGuest: Boolean = false,
     onSyncPlayPause: ((wasPlaying: Boolean, posMs: Long) -> Unit)? = null,
     onResync: (() -> Unit)? = null,
@@ -4291,11 +4361,16 @@ private fun BottomTransportBar(
                 // Rewind Button
                 FluidMovieTransportIconButton(
                     onClick = {
-                        val currentMs = timeMsProvider()
                         val totalMs = durationMsProvider()
                         if (totalMs > 0L) {
-                            val newTime = (currentMs - stepMs).coerceIn(0L, totalMs)
-                            if (onSeek != null) onSeek(newTime) else player?.seekToTime(newTime)
+                            if (onSeekRelative != null) {
+                                onSeekRelative(-stepMs)
+                            } else if (onSeek != null) {
+                                val newTime = (timeMsProvider() - stepMs).coerceIn(0L, totalMs)
+                                onSeek(newTime)
+                            } else {
+                                player?.seekRelative(-stepMs)
+                            }
                         }
                     },
                     icon = when (seekSec) {
@@ -4356,11 +4431,16 @@ private fun BottomTransportBar(
                 // Fast Forward Button
                 FluidMovieTransportIconButton(
                     onClick = {
-                        val currentMs = timeMsProvider()
                         val totalMs = durationMsProvider()
                         if (totalMs > 0L) {
-                            val newTime = (currentMs + stepMs).coerceIn(0L, totalMs)
-                            if (onSeek != null) onSeek(newTime) else player?.seekToTime(newTime)
+                            if (onSeekRelative != null) {
+                                onSeekRelative(stepMs)
+                            } else if (onSeek != null) {
+                                val newTime = (timeMsProvider() + stepMs).coerceIn(0L, totalMs)
+                                onSeek(newTime)
+                            } else {
+                                player?.seekRelative(stepMs)
+                            }
                         }
                     },
                     icon = when (seekSec) {

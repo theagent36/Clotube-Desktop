@@ -55,6 +55,8 @@ import com.clotube.desktop.ui.components.CinemaColorFilter
 import com.clotube.desktop.ui.components.DesktopPauseOverlay
 import com.clotube.desktop.ui.components.HoverRevealVolumeControl
 import com.clotube.desktop.ui.components.PacedLoadingSpinner
+import com.clotube.desktop.ui.components.PlayPauseBezelOverlay
+import com.clotube.desktop.ui.components.PlayPauseFeedbackAction
 import com.clotube.desktop.ui.components.PlayerSettingsMenuOverlay
 import com.clotube.desktop.ui.components.PlayerSettingsPage
 import com.clotube.desktop.ui.components.SettingsGearButton
@@ -170,6 +172,8 @@ fun DesktopSeriesPlayerScreen(
     onEnterPip: (() -> Unit)? = null,
     isPlayerOwnedByPip: (VideoPlayer) -> Boolean = { false },
     introSkipSeconds: Int = 85,
+    isIntroAlreadyPassed: Boolean = false,
+    onIntroPassed: ((Long) -> Unit)? = null,
     accessToken: String = "",
     isGuestWatchParty: Boolean = false,
     watchPartyActive: Boolean = false,
@@ -204,6 +208,8 @@ fun DesktopSeriesPlayerScreen(
         onEnterPip = onEnterPip,
         isPlayerOwnedByPip = isPlayerOwnedByPip,
         introSkipSeconds = introSkipSeconds,
+        isIntroAlreadyPassed = isIntroAlreadyPassed,
+        onIntroPassed = onIntroPassed,
         accessToken = accessToken,
         isGuestWatchParty = isGuestWatchParty,
         watchPartyActive = watchPartyActive,
@@ -241,6 +247,8 @@ fun DesktopSeriesPlayerScreen(
     onEnterPip: (() -> Unit)? = null,
     isPlayerOwnedByPip: (VideoPlayer) -> Boolean = { false },
     introSkipSeconds: Int = 85,
+    isIntroAlreadyPassed: Boolean = false,
+    onIntroPassed: ((Long) -> Unit)? = null,
     accessToken: String = "",
     isGuestWatchParty: Boolean = false,
     modifier: Modifier = Modifier
@@ -276,6 +284,8 @@ fun DesktopSeriesPlayerScreen(
         onEnterPip = onEnterPip,
         isPlayerOwnedByPip = isPlayerOwnedByPip,
         introSkipSeconds = introSkipSeconds,
+        isIntroAlreadyPassed = isIntroAlreadyPassed,
+        onIntroPassed = onIntroPassed,
         accessToken = accessToken,
         modifier = modifier
     )
@@ -308,6 +318,8 @@ fun DesktopSeriesPlayerScreen(
     onEnterPip: (() -> Unit)? = null,
     isPlayerOwnedByPip: (VideoPlayer) -> Boolean = { false },
     introSkipSeconds: Int = 85,
+    isIntroAlreadyPassed: Boolean = false,
+    onIntroPassed: ((Long) -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val streamUrl = remember(fileId, accessToken) {
@@ -339,6 +351,8 @@ fun DesktopSeriesPlayerScreen(
         onEnterPip = onEnterPip,
         isPlayerOwnedByPip = isPlayerOwnedByPip,
         introSkipSeconds = introSkipSeconds,
+        isIntroAlreadyPassed = isIntroAlreadyPassed,
+        onIntroPassed = onIntroPassed,
         accessToken = accessToken,
         modifier = modifier
     )
@@ -370,6 +384,8 @@ private fun DesktopSeriesPlayerContent(
     onEnterPip: (() -> Unit)? = null,
     isPlayerOwnedByPip: (VideoPlayer) -> Boolean = { false },
     introSkipSeconds: Int = 85,
+    isIntroAlreadyPassed: Boolean = false,
+    onIntroPassed: ((Long) -> Unit)? = null,
     accessToken: String = "",
     isGuestWatchParty: Boolean = false,
     watchPartyActive: Boolean = false,
@@ -474,11 +490,14 @@ private fun DesktopSeriesPlayerContent(
     var showRemainingTime by remember { mutableStateOf(false) }
     var scrubFraction by remember(currentEpisode.id) { mutableFloatStateOf(0f) }
     var playNextDismissed by remember(currentEpisode.id) { mutableStateOf(false) }
-    var introDismissed by remember(seasonNumber, episodeNumber) { mutableStateOf(false) }
+    var introDismissed by remember(currentEpisode.id) { mutableStateOf(false) }
+    var reportedIntroPassed by remember(currentEpisode.id, introSkipSeconds) { mutableStateOf(false) }
     var optimisticSeekMs by remember(currentEpisode.id) { mutableLongStateOf(-1L) }
     var showSettingsMenu by remember(currentEpisode.id) { mutableStateOf(false) }
     var settingsMenuPage by remember(currentEpisode.id) { mutableStateOf(PlayerSettingsPage.ROOT) }
     var videoViewportSize by remember { mutableStateOf(IntSize.Zero) }
+    var playPauseFeedbackAction by remember(currentEpisode.id) { mutableStateOf<PlayPauseFeedbackAction?>(null) }
+    var playPauseFeedbackTrigger by remember(currentEpisode.id) { mutableIntStateOf(0) }
 
     val isPlayerSynced = player == null || player.boundMediaId.isEmpty() || player.boundMediaId == currentEpisode.id
     val isVideoFrameReady = isDriveTimestampLoaded &&
@@ -598,21 +617,25 @@ private fun DesktopSeriesPlayerContent(
         player,
         isPlayerSynced,
         isVideoFrameReady,
+        isDriveTimestampLoaded,
         introSkipSeconds,
         skipMs,
         introWindowEndMs,
-        introDismissed
+        introDismissed,
+        isIntroAlreadyPassed
     ) {
         derivedStateOf {
             if (player == null) return@derivedStateOf false
             val totalDur = effectiveTotalDurationMs()
             val currentPosMs = effectiveCurrentTimeMs().coerceAtLeast(0L)
             introSkipSeconds > 0 &&
+                !isIntroAlreadyPassed &&
                 !introDismissed &&
+                isDriveTimestampLoaded &&
                 isVideoFrameReady &&
                 isPlayerSynced &&
                 (totalDur <= 0L || totalDur > 40_000L) &&
-                currentPosMs in 0L..introWindowEndMs
+                currentPosMs in 3_000L..introWindowEndMs
         }
     }
 
@@ -677,6 +700,27 @@ private fun DesktopSeriesPlayerContent(
             controlsVisible = true
         }
         applyPlayerWindowCursor(defaultCursor)
+    }
+
+    val handleViewportSingleTap: () -> Unit = {
+        if (showSettingsMenu) {
+            showSettingsMenu = false
+        } else {
+            val p = player
+            if (p != null && isVideoFrameReady) {
+                val wasPlaying = p.isPlaying
+                p.togglePlayPause()
+                controlsVisible = true
+                wakeControlsAndCursor()
+                playPauseFeedbackAction = if (!wasPlaying) PlayPauseFeedbackAction.PLAY else PlayPauseFeedbackAction.PAUSE
+                playPauseFeedbackTrigger++
+            }
+        }
+    }
+    val currentOnSingleTap by rememberUpdatedState(handleViewportSingleTap)
+    val currentTriggerPlayPauseFeedback by rememberUpdatedState { wasPlaying: Boolean ->
+        playPauseFeedbackAction = if (!wasPlaying) PlayPauseFeedbackAction.PLAY else PlayPauseFeedbackAction.PAUSE
+        playPauseFeedbackTrigger++
     }
 
     DisposableEffect(Unit) {
@@ -790,7 +834,32 @@ private fun DesktopSeriesPlayerContent(
     }
 
     val latestOnProgressUpdate by rememberUpdatedState(onProgressUpdate)
+    val latestOnIntroPassed by rememberUpdatedState(onIntroPassed)
     val latestOnWatchPartySeek by rememberUpdatedState(onWatchPartySeek)
+
+    LaunchedEffect(
+        player,
+        currentEpisode.id,
+        introSkipSeconds,
+        skipMs,
+        isDriveTimestampLoaded,
+        isPlayerSynced,
+        reportedIntroPassed
+    ) {
+        val p = player ?: return@LaunchedEffect
+        if (!isDriveTimestampLoaded || !isPlayerSynced || introSkipSeconds <= 0 || reportedIntroPassed) {
+            return@LaunchedEffect
+        }
+        snapshotFlow { effectiveCurrentTimeMs().coerceAtLeast(0L) }
+            .collect { currentPosMs ->
+                if (!reportedIntroPassed && isDriveTimestampLoaded && isPlayerSynced &&
+                    introSkipSeconds > 0 && currentPosMs > skipMs
+                ) {
+                    reportedIntroPassed = true
+                    latestOnIntroPassed?.invoke(currentPosMs)
+                }
+            }
+    }
 
     DisposableEffect(player, areControlsReady, isFullscreen, showSettingsMenu, hasNextEpisode, hasPreviousEpisode, seekStepMs) {
         val dispatcher = KeyEventDispatcher { e ->
@@ -817,8 +886,8 @@ private fun DesktopSeriesPlayerContent(
                         KeyEvent.VK_LEFT -> {
                             val totalMs = effectiveTotalDurationMs()
                             if (p != null && p.isFirstFrameRendered && totalMs > 0L) {
-                                val newTime = (p.currentTimeMs - seekStepMs).coerceIn(0L, totalMs)
-                                p.seekToTime(newTime, isUserScrub = true)
+                                p.seekRelative(-seekStepMs)
+                                val newTime = p.currentTimeMs.coerceIn(0L, totalMs)
                                 optimisticSeekMs = newTime
                                 latestOnWatchPartySeek?.invoke(newTime)
                                 seekFeedbackDirection = SeriesSeekFeedbackDirection.REWIND
@@ -830,8 +899,8 @@ private fun DesktopSeriesPlayerContent(
                         KeyEvent.VK_RIGHT -> {
                             val totalMs = effectiveTotalDurationMs()
                             if (p != null && p.isFirstFrameRendered && totalMs > 0L) {
-                                val newTime = (p.currentTimeMs + seekStepMs).coerceIn(0L, totalMs)
-                                p.seekToTime(newTime, isUserScrub = true)
+                                p.seekRelative(seekStepMs)
+                                val newTime = p.currentTimeMs.coerceIn(0L, totalMs)
                                 optimisticSeekMs = newTime
                                 latestOnWatchPartySeek?.invoke(newTime)
                                 seekFeedbackDirection = SeriesSeekFeedbackDirection.FORWARD
@@ -841,7 +910,11 @@ private fun DesktopSeriesPlayerContent(
                             true
                         }
                         KeyEvent.VK_SPACE -> {
-                            p?.togglePlayPause()
+                            if (p != null) {
+                                val wasPlaying = p.isPlaying
+                                p.togglePlayPause()
+                                currentTriggerPlayPauseFeedback(wasPlaying)
+                            }
                             true
                         }
                         KeyEvent.VK_N -> {
@@ -951,22 +1024,10 @@ private fun DesktopSeriesPlayerContent(
             modifier = Modifier
                 .fillMaxSize()
                 .onSizeChanged { videoViewportSize = it }
-                .pointerInput(player, isVideoFrameReady) {
+                .pointerInput(currentEpisode.id) {
                     detectTapGestures(
                         onDoubleTap = { onToggleFullscreen() },
-                        onTap = {
-                            if (showSettingsMenu) {
-                                showSettingsMenu = false
-                            } else {
-                                val p = player
-                                if (p != null && isVideoFrameReady) {
-                                    p.togglePlayPause()
-                                    controlsVisible = true
-                                } else {
-                                    controlsVisible = !controlsVisible
-                                }
-                            }
-                        }
+                        onTap = { currentOnSingleTap() }
                     )
                 },
             contentScale = ContentScale.Fit,
@@ -1038,6 +1099,13 @@ private fun DesktopSeriesPlayerContent(
             visible = seekFeedbackDirection == SeriesSeekFeedbackDirection.FORWARD,
             trigger = seekFeedbackTrigger,
             modifier = Modifier.align(Alignment.CenterEnd).padding(end = 54.dp)
+        )
+
+        PlayPauseBezelOverlay(
+            action = playPauseFeedbackAction,
+            triggerKey = playPauseFeedbackTrigger,
+            isCompact = !isFullscreen,
+            modifier = Modifier.align(Alignment.Center)
         )
 
         // ========================================================
@@ -1163,6 +1231,19 @@ private fun DesktopSeriesPlayerContent(
                                 }
                             }
                         },
+                        onSeekRelative = { deltaMs ->
+                            if (isPlayerSynced) {
+                                val p = player
+                                val totalDur = effectiveTotalDurationMs()
+                                if (p != null && p.isFirstFrameRendered && totalDur > 0L) {
+                                    p.seekRelative(deltaMs)
+                                    val targetMs = p.currentTimeMs.coerceIn(0L, totalDur)
+                                    optimisticSeekMs = targetMs
+                                    onWatchPartySeek?.invoke(targetMs)
+                                    onProgressUpdate?.invoke(targetMs)
+                                }
+                            }
+                        },
                         isFullscreen = isFullscreen,
                         isSettingsMenuOpen = showSettingsMenu,
                         onPreviousEpisode = onPreviousEpisode,
@@ -1232,16 +1313,27 @@ private fun DesktopSeriesPlayerContent(
                         val currentPosMs = effectiveCurrentTimeMs().coerceAtLeast(0L)
                         if (p != null && isPlayerSynced) {
                             val targetMs = if (totalDurationMs > 1000L) {
-                                (currentPosMs + skipMs).coerceAtMost(totalDurationMs - 1000L)
+                                (currentPosMs + skipMs).coerceAtMost((totalDurationMs - 1000L).coerceAtLeast(currentPosMs))
                             } else {
                                 currentPosMs + skipMs
                             }
+                            introDismissed = true
                             optimisticSeekMs = targetMs
                             p.seekToTime(targetMs, isUserScrub = true)
                             onWatchPartySeek?.invoke(targetMs)
                             onProgressUpdate?.invoke(targetMs)
+                            if (targetMs > skipMs || (totalDurationMs in 1L..skipMs)) {
+                                reportedIntroPassed = true
+                                val reportedPosMs = if (totalDurationMs in 1L..skipMs) {
+                                    maxOf(targetMs, skipMs + 1L)
+                                } else {
+                                    targetMs
+                                }
+                                onIntroPassed?.invoke(reportedPosMs)
+                            }
+                        } else {
+                            introDismissed = true
                         }
-                        introDismissed = true
                     }
                     .pointerHoverIcon(PointerIcon.Hand)
             ) {
@@ -2211,6 +2303,7 @@ private fun SeriesBottomTransportBar(
     onToggleRemainingTime: () -> Unit,
     onScrubbingStateChange: (Boolean) -> Unit,
     onSeek: (Long) -> Unit,
+    onSeekRelative: ((Long) -> Unit)? = null,
     isFullscreen: Boolean,
     isSettingsMenuOpen: Boolean,
     onPreviousEpisode: (() -> Unit)?,
@@ -2262,11 +2355,15 @@ private fun SeriesBottomTransportBar(
 
                 FluidTransportIconButton(
                     onClick = {
-                        val currentMs = timeMsProvider()
                         val totalMs = durationMsProvider()
                         if (totalMs > 0L) {
-                            val newTime = (currentMs - stepMs).coerceIn(0L, totalMs)
-                            onSeek(newTime)
+                            if (onSeekRelative != null) {
+                                onSeekRelative(-stepMs)
+                            } else {
+                                val currentMs = timeMsProvider()
+                                val newTime = (currentMs - stepMs).coerceIn(0L, totalMs)
+                                onSeek(newTime)
+                            }
                         }
                     },
                     icon = when (seekSec) {
@@ -2321,11 +2418,15 @@ private fun SeriesBottomTransportBar(
 
                 FluidTransportIconButton(
                     onClick = {
-                        val currentMs = timeMsProvider()
                         val totalMs = durationMsProvider()
                         if (totalMs > 0L) {
-                            val newTime = (currentMs + stepMs).coerceIn(0L, totalMs)
-                            onSeek(newTime)
+                            if (onSeekRelative != null) {
+                                onSeekRelative(stepMs)
+                            } else {
+                                val currentMs = timeMsProvider()
+                                val newTime = (currentMs + stepMs).coerceIn(0L, totalMs)
+                                onSeek(newTime)
+                            }
                         }
                     },
                     icon = when (seekSec) {

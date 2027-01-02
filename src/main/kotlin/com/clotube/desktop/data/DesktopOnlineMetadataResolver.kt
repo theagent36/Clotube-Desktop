@@ -3268,13 +3268,15 @@ object DesktopOnlineMetadataResolver {
         seriesTitle: String,
         seasonNumber: Int,
         episodeNumber: Int,
-        rawFileName: String
+        rawFileName: String,
+        forceRefresh: Boolean = false
     ): EpisodeMetadata = resolveEpisode(
         seriesName = seriesTitle,
         tvMazeSeriesId = -1L,
         seasonNumber = seasonNumber,
         episodeNumber = episodeNumber,
-        rawFileName = rawFileName
+        rawFileName = rawFileName,
+        forceRefresh = forceRefresh
     )
 
     suspend fun resolveEpisode(
@@ -3284,20 +3286,25 @@ object DesktopOnlineMetadataResolver {
         episodeNumber: Int,
         rawFileName: String,
         seriesTitle: String = seriesName,
-        tvMazeId: Long = tvMazeSeriesId
+        tvMazeId: Long = tvMazeSeriesId,
+        forceRefresh: Boolean = false
     ): EpisodeMetadata = withContext(Dispatchers.IO) {
         val effectiveTitle = seriesName.ifBlank { seriesTitle }
         val effectiveShowId = if (tvMazeSeriesId > 0L) tvMazeSeriesId else if (tvMazeId > 0L) tvMazeId else resolveSeries(effectiveTitle).tvMazeId
         val cacheKey = "$effectiveShowId:S${seasonNumber}E${episodeNumber}"
-        episodeCache[cacheKey]?.let { return@withContext it }
+        if (!forceRefresh) {
+            episodeCache[cacheKey]?.let { return@withContext it }
+        }
 
         var tvMazeMeta: EpisodeMetadata? = null
 
         if (effectiveShowId > 0L) {
             var episodesMap = showEpisodesCache[effectiveShowId]
-            if (episodesMap == null) {
+            if (episodesMap == null || (forceRefresh && episodesMap.isEmpty())) {
                 episodesMap = fetchAllEpisodesForShow(effectiveShowId)
-                showEpisodesCache[effectiveShowId] = episodesMap
+                if (episodesMap.isNotEmpty() || !forceRefresh) {
+                    showEpisodesCache[effectiveShowId] = episodesMap
+                }
             }
             tvMazeMeta = episodesMap[Pair(seasonNumber, episodeNumber)]
 
@@ -3357,7 +3364,7 @@ object DesktopOnlineMetadataResolver {
         // ====================================================================
         // SECONDARY FALLBACK: Resolve Episode Still from TMDB
         // ====================================================================
-        val tmdbStill = fetchTmdbEpisodeStill(effectiveTitle, seasonNumber, episodeNumber)
+        val tmdbStill = fetchTmdbEpisodeStill(effectiveTitle, seasonNumber, episodeNumber, forceRefresh = forceRefresh)
         if (tmdbStill.isNotBlank()) {
             val resolved = (tvMazeMeta ?: EpisodeMetadata(
                 officialTitle = cleanEpisodeTitleFromFileName(rawFileName, seasonNumber, episodeNumber),
@@ -3389,22 +3396,41 @@ object DesktopOnlineMetadataResolver {
     fun fetchTmdbEpisodeStill(
         seriesName: String,
         seasonNumber: Int,
-        episodeNumber: Int
+        episodeNumber: Int,
+        forceRefresh: Boolean = false
     ): String {
         try {
             val cleanTitle = cleanSeriesTitle(seriesName)
-            val showId = tmdbShowIdCache.computeIfAbsent(cleanTitle.lowercase()) {
-                val fetched = fetchTmdbShowId(cleanTitle)
-                if (fetched > 0L) persistTmdbCacheAsync()
-                fetched
+            val showId = if (forceRefresh && (tmdbShowIdCache[cleanTitle.lowercase()] ?: 0L) <= 0L) {
+                fetchTmdbShowId(cleanTitle).also { fetched ->
+                    if (fetched > 0L) {
+                        tmdbShowIdCache[cleanTitle.lowercase()] = fetched
+                        persistTmdbCacheAsync()
+                    }
+                }
+            } else {
+                tmdbShowIdCache.computeIfAbsent(cleanTitle.lowercase()) {
+                    val fetched = fetchTmdbShowId(cleanTitle)
+                    if (fetched > 0L) persistTmdbCacheAsync()
+                    fetched
+                }
             }
             if (showId <= 0L) return ""
 
             val seasonKey = Pair(showId, seasonNumber)
-            val seasonStills = tmdbSeasonStillsCache.computeIfAbsent(seasonKey) {
-                val fetched = fetchTmdbSeasonStills(showId, seasonNumber)
-                if (fetched.isNotEmpty()) persistTmdbCacheAsync()
-                fetched
+            val seasonStills = if (forceRefresh && tmdbSeasonStillsCache[seasonKey].isNullOrEmpty()) {
+                fetchTmdbSeasonStills(showId, seasonNumber).also { fetched ->
+                    if (fetched.isNotEmpty()) {
+                        tmdbSeasonStillsCache[seasonKey] = fetched
+                        persistTmdbCacheAsync()
+                    }
+                }
+            } else {
+                tmdbSeasonStillsCache.computeIfAbsent(seasonKey) {
+                    val fetched = fetchTmdbSeasonStills(showId, seasonNumber)
+                    if (fetched.isNotEmpty()) persistTmdbCacheAsync()
+                    fetched
+                }
             }
 
             return seasonStills[episodeNumber] ?: ""

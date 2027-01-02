@@ -1,16 +1,22 @@
 package com.clotube.desktop.ui.screens
 
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.SizeTransform
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.*
+import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.TooltipArea
+import androidx.compose.foundation.TooltipPlacement
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -79,6 +85,7 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.DpOffset
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
@@ -91,6 +98,7 @@ import com.clotube.desktop.chat.WatchPartyChatManager
 import com.clotube.desktop.data.DesktopAppSettings
 import com.clotube.desktop.data.DesktopDriveScanner
 import com.clotube.desktop.data.DesktopSeriesCache
+import com.clotube.desktop.network.DesktopNetworkMonitor
 import com.clotube.desktop.data.DesktopSeriesSettingsManager
 import com.clotube.desktop.data.DesktopWatchHistoryManager
 import com.clotube.desktop.data.DesktopWatchHistorySync
@@ -134,6 +142,7 @@ import java.awt.KeyEventDispatcher
 import java.awt.KeyboardFocusManager
 import java.awt.event.KeyEvent
 import kotlin.math.roundToInt
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
@@ -148,6 +157,7 @@ private class SeriesReuseRef(
     var episodeId: String?
 )
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun DesktopSeriesDetailScreen(
     seriesItem: DesktopMediaItem,
@@ -254,6 +264,85 @@ fun DesktopSeriesDetailScreen(
 
     var seasonDropdownExpanded by remember { mutableStateOf(false) }
 
+    var isRescanning by remember(seriesItem.id) { mutableStateOf(false) }
+    var rescanStatusText by remember(seriesItem.id) { mutableStateOf<String?>(null) }
+    var rescanStatusIsError by remember(seriesItem.id) { mutableStateOf(false) }
+    val latestSeriesId by rememberUpdatedState(seriesItem.id)
+
+    LaunchedEffect(rescanStatusText, isRescanning) {
+        val snapshot = rescanStatusText ?: return@LaunchedEffect
+        if (isRescanning) return@LaunchedEffect
+        delay(3000L)
+        if (rescanStatusText == snapshot && !isRescanning) {
+            rescanStatusText = null
+        }
+    }
+
+    fun triggerSeriesRescan() {
+        if (isRescanning || isGuestMode) return
+        if (!DesktopNetworkMonitor.isOnline.value) {
+            rescanStatusIsError = true
+            rescanStatusText = "Offline — showing cached episodes"
+            return
+        }
+        isRescanning = true
+        rescanStatusIsError = false
+        rescanStatusText = "Rescanning Drive..."
+        val targetSeriesId = seriesItem.id
+        val targetSeriesTitle = seriesItem.title
+        val previousEpisodes = seriesDetails?.seasons?.flatMap { it.episodes }.orEmpty()
+
+        coroutineScope.launch {
+            val fresh = withContext(Dispatchers.IO) {
+                try {
+                    val freshToken = DesktopAuthManager.getCredential(userEmail.ifBlank { null })?.accessToken?.takeIf { it.isNotBlank() }
+                        ?: DesktopAuthManager.getCredential()?.accessToken?.takeIf { it.isNotBlank() }
+                        ?: accessToken
+                    val scanner = DesktopDriveScanner(freshToken)
+                    scanner.loadSeriesDetails(targetSeriesId, targetSeriesTitle, forceRefresh = true)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    System.err.println("[DesktopSeriesDetailScreen] Manual rescan failed for $targetSeriesTitle: ${e.message}")
+                    null
+                }
+            }
+
+            if (latestSeriesId != targetSeriesId) return@launch
+
+            if (fresh != null && fresh.seasons.any { it.episodes.isNotEmpty() }) {
+                DesktopSeriesCache.save(userEmail, fresh)
+                registerSeriesOfficialArtwork(fresh)
+
+                val prevIds = previousEpisodes.map { it.id }.toSet()
+                val freshEpisodes = fresh.seasons.flatMap { it.episodes }
+                val addedCount = freshEpisodes.count { it.id !in prevIds }
+                val removedCount = prevIds.count { id -> freshEpisodes.none { it.id == id } }
+
+                seriesDetails = fresh
+                val currentActiveId = activeEpisode?.id
+                if (currentActiveId == null || freshEpisodes.none { it.id == currentActiveId }) {
+                    activeEpisode = freshEpisodes.firstOrNull()
+                }
+                if (fresh.seasons.none { it.seasonNumber == selectedSeasonNumber }) {
+                    selectedSeasonNumber = fresh.seasons.firstOrNull()?.seasonNumber ?: 1
+                }
+
+                rescanStatusIsError = false
+                rescanStatusText = when {
+                    addedCount > 0 && removedCount > 0 -> "Updated • +$addedCount / -$removedCount"
+                    addedCount > 0 -> "Updated • +$addedCount added"
+                    removedCount > 0 -> "Updated • -$removedCount removed"
+                    else -> "Up to date • ${freshEpisodes.size} episodes"
+                }
+            } else {
+                rescanStatusIsError = true
+                rescanStatusText = "Rescan failed — try again"
+            }
+            isRescanning = false
+        }
+    }
+
     val historyRev = DesktopWatchHistoryManager.historyRevision.intValue
     var watchedEpisodeIds by remember(userEmail, historyRev, isGuestMode) {
         mutableStateOf(if (isGuestMode) emptySet() else DesktopWatchHistoryManager.getWatchedEpisodeIds(userEmail))
@@ -287,8 +376,10 @@ fun DesktopSeriesDetailScreen(
                 try {
                     val scanner = DesktopDriveScanner(accessToken)
                     val result = scanner.loadSeriesDetails(seriesItem.id, seriesItem.title)
-                    DesktopSeriesCache.save(userEmail, result)
-                    registerSeriesOfficialArtwork(result)
+                    if (result.seasons.any { it.episodes.isNotEmpty() }) {
+                        DesktopSeriesCache.save(userEmail, result)
+                        registerSeriesOfficialArtwork(result)
+                    }
                     result
                 } catch (e: Exception) {
                     System.err.println("[DesktopSeriesDetailScreen] Failed to scan series: ${e.message}")
@@ -363,28 +454,50 @@ fun DesktopSeriesDetailScreen(
                 }
             }
             // Background quiet revalidation: Only update state if Drive data actually changed
-            withContext(Dispatchers.IO) {
-                try {
-                    val scanner = DesktopDriveScanner(accessToken)
-                    val fresh = scanner.loadSeriesDetails(seriesItem.id, seriesItem.title)
-                    if (fresh.seasons.isNotEmpty()) {
-                        DesktopSeriesCache.save(userEmail, fresh)
-                        registerSeriesOfficialArtwork(fresh)
+            if (DesktopNetworkMonitor.isOnline.value) {
+                val targetSeriesId = seriesItem.id
+                withContext(Dispatchers.IO) {
+                    try {
+                        val freshToken = DesktopAuthManager.getCredential(userEmail.ifBlank { null })?.accessToken?.takeIf { it.isNotBlank() }
+                            ?: DesktopAuthManager.getCredential()?.accessToken?.takeIf { it.isNotBlank() }
+                            ?: accessToken
+                        val scanner = DesktopDriveScanner(freshToken)
+                        val fresh = scanner.loadSeriesDetails(targetSeriesId, seriesItem.title, forceRefresh = true)
+                        if (fresh.seasons.any { it.episodes.isNotEmpty() }) {
+                            val currentSeries = seriesDetails
+                            val currentEpisodes = currentSeries?.seasons?.flatMap { it.episodes }.orEmpty()
+                            val freshEpisodes = fresh.seasons.flatMap { it.episodes }
+                            val currentIds = currentEpisodes.map { it.id }
+                            val freshIds = freshEpisodes.map { it.id }
+                            val hasChanges = currentEpisodes.size != freshEpisodes.size ||
+                                currentIds != freshIds ||
+                                currentEpisodes != freshEpisodes ||
+                                currentSeries?.synopsis != fresh.synopsis ||
+                                currentSeries?.posterUrl != fresh.posterUrl
 
-                        val currentCount = seriesDetails?.seasons?.sumOf { it.episodes.size } ?: 0
-                        val freshCount = fresh.seasons.sumOf { it.episodes.size }
-                        val currentIds = seriesDetails?.seasons?.flatMap { it.episodes }?.map { it.id } ?: emptyList()
-                        val freshIds = fresh.seasons.flatMap { it.episodes }.map { it.id }
-
-                        // Only assign on Main thread if there is an actual difference to avoid wiping scroll state
-                        if (currentCount != freshCount || currentIds != freshIds) {
-                            withContext(Dispatchers.Main) {
-                                seriesDetails = fresh
+                            // Only persist and assign on Main thread if there is an actual difference
+                            if (hasChanges) {
+                                DesktopSeriesCache.save(userEmail, fresh)
+                                registerSeriesOfficialArtwork(fresh)
+                                withContext(Dispatchers.Main) {
+                                    if (latestSeriesId == targetSeriesId) {
+                                        seriesDetails = fresh
+                                        val currentActiveId = activeEpisode?.id
+                                        if (currentActiveId == null || freshEpisodes.none { it.id == currentActiveId }) {
+                                            activeEpisode = freshEpisodes.firstOrNull()
+                                        }
+                                        if (fresh.seasons.none { it.seasonNumber == selectedSeasonNumber }) {
+                                            selectedSeasonNumber = fresh.seasons.firstOrNull()?.seasonNumber ?: 1
+                                        }
+                                    }
+                                }
                             }
                         }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        System.err.println("[DesktopSeriesDetailScreen] Background refresh error: ${e.message}")
                     }
-                } catch (e: Exception) {
-                    System.err.println("[DesktopSeriesDetailScreen] Background refresh error: ${e.message}")
                 }
             }
         }
@@ -1116,6 +1229,16 @@ fun DesktopSeriesDetailScreen(
 
         val pos = activePlayer.currentTimeMs
         val dur = activePlayer.totalDurationMs.takeIf { it > 0L } ?: ep.durationMs
+        if (pos > 0L) {
+            val epIntroSkipSeconds = DesktopSeriesSettingsManager.getIntroSkipSeconds(userEmail, seriesItem.id)
+            DesktopSeriesSettingsManager.recordEpisodePosition(
+                email = userEmail,
+                episodeId = ep.id,
+                positionMs = pos,
+                introSkipSeconds = epIntroSkipSeconds,
+                forcePersist = (epIntroSkipSeconds > 0 && pos > epIntroSkipSeconds * 1000L)
+            )
+        }
         if (pos < 1500L && !allowZeroOverwrite) return
 
         DesktopWatchHistoryManager.recordPlaybackProgress(
@@ -1308,6 +1431,61 @@ fun DesktopSeriesDetailScreen(
     val introSkipSeconds = remember(userEmail, series.id, settingsRevision) {
         DesktopSeriesSettingsManager.getIntroSkipSeconds(userEmail, series.id)
     }
+    val introAlreadyPassed = remember(
+        userEmail,
+        activeEpisode?.id,
+        introSkipSeconds,
+        resolvedInitialSeekMs,
+        historyRev,
+        settingsRevision
+    ) {
+        val ep = activeEpisode ?: return@remember false
+        val rawHistoryPos = DesktopWatchHistoryManager.getRawSavedPositionMs(userEmail, ep.id)
+        val bestHistoryPos = maxOf(resolvedInitialSeekMs, rawHistoryPos)
+        DesktopSeriesSettingsManager.hasPassedIntro(
+            email = userEmail,
+            episodeId = ep.id,
+            introSkipSeconds = introSkipSeconds,
+            historySavedPosMs = bestHistoryPos
+        )
+    }
+    val handleIntroPassed: (Long) -> Unit = { posMs ->
+        if (!isGuestMode) {
+            val ep = activeEpisode
+            if (ep != null) {
+                DesktopSeriesSettingsManager.recordEpisodePosition(
+                    email = userEmail,
+                    episodeId = ep.id,
+                    positionMs = posMs,
+                    introSkipSeconds = introSkipSeconds,
+                    forcePersist = true
+                )
+                if (posMs > 0L) {
+                    val p = player
+                    if (isDriveTimestampLoaded && p != null && p.isTargetFrameReady &&
+                        (p.boundMediaId.isEmpty() || p.boundMediaId == ep.id)
+                    ) {
+                        val effDur = p.totalDurationMs.takeIf { it > 0L } ?: ep.durationMs
+                        val historyPosMs = if (effDur > 0L) posMs.coerceAtMost(effDur) else posMs
+                        DesktopWatchHistoryManager.recordPlaybackProgress(
+                            email = userEmail,
+                            fileId = ep.id,
+                            title = ep.title,
+                            positionMs = historyPosMs,
+                            durationMs = effDur,
+                            isSeries = true,
+                            seriesId = series.id,
+                            seasonNumber = ep.seasonNumber,
+                            episodeNumber = ep.episodeNumber,
+                            allowZeroOverwrite = true
+                        )
+                        val isCompleted = effDur > 0L && historyPosMs >= (effDur * 0.90f)
+                        DesktopWatchHistorySync.pushHistoryAsync(force = isCompleted)
+                    }
+                }
+            }
+        }
+    }
 
     // Fullscreen Cinema Overlay
     if (isFullscreen && !pendingNextEpisodePrompt && !isPlaybackDeferred) {
@@ -1371,6 +1549,8 @@ fun DesktopSeriesDetailScreen(
             } else null,
             isPlayerOwnedByPip = { candidate -> handedOffToPip || latestIsPlayerOwnedByPip(candidate) },
             introSkipSeconds = introSkipSeconds,
+            isIntroAlreadyPassed = introAlreadyPassed,
+            onIntroPassed = handleIntroPassed,
             accessToken = if (isGuestMode) "" else accessToken,
             isGuestWatchParty = isGuestMode,
             watchPartyActive = isWatchPartyHostActive,
@@ -2040,6 +2220,8 @@ fun DesktopSeriesDetailScreen(
                                 } else null,
                                 isPlayerOwnedByPip = { candidate -> handedOffToPip || latestIsPlayerOwnedByPip(candidate) },
                                 introSkipSeconds = introSkipSeconds,
+                                isIntroAlreadyPassed = introAlreadyPassed,
+                                onIntroPassed = handleIntroPassed,
                                 accessToken = if (isGuestMode) "" else accessToken,
                                 isGuestWatchParty = isGuestMode,
                                 watchPartyActive = isWatchPartyHostActive,
@@ -2299,7 +2481,7 @@ fun DesktopSeriesDetailScreen(
                                 horizontalArrangement = Arrangement.SpaceBetween,
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Column {
+                                Column(modifier = Modifier.weight(1f)) {
                                     Text(
                                         text = "EPISODE LIST",
                                         color = ClotubeStudioTokens.SoftIce,
@@ -2314,93 +2496,211 @@ fun DesktopSeriesDetailScreen(
                                         fontSize = 18.sp,
                                         fontWeight = FontWeight.ExtraBold,
                                         letterSpacing = (-0.2).sp,
-                                        style = ClotubeStudioTokens.TabularNumericStyle
-                                )
-                            }
-
-                            // Liquid Glass Season Selector Pill (anchors the root-layered LiquidGlassMorphContainer)
-                            val seasonPillInteraction = remember { MutableInteractionSource() }
-                            val isSeasonPillHovered by seasonPillInteraction.collectIsHoveredAsState()
-                            val isSeasonPillPressed by seasonPillInteraction.collectIsPressedAsState()
-                            val seasonPillScale by animateFloatAsState(
-                                targetValue = if (isSeasonPillPressed) 0.94f else 1f,
-                                animationSpec = FluidMotionKit.TactilePress,
-                                label = "season_pill_scale"
-                            )
-                            val seasonChevronRotation by animateFloatAsState(
-                                targetValue = if (seasonDropdownExpanded) 180f else 0f,
-                                animationSpec = FluidMotionKit.SilkSpring,
-                                label = "season_pill_chevron"
-                            )
-                            val seasonPillFill by animateColorAsState(
-                                targetValue = when {
-                                    seasonDropdownExpanded -> Color(0x335B9BF8)
-                                    isSeasonPillHovered -> Color(0x21FFFFFF)
-                                    else -> Color(0x14FFFFFF)
-                                },
-                                animationSpec = tween(durationMillis = 180, easing = FluidMotionKit.CinemaDecel),
-                                label = "season_pill_fill"
-                            )
-                            val seasonPillBorder by animateColorAsState(
-                                targetValue = when {
-                                    seasonDropdownExpanded -> Color(0x7093C5FD)
-                                    isSeasonPillHovered -> Color(0x38FFFFFF)
-                                    else -> Color(0x24FFFFFF)
-                                },
-                                animationSpec = tween(durationMillis = 180, easing = FluidMotionKit.CinemaDecel),
-                                label = "season_pill_border"
-                            )
-
-                            Box(
-                                modifier = Modifier
-                                    .onGloballyPositioned { coords ->
-                                        seasonPillBounds = coords.boundsInRoot()
-                                    }
-                                    .graphicsLayer {
-                                        scaleX = seasonPillScale
-                                        scaleY = seasonPillScale
-                                    }
-                                    .clip(RoundedCornerShape(999.dp))
-                                    .background(seasonPillFill)
-                                    .border(1.dp, seasonPillBorder, RoundedCornerShape(999.dp))
-                                    .clickable(
-                                        interactionSource = seasonPillInteraction,
-                                        indication = null
-                                    ) {
-                                        seasonPillBounceTrigger++
-                                        introSkipMenuExpanded = false
-                                        statusDropdownExpanded = false
-                                        seasonDropdownExpanded = !seasonDropdownExpanded
-                                    }
-                                    .pointerHoverIcon(PointerIcon.Hand)
-                                    .padding(horizontal = 12.dp, vertical = 7.dp)
-                            ) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(5.dp)
-                                ) {
-                                    Text(
-                                        text = currentSeason.title,
-                                        color = if (seasonDropdownExpanded) Color.White else Color(0xFFE2E8F0),
-                                        fontSize = 12.sp,
-                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
                                         style = ClotubeStudioTokens.TabularNumericStyle
                                     )
-                                    Icon(
-                                        imageVector = Icons.Rounded.KeyboardArrowDown,
-                                        contentDescription = "Select Season",
-                                        tint = if (seasonDropdownExpanded) ClotubeStudioTokens.SoftIce else ClotubeStudioTokens.TextSecondary,
-                                        modifier = Modifier
-                                            .size(16.dp)
-                                            .symbolBounce(seasonPillBounceTrigger, peakScale = 1.18f, durationMs = 260)
-                                            .graphicsLayer {
-                                                transformOrigin = TransformOrigin.Center
-                                                rotationZ = seasonChevronRotation
+                                }
+
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    val rescanInteraction = remember { MutableInteractionSource() }
+                                    val isRescanHovered by rescanInteraction.collectIsHoveredAsState()
+                                    val rescanRotation = if (isRescanning) {
+                                        val infiniteTransition = rememberInfiniteTransition(label = "series_rescan_spin")
+                                        val angle by infiniteTransition.animateFloat(
+                                            initialValue = 0f,
+                                            targetValue = 360f,
+                                            animationSpec = infiniteRepeatable(
+                                                animation = tween(durationMillis = 850, easing = LinearEasing),
+                                                repeatMode = RepeatMode.Restart
+                                            ),
+                                            label = "series_rescan_angle"
+                                        )
+                                        angle
+                                    } else {
+                                        0f
+                                    }
+                                    val rescanFill by animateColorAsState(
+                                        targetValue = when {
+                                            isRescanning -> Color(0x265B9BF8)
+                                            isRescanHovered -> Color(0x21FFFFFF)
+                                            else -> Color(0x14FFFFFF)
+                                        },
+                                        animationSpec = tween(durationMillis = 180, easing = FluidMotionKit.CinemaDecel),
+                                        label = "series_rescan_fill"
+                                    )
+                                    val rescanBorder by animateColorAsState(
+                                        targetValue = when {
+                                            isRescanning -> Color(0x705B9BF8)
+                                            isRescanHovered -> Color(0x38FFFFFF)
+                                            else -> Color(0x24FFFFFF)
+                                        },
+                                        animationSpec = tween(durationMillis = 180, easing = FluidMotionKit.CinemaDecel),
+                                        label = "series_rescan_border"
+                                    )
+
+                                    TooltipArea(
+                                        delayMillis = 250,
+                                        tooltipPlacement = TooltipPlacement.CursorPoint(offset = DpOffset(0.dp, 20.dp)),
+                                        tooltip = {
+                                            Box(
+                                                modifier = Modifier
+                                                    .clip(RoundedCornerShape(7.dp))
+                                                    .background(Color(0xEB0E1320))
+                                                    .border(0.5.dp, Color(0x2EFFFFFF), RoundedCornerShape(7.dp))
+                                                    .padding(horizontal = 8.dp, vertical = 4.dp)
+                                            ) {
+                                                Text(
+                                                    text = if (isRescanning) "Rescanning Drive..." else "Rescan series episodes",
+                                                    color = Color(0xFFE2E8F0),
+                                                    fontSize = 10.sp
+                                                )
                                             }
+                                        }
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(30.dp)
+                                                .graphicsLayer { alpha = if (isRescanning) 0.8f else 1f }
+                                                .clip(RoundedCornerShape(8.dp))
+                                                .background(rescanFill)
+                                                .border(1.dp, rescanBorder, RoundedCornerShape(8.dp))
+                                                .clickable(
+                                                    enabled = !isRescanning,
+                                                    interactionSource = rescanInteraction,
+                                                    indication = null
+                                                ) { triggerSeriesRescan() }
+                                                .pointerHoverIcon(if (isRescanning) PointerIcon.Default else PointerIcon.Hand),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.Refresh,
+                                                contentDescription = "Rescan series episodes from Google Drive",
+                                                tint = if (isRescanning) ClotubeStudioTokens.CinemaCobalt else ClotubeStudioTokens.SoftIce,
+                                                modifier = Modifier
+                                                    .size(16.dp)
+                                                    .graphicsLayer { rotationZ = rescanRotation }
+                                            )
+                                        }
+                                    }
+
+                                    // Liquid Glass Season Selector Pill (anchors the root-layered LiquidGlassMorphContainer)
+                                    val seasonPillInteraction = remember { MutableInteractionSource() }
+                                    val isSeasonPillHovered by seasonPillInteraction.collectIsHoveredAsState()
+                                    val isSeasonPillPressed by seasonPillInteraction.collectIsPressedAsState()
+                                    val seasonPillScale by animateFloatAsState(
+                                        targetValue = if (isSeasonPillPressed) 0.94f else 1f,
+                                        animationSpec = FluidMotionKit.TactilePress,
+                                        label = "season_pill_scale"
+                                    )
+                                    val seasonChevronRotation by animateFloatAsState(
+                                        targetValue = if (seasonDropdownExpanded) 180f else 0f,
+                                        animationSpec = FluidMotionKit.SilkSpring,
+                                        label = "season_pill_chevron"
+                                    )
+                                    val seasonPillFill by animateColorAsState(
+                                        targetValue = when {
+                                            seasonDropdownExpanded -> Color(0x335B9BF8)
+                                            isSeasonPillHovered -> Color(0x21FFFFFF)
+                                            else -> Color(0x14FFFFFF)
+                                        },
+                                        animationSpec = tween(durationMillis = 180, easing = FluidMotionKit.CinemaDecel),
+                                        label = "season_pill_fill"
+                                    )
+                                    val seasonPillBorder by animateColorAsState(
+                                        targetValue = when {
+                                            seasonDropdownExpanded -> Color(0x7093C5FD)
+                                            isSeasonPillHovered -> Color(0x38FFFFFF)
+                                            else -> Color(0x24FFFFFF)
+                                        },
+                                        animationSpec = tween(durationMillis = 180, easing = FluidMotionKit.CinemaDecel),
+                                        label = "season_pill_border"
+                                    )
+
+                                    Box(
+                                        modifier = Modifier
+                                            .onGloballyPositioned { coords ->
+                                                seasonPillBounds = coords.boundsInRoot()
+                                            }
+                                            .graphicsLayer {
+                                                scaleX = seasonPillScale
+                                                scaleY = seasonPillScale
+                                            }
+                                            .clip(RoundedCornerShape(999.dp))
+                                            .background(seasonPillFill)
+                                            .border(1.dp, seasonPillBorder, RoundedCornerShape(999.dp))
+                                            .clickable(
+                                                interactionSource = seasonPillInteraction,
+                                                indication = null
+                                            ) {
+                                                seasonPillBounceTrigger++
+                                                introSkipMenuExpanded = false
+                                                statusDropdownExpanded = false
+                                                seasonDropdownExpanded = !seasonDropdownExpanded
+                                            }
+                                            .pointerHoverIcon(PointerIcon.Hand)
+                                            .padding(horizontal = 12.dp, vertical = 7.dp)
+                                    ) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                        ) {
+                                            Text(
+                                                text = currentSeason.title,
+                                                color = if (seasonDropdownExpanded) Color.White else Color(0xFFE2E8F0),
+                                                fontSize = 12.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                style = ClotubeStudioTokens.TabularNumericStyle
+                                            )
+                                            Icon(
+                                                imageVector = Icons.Rounded.KeyboardArrowDown,
+                                                contentDescription = "Select Season",
+                                                tint = if (seasonDropdownExpanded) ClotubeStudioTokens.SoftIce else ClotubeStudioTokens.TextSecondary,
+                                                modifier = Modifier
+                                                    .size(16.dp)
+                                                    .symbolBounce(seasonPillBounceTrigger, peakScale = 1.18f, durationMs = 260)
+                                                    .graphicsLayer {
+                                                        transformOrigin = TransformOrigin.Center
+                                                        rotationZ = seasonChevronRotation
+                                                    }
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+
+                            AnimatedVisibility(
+                                visible = rescanStatusText != null,
+                                enter = fadeIn(tween(180)) + expandVertically(tween(180)),
+                                exit = fadeOut(tween(180)) + shrinkVertically(tween(180))
+                            ) {
+                                val status = rescanStatusText.orEmpty()
+                                val statusColor = if (rescanStatusIsError) Color(0xFFF59E0B) else ClotubeStudioTokens.SoftIce
+                                val statusBg = if (rescanStatusIsError) Color(0x1FF59E0B) else Color(0x1A5B9BF8)
+                                val statusBorder = if (rescanStatusIsError) Color(0x47F59E0B) else Color(0x385B9BF8)
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(top = 6.dp)
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .background(statusBg)
+                                        .border(0.5.dp, statusBorder, RoundedCornerShape(6.dp))
+                                        .padding(horizontal = 8.dp, vertical = 4.dp)
+                                ) {
+                                    Text(
+                                        text = status,
+                                        color = statusColor,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        style = ClotubeStudioTokens.TabularNumericStyle
                                     )
                                 }
                             }
-                        }
 
                         Spacer(modifier = Modifier.height(10.dp))
 

@@ -9,18 +9,23 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asComposeImageBitmap
 import com.clotube.desktop.data.DesktopAppSettings
+import com.clotube.desktop.lifecycle.AppLifecycleManager
 import com.clotube.desktop.lifecycle.MemoryTrimManager
 import com.clotube.desktop.ui.components.SubtitleCue
 import com.sun.jna.Memory
 import com.sun.jna.Native
 import com.sun.jna.Pointer
+import com.sun.jna.Structure
 import com.sun.jna.ptr.PointerByReference
+import com.sun.jna.win32.StdCallLibrary
 import org.jetbrains.skia.Bitmap
 import org.jetbrains.skia.ColorAlphaType
 import org.jetbrains.skia.ColorType
 import org.jetbrains.skia.ImageInfo
 import java.io.File
+import java.util.Collections
 import java.util.Locale
+import java.util.WeakHashMap
 import java.util.concurrent.CopyOnWriteArraySet
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
@@ -57,6 +62,10 @@ class LibMpvVideoPlayer(
         private const val PROP_HWDEC_CURRENT = 17L
         private const val RESUME_SETTLE_TOLERANCE_MS = 3000L
         private const val RESUME_WATCHDOG_TIMEOUT_MS = 3500L
+        private const val SEEK_COALESCE_DELAY_MS = 200L
+        private const val SEEK_COALESCE_MAX_WAIT_MS = 600L
+        private const val SHORT_EXACT_SEEK_THRESHOLD_MS = 60_000L
+        private const val SEEK_STALE_TIMEOUT_MS = 6000L
     }
 
     private val settings = DesktopAppSettings.state
@@ -239,6 +248,32 @@ class LibMpvVideoPlayer(
         }
     }
 
+    private val seekLock = Any()
+    private val seekGeneration = AtomicLong(0L)
+    private val pendingTapCount = AtomicInteger(0)
+
+    @Volatile
+    private var pendingCoalescedTargetMs: Long = -1L
+
+    @Volatile
+    private var pendingBurstStartMs: Long = 0L
+
+    @Volatile
+    private var pendingBurstOriginMs: Long = -1L
+
+    @Volatile
+    private var dispatchedSeekGeneration: Long = 0L
+
+    @Volatile
+    private var dispatchedSeekTargetMs: Long = -1L
+
+    @Volatile
+    private var scheduledSeekFuture: ScheduledFuture<*>? = null
+
+    private val seekDispatchExecutor = Executors.newSingleThreadScheduledExecutor { r ->
+        Thread(r, "Clotube-MpvSeek").apply { isDaemon = true }
+    }
+
     private val controlExecutor = Executors.newSingleThreadScheduledExecutor { r ->
         Thread(r, "Clotube-MPV-Control").apply { isDaemon = true }
     }
@@ -398,6 +433,7 @@ class LibMpvVideoPlayer(
             // All WGL/OpenGL and mpv_render_context calls are strictly confined to Clotube-MPV-Render.
             renderThread = Thread(::runRenderLoop, "Clotube-MPV-Render").apply {
                 isDaemon = true
+                priority = (Thread.NORM_PRIORITY + 1).coerceAtMost(Thread.MAX_PRIORITY)
                 start()
             }
             val initCompleted = renderInitLatch.await(3000L, TimeUnit.MILLISECONDS)
@@ -435,6 +471,8 @@ class LibMpvVideoPlayer(
 
     private fun cleanupFailedInit() {
         disposedFlag.set(true)
+        cancelPendingCoalescedSeek()
+        seekDispatchExecutor.shutdownNow()
         controlExecutor.shutdownNow()
         subScaleExecutor.shutdownNow()
         startDestroySequence(blockBrieflyOnCaller = true)
@@ -596,11 +634,13 @@ class LibMpvVideoPlayer(
                     } else {
                         Long.MAX_VALUE
                     }
-                    isBuffering = shouldShowBufferingOnMpvSeek(
-                        pendingSeekTargetMs = pendingSeekTargetMs,
-                        elapsedSinceTrackSwitchMs = elapsedSinceTrackSwitch,
-                        pausedForCache = pausedForCacheFlag
-                    )
+                    if (pendingCoalescedTargetMs < 0L) {
+                        isBuffering = shouldShowBufferingOnMpvSeek(
+                            pendingSeekTargetMs = pendingSeekTargetMs,
+                            elapsedSinceTrackSwitchMs = elapsedSinceTrackSwitch,
+                            pausedForCache = pausedForCacheFlag
+                        )
+                    }
                     isSeekInFlight = true
                 }
                 MpvConst.MPV_EVENT_PLAYBACK_RESTART -> {
@@ -611,7 +651,11 @@ class LibMpvVideoPlayer(
                             if (sec.isFinite() && sec >= 0.0) (sec * 1000.0).toLong() else -1L
                         } ?: -1L
                     }
-                    val pendingTarget = pendingSeekTargetMs
+                    val dispatchedGen = dispatchedSeekGeneration
+                    val latestGen = seekGeneration.get()
+                    val hasQueuedCoalesced = pendingCoalescedTargetMs >= 0L
+                    val isLatestSeekRestart = !hasQueuedCoalesced && (dispatchedGen == 0L || dispatchedGen == latestGen)
+                    val pendingTarget = if (dispatchedSeekTargetMs >= 0L) dispatchedSeekTargetMs else pendingSeekTargetMs
                     val initialToleranceMs = 15_000L
                     val nearInitialTarget = targetResumeMs > 1000L && liveTimeMs >= 0L && abs(liveTimeMs - targetResumeMs) <= initialToleranceMs
                     val initialTimedOut = fileLoadedAtMs > 0L && (now - fileLoadedAtMs) >= 8000L
@@ -619,9 +663,18 @@ class LibMpvVideoPlayer(
                     val pendingExpired = if (!hasPlaybackRestartedAfterInitialSeek) {
                         initialTimedOut
                     } else {
-                        pendingSeekSetAtMs > 0L && (now - pendingSeekSetAtMs) >= 6000L
+                        pendingSeekSetAtMs > 0L && (now - pendingSeekSetAtMs) >= SEEK_STALE_TIMEOUT_MS
                     }
 
+                    if (wasSeeking) {
+                        val logTarget = if (pendingTarget >= 0L) pendingTarget else liveTimeMs
+                        val deltaMs = if (liveTimeMs >= 0L && logTarget >= 0L) liveTimeMs - logTarget else 0L
+                        println(
+                            "[LibMpvVideoPlayer] seek complete gen=$dispatchedGen liveTimeMs=$liveTimeMs targetMs=$logTarget deltaMs=$deltaMs"
+                        )
+                    }
+
+                    var settledThisRestart = false
                     if (!hasPlaybackRestartedAfterInitialSeek) {
                         val initialArrived = targetResumeMs <= 1000L || nearInitialTarget || initialTimedOut
                         if (initialArrived) {
@@ -629,6 +682,7 @@ class LibMpvVideoPlayer(
                             playbackRestartedAtMs = now
                             if (pendingTarget >= 0L) {
                                 pendingSeekTargetMs = -1L
+                                dispatchedSeekTargetMs = -1L
                                 isSeekInFlight = false
                             }
                             if (targetResumeMs > 1000L && liveTimeMs >= 0L) {
@@ -639,22 +693,20 @@ class LibMpvVideoPlayer(
                             if (targetResumeMs > 1000L && postRestartFrameCount == 0) {
                                 needsPostRestartFrameRender = true
                             }
+                            settledThisRestart = true
                         }
-                    } else {
+                    } else if (isLatestSeekRestart && (pendingTarget < 0L || nearPending || pendingExpired || dispatchedGen == 0L)) {
+                        pendingSeekTargetMs = -1L
+                        dispatchedSeekTargetMs = -1L
                         isSeekInFlight = false
-                        if (nearPending || pendingExpired) {
-                            pendingSeekTargetMs = -1L
-                        }
+                        settledThisRestart = true
                     }
 
-                    isBuffering = pausedForCacheFlag
+                    if (settledThisRestart) {
+                        isBuffering = pausedForCacheFlag
+                    }
                     syncPlayingStateFromFlags()
                     nudgeRenderWorker()
-                    if (wasSeeking) {
-                        println(
-                            "[LibMpvVideoPlayer] PLAYBACK_RESTART liveTimeMs=$liveTimeMs pendingSeekTargetMs=$pendingSeekTargetMs restartedAfterInitial=$hasPlaybackRestartedAfterInitialSeek"
-                        )
-                    }
                     if (isPlaying) {
                         listeners.forEach { it.onPlaying() }
                     } else if (mpvPausedFlag) {
@@ -716,6 +768,7 @@ class LibMpvVideoPlayer(
             )
             isSeekInFlight = false
             pendingSeekTargetMs = -1L
+            dispatchedSeekTargetMs = -1L
         }
         when (reason) {
             MpvConst.MPV_END_FILE_REASON_ERROR -> {
@@ -751,15 +804,21 @@ class LibMpvVideoPlayer(
                 if (sec.isFinite() && sec >= 0.0) {
                     val timeMs = (sec * 1000.0).toLong()
                     observedLiveTimeMs = timeMs
+                    if (pendingCoalescedTargetMs >= 0L) {
+                        // Coalesced arrow burst is still accumulating; keep optimistic target visible.
+                        return
+                    }
                     val pendingTarget = pendingSeekTargetMs
                     if (pendingTarget >= 0L) {
                         val ageMs = System.currentTimeMillis() - pendingSeekSetAtMs
                         val diffMs = abs(timeMs - pendingTarget)
-                        if (diffMs <= 2500L || ageMs >= 6000L) {
+                        val latestSeekActive = dispatchedSeekGeneration == 0L || dispatchedSeekGeneration == seekGeneration.get()
+                        if ((latestSeekActive && diffMs <= 2500L) || ageMs >= SEEK_STALE_TIMEOUT_MS) {
                             pendingSeekTargetMs = -1L
+                            dispatchedSeekTargetMs = -1L
                             isSeekInFlight = false
                             currentTimeMs = timeMs
-                        } else if (ageMs < 6000L) {
+                        } else if (ageMs < SEEK_STALE_TIMEOUT_MS) {
                             // Ignore stale pre-seek time-pos / transient 0.0 while HTTP 206 seek is in flight
                             return
                         }
@@ -871,8 +930,9 @@ class LibMpvVideoPlayer(
             }
             PROP_CORE_IDLE -> if (prop.format == MpvConst.MPV_FORMAT_FLAG) {
                 coreIdleFlag = valPtr.getInt(0L) != 0
-                if (coreIdleFlag && pendingSeekTargetMs >= 0L && (System.currentTimeMillis() - pendingSeekSetAtMs) >= 6000L) {
+                if (coreIdleFlag && pendingCoalescedTargetMs < 0L && pendingSeekTargetMs >= 0L && (System.currentTimeMillis() - pendingSeekSetAtMs) >= SEEK_STALE_TIMEOUT_MS) {
                     pendingSeekTargetMs = -1L
+                    dispatchedSeekTargetMs = -1L
                     isSeekInFlight = false
                 }
                 syncPlayingStateFromFlags()
@@ -1089,6 +1149,7 @@ class LibMpvVideoPlayer(
     }
 
     private fun runRenderLoop() {
+        var lastBgPerfLogMs = 0L
         try {
             if (!initRenderContextOnRenderThread()) {
                 return
@@ -1170,6 +1231,8 @@ class LibMpvVideoPlayer(
                 var readyToMarkFirstFrame = false
                 var shouldFallbackHwdec = false
                 var renderSucceeded = true
+                var renderMs = 0L
+                var readbackMs = 0L
 
                 if (glHdrActive) {
                     val wgl = wglContext ?: continue
@@ -1189,12 +1252,14 @@ class LibMpvVideoPlayer(
                     fboObj.internal_format = 0
                     fboObj.write()
 
+                    val renderStartNs = System.nanoTime()
                     val rc = try {
                         lib.mpv_render_context_render(rCtx, glParams[0])
                     } catch (t: Throwable) {
                         System.err.println("[LibMpvVideoPlayer] mpv_render_context_render(gl) exception: ${t.message}")
                         -1
                     }
+                    renderMs = (System.nanoTime() - renderStartNs) / 1_000_000L
                     if (rc < 0) {
                         System.err.println(
                             "[LibMpvVideoPlayer] mpv_render_context_render(gl) failed rc=$rc (${formatError(rc)}) ${w}x${h}"
@@ -1203,19 +1268,26 @@ class LibMpvVideoPlayer(
                             shouldFallbackHwdec = true
                         }
                         renderSucceeded = false
-                    } else if (!wgl.readBgraInto(writeBytes, w, h)) {
-                        renderSucceeded = false
+                    } else {
+                        val readStartNs = System.nanoTime()
+                        val readOk = wgl.readBgraInto(writeBytes, w, h)
+                        readbackMs = (System.nanoTime() - readStartNs) / 1_000_000L
+                        if (!readOk) {
+                            renderSucceeded = false
+                        }
                     }
                 } else {
                     val buf = nativePixelBuf ?: continue
                     val swParams = swParamsArray ?: continue
 
+                    val renderStartNs = System.nanoTime()
                     val rc = try {
                         lib.mpv_render_context_render(rCtx, swParams[0])
                     } catch (t: Throwable) {
                         System.err.println("[LibMpvVideoPlayer] mpv_render_context_render exception: ${t.message}")
                         -1
                     }
+                    renderMs = (System.nanoTime() - renderStartNs) / 1_000_000L
 
                     if (rc < 0) {
                         System.err.println(
@@ -1226,12 +1298,23 @@ class LibMpvVideoPlayer(
                         }
                         renderSucceeded = false
                     } else {
+                        val readStartNs = System.nanoTime()
                         buf.read(0L, writeBytes, 0, byteCount)
+                        readbackMs = (System.nanoTime() - readStartNs) / 1_000_000L
                     }
                 }
 
                 if (renderSucceeded) {
                     val now = System.currentTimeMillis()
+                    if (!AppLifecycleManager.isAppActive) {
+                        val totalMs = renderMs + readbackMs
+                        if (totalMs >= 45L && (now - lastBgPerfLogMs) >= 5000L) {
+                            lastBgPerfLogMs = now
+                            println(
+                                "[LibMpvVideoPlayer][BgPerf] renderMs=$renderMs readbackMs=$readbackMs totalMs=$totalMs fps=${String.format(Locale.US, "%.1f", frameRateMeter.getFps())} hwdec=${currentHwdec.get()} pbo=${wglContext?.isUsingPbo == true} glHdr=$glHdrActive"
+                            )
+                        }
+                    }
                     val hasNonZeroRgb = hasNonZeroSampleRgb(writeBytes, byteCount)
                     val hasVisibleRgb = hasVisibleSampleRgb(writeBytes, byteCount)
                     if (loggedFirstRender.compareAndSet(false, true)) {
@@ -1484,7 +1567,9 @@ class LibMpvVideoPlayer(
 
     private fun updatePlayingState(playing: Boolean) {
         isPlaying = playing
-        WindowsScreenWakeLock.setPlaybackActive(this, playing && !isDisposed)
+        val active = playing && !isDisposed
+        WindowsScreenWakeLock.setPlaybackActive(this, active)
+        WindowsPlaybackBoost.setPlaybackActive(this, active)
     }
 
     private fun updateAspectFromObservedDims() {
@@ -1577,6 +1662,181 @@ class LibMpvVideoPlayer(
         setPropertyDoubleAsync("speed", clamped.toDouble())
     }
 
+    private fun clampSeekTargetMs(targetMs: Long, totalMs: Long): Long {
+        return if (totalMs > 1000L) {
+            targetMs.coerceIn(0L, totalMs - 500L)
+        } else {
+            targetMs.coerceAtLeast(0L)
+        }
+    }
+
+    private fun resolveTotalDurationMsForSeek(): Long {
+        val cached = totalDurationMs
+        if (cached > 0L) return cached
+        val live = synchronized(nativeLifecycleLock) {
+            mpvCtx?.let { ctx ->
+                val sec = readDoubleProperty(ctx, "duration")
+                if (sec.isFinite() && sec > 0.0) (sec * 1000.0).toLong() else 0L
+            } ?: 0L
+        }
+        if (live > 0L) {
+            totalDurationMs = live
+        }
+        return live
+    }
+
+    private fun cancelPendingCoalescedSeek() {
+        synchronized(seekLock) {
+            scheduledSeekFuture?.cancel(false)
+            scheduledSeekFuture = null
+            pendingCoalescedTargetMs = -1L
+            pendingBurstStartMs = 0L
+            pendingBurstOriginMs = -1L
+            pendingTapCount.set(0)
+        }
+    }
+
+    override fun seekRelative(deltaMs: Long) {
+        if (disposedFlag.get() || !isFirstFrameRendered) return
+        isResumeSeekSettled = true
+        postSeekFramePainted = true
+        hasEverReachedReady = true
+        eofReachedFlag = false
+
+        val totalMs = resolveTotalDurationMsForSeek()
+        val now = System.currentTimeMillis()
+        var immediateTargetMs = -1L
+        var immediateOriginMs = -1L
+        var immediateTaps = 0
+
+        synchronized(seekLock) {
+            val baseMs = when {
+                pendingCoalescedTargetMs >= 0L -> pendingCoalescedTargetMs
+                isSeekInFlight && pendingSeekTargetMs >= 0L -> pendingSeekTargetMs
+                else -> currentTimeMs
+            }
+            if (pendingCoalescedTargetMs < 0L) {
+                pendingBurstOriginMs = baseMs
+                pendingBurstStartMs = now
+            }
+            val newTargetMs = clampSeekTargetMs(baseMs + deltaMs, totalMs)
+            pendingCoalescedTargetMs = newTargetMs
+            pendingSeekTargetMs = newTargetMs
+            pendingSeekSetAtMs = now
+            currentTimeMs = newTargetMs
+            updatePositionFraction()
+
+            val taps = pendingTapCount.incrementAndGet()
+            scheduledSeekFuture?.cancel(false)
+            scheduledSeekFuture = null
+
+            val elapsedBurstMs = if (pendingBurstStartMs > 0L) now - pendingBurstStartMs else 0L
+            if (taps > 1 && elapsedBurstMs >= SEEK_COALESCE_MAX_WAIT_MS) {
+                immediateTargetMs = newTargetMs
+                immediateOriginMs = pendingBurstOriginMs.takeIf { it >= 0L } ?: baseMs
+                immediateTaps = pendingTapCount.getAndSet(0).coerceAtLeast(1)
+                pendingCoalescedTargetMs = -1L
+                pendingBurstStartMs = 0L
+                pendingBurstOriginMs = -1L
+            } else {
+                scheduledSeekFuture = try {
+                    seekDispatchExecutor.schedule(
+                        { flushCoalescedSeek() },
+                        SEEK_COALESCE_DELAY_MS,
+                        TimeUnit.MILLISECONDS
+                    )
+                } catch (_: Throwable) {
+                    null
+                }
+            }
+        }
+
+        if (immediateTargetMs >= 0L) {
+            dispatchNativeSeek(
+                targetMs = immediateTargetMs,
+                originMs = immediateOriginMs,
+                taps = immediateTaps,
+                isRelativeBurst = true,
+                explicitExact = false
+            )
+        }
+    }
+
+    private fun flushCoalescedSeek() {
+        if (disposedFlag.get()) return
+        val targetMs: Long
+        val originMs: Long
+        val taps: Int
+        synchronized(seekLock) {
+            targetMs = pendingCoalescedTargetMs
+            if (targetMs < 0L) return
+            originMs = pendingBurstOriginMs.takeIf { it >= 0L } ?: currentTimeMs
+            taps = pendingTapCount.getAndSet(0).coerceAtLeast(1)
+            pendingCoalescedTargetMs = -1L
+            pendingBurstStartMs = 0L
+            pendingBurstOriginMs = -1L
+            scheduledSeekFuture = null
+        }
+        dispatchNativeSeek(
+            targetMs = targetMs,
+            originMs = originMs,
+            taps = taps,
+            isRelativeBurst = true,
+            explicitExact = false
+        )
+    }
+
+    private fun dispatchNativeSeek(
+        targetMs: Long,
+        originMs: Long,
+        taps: Int,
+        isRelativeBurst: Boolean,
+        explicitExact: Boolean
+    ) {
+        if (disposedFlag.get()) return
+        val gen = seekGeneration.incrementAndGet()
+        val useExact = isRelativeBurst || explicitExact || abs(targetMs - originMs) <= SHORT_EXACT_SEEK_THRESHOLD_MS
+        val flags = if (useExact) "absolute+exact" else "absolute+keyframes"
+        val targetSec = formatDouble(targetMs / 1000.0)
+        val now = System.currentTimeMillis()
+
+        dispatchedSeekGeneration = gen
+        dispatchedSeekTargetMs = targetMs
+        pendingSeekTargetMs = targetMs
+        pendingSeekSetAtMs = now
+        isSeekInFlight = true
+        eofReachedFlag = false
+
+        try {
+            seekDispatchExecutor.execute {
+                if (disposedFlag.get() || gen != seekGeneration.get()) return@execute
+                synchronized(nativeLifecycleLock) {
+                    if (disposedFlag.get() || gen != seekGeneration.get()) return@synchronized
+                    val ctx = mpvCtx ?: return@synchronized
+                    val rc = try {
+                        lib.mpv_command_async(ctx, gen, arrayOf("seek", targetSec, flags, null))
+                    } catch (t: Throwable) {
+                        System.err.println("[LibMpvVideoPlayer] seek exception gen=$gen: ${t.message}")
+                        -1
+                    }
+                    println("[LibMpvVideoPlayer] seek dispatch gen=$gen taps=$taps targetMs=$targetMs flags=$flags rc=$rc")
+                    if (rc < 0 && gen == seekGeneration.get() && pendingCoalescedTargetMs < 0L) {
+                        isSeekInFlight = false
+                        pendingSeekTargetMs = -1L
+                        dispatchedSeekTargetMs = -1L
+                        System.err.println("[LibMpvVideoPlayer] seek failed gen=$gen rc=$rc (${formatError(rc)})")
+                    }
+                }
+            }
+        } catch (_: Throwable) {
+            if (gen == seekGeneration.get() && pendingCoalescedTargetMs < 0L) {
+                isSeekInFlight = false
+                pendingSeekTargetMs = -1L
+                dispatchedSeekTargetMs = -1L
+            }
+        }
+    }
+
     override fun seekToFraction(fraction: Float, isUserScrub: Boolean) {
         if (isDisposed || !isFirstFrameRendered) return
         val total = totalDurationMs
@@ -1596,41 +1856,26 @@ class LibMpvVideoPlayer(
             postSeekFramePainted = true
             hasEverReachedReady = true
         }
-        val total = totalDurationMs
-        val maxSeekMs = if (total > 1000L) (total - 500L) else total
-        val clampedMs = if (maxSeekMs > 0L) timeMs.coerceIn(0L, maxSeekMs) else timeMs.coerceAtLeast(0L)
-        pendingSeekTargetMs = clampedMs
-        pendingSeekSetAtMs = System.currentTimeMillis()
-        isSeekInFlight = true
-        eofReachedFlag = false
+        val originMs: Long
+        synchronized(seekLock) {
+            scheduledSeekFuture?.cancel(false)
+            scheduledSeekFuture = null
+            originMs = if (pendingBurstOriginMs >= 0L) pendingBurstOriginMs else currentTimeMs
+            pendingCoalescedTargetMs = -1L
+            pendingBurstStartMs = 0L
+            pendingBurstOriginMs = -1L
+            pendingTapCount.set(0)
+        }
+        val clampedMs = clampSeekTargetMs(timeMs, totalDurationMs)
         currentTimeMs = clampedMs
         updatePositionFraction()
-
-        val flags = if (exact && !isUserScrub) "absolute+exact" else "absolute+keyframes"
-        val targetSec = formatDouble(clampedMs / 1000.0)
-        try {
-            controlExecutor.execute {
-                if (disposedFlag.get()) return@execute
-                synchronized(nativeLifecycleLock) {
-                    val ctx = mpvCtx ?: return@synchronized
-                    val rc = try {
-                        lib.mpv_command(ctx, arrayOf("seek", targetSec, flags, null))
-                    } catch (t: Throwable) {
-                        System.err.println("[LibMpvVideoPlayer] seek exception: ${t.message}")
-                        -1
-                    }
-                    println("[LibMpvVideoPlayer] seek targetMs=$clampedMs flags=$flags -> rc=$rc")
-                    if (rc < 0) {
-                        isSeekInFlight = false
-                        pendingSeekTargetMs = -1L
-                        System.err.println("[LibMpvVideoPlayer] seek failed rc=$rc (${formatError(rc)})")
-                    }
-                }
-            }
-        } catch (_: Throwable) {
-            isSeekInFlight = false
-            pendingSeekTargetMs = -1L
-        }
+        dispatchNativeSeek(
+            targetMs = clampedMs,
+            originMs = originMs,
+            taps = 1,
+            isRelativeBurst = false,
+            explicitExact = exact
+        )
     }
 
     override fun play() {
@@ -1822,6 +2067,10 @@ class LibMpvVideoPlayer(
         eofReachedFlag = false
         targetResumeMs = seekMs.coerceAtLeast(0L)
         isResumeSeekSettled = targetResumeMs <= 1000L
+        cancelPendingCoalescedSeek()
+        seekGeneration.incrementAndGet()
+        dispatchedSeekGeneration = 0L
+        dispatchedSeekTargetMs = -1L
         pendingSeekTargetMs = if (targetResumeMs > 1000L) targetResumeMs else -1L
         pendingSeekSetAtMs = if (targetResumeMs > 1000L) System.currentTimeMillis() else 0L
         isSeekInFlight = targetResumeMs > 1000L
@@ -1955,6 +2204,7 @@ class LibMpvVideoPlayer(
         if (!disposedFlag.compareAndSet(false, true)) return
         desiredPlayingState = null
         WindowsScreenWakeLock.setPlaybackActive(this, false)
+        WindowsPlaybackBoost.setPlaybackActive(this, false)
         listeners.clear()
         synchronized(frameLock) {
             currentFrame = null
@@ -1963,6 +2213,8 @@ class LibMpvVideoPlayer(
         externalSubtitlePath = null
         externalSubtitleCues = emptyList()
         pendingScaleFuture?.cancel(false)
+        cancelPendingCoalescedSeek()
+        seekDispatchExecutor.shutdownNow()
         subScaleExecutor.shutdownNow()
         controlExecutor.shutdownNow()
         startDestroySequence(blockBrieflyOnCaller = false)
@@ -2176,4 +2428,156 @@ internal fun shouldShowBufferingOnMpvSeek(
     // paused-for-cache genuinely fires on a network stall.
     if (elapsedSinceTrackSwitchMs in 0L..MPV_TRACK_SWITCH_SPINNER_SUPPRESS_MS) return false
     return true
+}
+
+/**
+ * Ref-counted playback-scoped Windows EcoQoS opt-out and 1 ms timer resolution boost
+ * for smooth unfocused libmpv frame delivery (e.g. while screen-sharing via Discord).
+ */
+private object WindowsPlaybackBoost {
+    private const val PROCESS_POWER_THROTTLING_CLASS = 4
+    private const val PROCESS_POWER_THROTTLING_CURRENT_VERSION = 1
+    private const val PROCESS_POWER_THROTTLING_EXECUTION_SPEED = 0x1
+    private const val PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION = 0x4
+    private const val ERROR_INVALID_PARAMETER = 87
+
+    @Structure.FieldOrder("version", "controlMask", "stateMask")
+    class ProcessPowerThrottlingState : Structure() {
+        @JvmField var version: Int = PROCESS_POWER_THROTTLING_CURRENT_VERSION
+        @JvmField var controlMask: Int = 0
+        @JvmField var stateMask: Int = 0
+    }
+
+    private interface WinmmTimer : StdCallLibrary {
+        fun timeBeginPeriod(uPeriod: Int): Int
+        fun timeEndPeriod(uPeriod: Int): Int
+    }
+
+    private interface Kernel32Throttle : StdCallLibrary {
+        fun GetCurrentProcess(): Pointer
+        fun GetLastError(): Int
+        fun SetProcessInformation(
+            hProcess: Pointer,
+            processInformationClass: Int,
+            processInformation: ProcessPowerThrottlingState,
+            processInformationSize: Int
+        ): Boolean
+    }
+
+    private val isWindows: Boolean by lazy {
+        System.getProperty("os.name").orEmpty().contains("Windows", ignoreCase = true)
+    }
+
+    private val winmm: WinmmTimer? by lazy {
+        if (!isWindows) return@lazy null
+        try {
+            Native.load("winmm", WinmmTimer::class.java)
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private val kernel32: Kernel32Throttle? by lazy {
+        if (!isWindows) return@lazy null
+        try {
+            Native.load("kernel32", Kernel32Throttle::class.java)
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private val activePlayers = Collections.newSetFromMap(WeakHashMap<Any, Boolean>())
+    private val lock = Any()
+    private var boostActive = false
+
+    init {
+        try {
+            Runtime.getRuntime().addShutdownHook(Thread({
+                clearAll()
+            }, "Clotube-PlaybackBoost-Shutdown"))
+        } catch (_: Throwable) {}
+    }
+
+    fun setPlaybackActive(playerOwner: Any, isPlaying: Boolean) {
+        val transitionToActive: Boolean?
+        synchronized(lock) {
+            if (isPlaying) {
+                activePlayers.add(playerOwner)
+            } else {
+                activePlayers.remove(playerOwner)
+            }
+            val shouldBoost = activePlayers.isNotEmpty()
+            transitionToActive = when {
+                shouldBoost && !boostActive -> {
+                    boostActive = true
+                    true
+                }
+                !shouldBoost && boostActive -> {
+                    boostActive = false
+                    false
+                }
+                else -> null
+            }
+        }
+        when (transitionToActive) {
+            true -> applyBoost(enable = true)
+            false -> applyBoost(enable = false)
+            null -> Unit
+        }
+    }
+
+    fun clearAll() {
+        val shouldRestore: Boolean
+        synchronized(lock) {
+            activePlayers.clear()
+            shouldRestore = boostActive
+            boostActive = false
+        }
+        if (shouldRestore) {
+            applyBoost(enable = false)
+        }
+    }
+
+    private fun applyBoost(enable: Boolean) {
+        if (!isWindows) return
+        try {
+            if (enable) {
+                winmm?.timeBeginPeriod(1)
+            } else {
+                winmm?.timeEndPeriod(1)
+            }
+        } catch (_: Throwable) {}
+
+        try {
+            val k32 = kernel32 ?: return
+            val process = k32.GetCurrentProcess()
+            val state = ProcessPowerThrottlingState().apply {
+                version = PROCESS_POWER_THROTTLING_CURRENT_VERSION
+                controlMask = if (enable) {
+                    PROCESS_POWER_THROTTLING_EXECUTION_SPEED or PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION
+                } else {
+                    0
+                }
+                stateMask = 0
+                write()
+            }
+            val ok = k32.SetProcessInformation(
+                process,
+                PROCESS_POWER_THROTTLING_CLASS,
+                state,
+                state.size()
+            )
+            if (!ok && k32.GetLastError() == ERROR_INVALID_PARAMETER && enable) {
+                state.controlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED
+                state.stateMask = 0
+                state.write()
+                k32.SetProcessInformation(
+                    process,
+                    PROCESS_POWER_THROTTLING_CLASS,
+                    state,
+                    state.size()
+                )
+            }
+        } catch (_: Throwable) {}
+    }
 }

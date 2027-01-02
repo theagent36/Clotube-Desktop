@@ -25,7 +25,7 @@ object DesktopUpdateManager {
         "https://api.github.com/repos/theagent36/Clotube-Desktop/releases/latest"
 
     // Fallback version used only when running via `.\gradlew.bat run` (where jpackage.app-version is null)
-    private const val DEV_FALLBACK_VERSION = "3.0.4"
+    private const val DEV_FALLBACK_VERSION = "3.0.5"
 
     private const val MAX_DOWNLOAD_ATTEMPTS = 5
     private const val CONNECT_TIMEOUT_SEC = 30L
@@ -72,41 +72,45 @@ object DesktopUpdateManager {
     }
 
     private fun getEmbeddedLatestRelease(version: String): CachedReleaseNoteEntry {
-        val targetVersion = if (version.isBlank() || version in listOf("2.0.9", "2.1.1", "2.1.2", "2.1.3", "2.1.4", "2.1.5", "2.1.6", "2.1.7", "2.1.8", "2.2.0", "2.2.1", "2.2.2", "2.2.3", "2.3.0", "2.3.1", "2.4.0", "2.4.1", "2.4.2", "2.4.3", "2.4.4", "2.4.5", "2.4.6", "2.4.7", "2.4.8", "2.4.9", "2.4.10", "2.4.11", "3.0.0", "3.0.1", "3.0.2", "3.0.3", "3.0.4")) "3.0.4" else version
-        val title = if (targetVersion == "3.0.4") {
-            "Transparent Chat, Zero-Banding Scrim & Open Party Chat"
+        val targetVersion = if (version.isBlank() || version in listOf("2.0.9", "2.1.1", "2.1.2", "2.1.3", "2.1.4", "2.1.5", "2.1.6", "2.1.7", "2.1.8", "2.2.0", "2.2.1", "2.2.2", "2.2.3", "2.3.0", "2.3.1", "2.4.0", "2.4.1", "2.4.2", "2.4.3", "2.4.4", "2.4.5", "2.4.6", "2.4.7", "2.4.8", "2.4.9", "2.4.10", "2.4.11", "3.0.0", "3.0.1", "3.0.2", "3.0.3", "3.0.4", "3.0.5")) "3.0.5" else version
+        val title = if (targetVersion == "3.0.5") {
+            "Coalesced Exact Seeking, Play/Pause Bezel, Smooth Unfocused Playback & Series Rescan"
         } else {
             "What's New in Clotube v$targetVersion"
         }
 
         val body = """
-## What's New in Clotube Desktop v3.0.4
+## What's New in Clotube Desktop v3.0.5
 
-Release introducing a fully transparent normal-mode chat background, a zero-banding dithered fullscreen shadow fade, **Open to Watch Party** chat discovery with **X25519 key-sealed invites**, and the new **Accessibility & Watch Party** settings workspace (all changes since `v3.0.2`).
+Maintenance and playback experience release introducing YouTube-style coalesced exact seeking, an animated play/pause bezel overlay, smoother unfocused/background playback (e.g., while screen-sharing via Discord), manual Drive series episode rescanning with cache protection, and persistent per-episode **Skip Intro** memory (all changes since `v3.0.4`).
 
-### Chat Visual Polish (Transparent Normal Mode & Zero-Banding Fullscreen)
-- **Transparent Normal Mode:** Removed the docked chat background scrim, rounded box seam, and header/footer/scroll-edge dark gradient bands so chat floats cleanly over the ambient backdrop. Scroll edges now use a smooth `DstIn` alpha fade mask.
-- **Zero-Banding Fullscreen Scrim:** Kept the right-to-left shadow fade out anchored to `VoidCanvas`, upgraded to a floating-point `Color4f` 33-stop quintic smootherstep Skia linear gradient with `isDither = true` and a matching 18-stop dithered vertical `DstIn` feather mask (`36.dp`) to eliminate Mach bands and 8-bit vertical/horizontal lines.
-- **Smoothed Settings Preview:** Updated `buildFullscreenScrimBrush` to the same 21-stop quintic smootherstep curve.
+### Coalesced Exact Seeking & Relative Seek
+- **Rapid-Tap Coalescing (`seekRelative`):** Added a shared `VideoPlayer.seekRelative(deltaMs)` API backed by a dedicated non-blocking `Clotube-MpvSeek` executor using `mpv_command_async` with monotonic generation IDs. Repeated rewind/forward clicks or Left/Right arrow taps are coalesced (`200ms` debounce, `600ms` max burst wait) while keeping the displayed timestamp responsive immediately.
+- **Exact Short & Relative Jumps:** Uses `absolute+exact` seeking for relative seek bursts, explicit exact seeks, and short jumps (`<= 60s`), falling back to `absolute+keyframes` for longer jumps.
+- **Stale-Event Protection:** Guards `MPV_EVENT_PLAYBACK_RESTART`, `time-pos` observation, buffering spinner logic, and `core-idle` timeouts (`6s`) against out-of-order pre-seek events so the scrubber does not jump backward or flash spurious spinners.
+- **Consistent Player Integration:** Wired `onSeekRelative` into both Movie and Series transport bars and Left/Right keyboard shortcuts (inline and fullscreen), preserving Watch Party seek broadcasts and watch history updates. Added a live mpv duration fallback when seeking before cached duration is populated, and cleared EOF state on seek.
 
-### Open Party Chat Discovery (X25519 Key-Sealed Relay)
-- **Host Toggle (`Open to Watch Party`):** Chat hosts can toggle party chat visibility during setup, live inside the Chat Host Dashboard, or as a default in Settings (`chatOpenToWatchPartyDefault`, off by default).
-- **Blind Stream-Host Relay:** The Watch Party stream host relays only metadata (`roomTitle`, host name, `requirePin`, session ID) — never the chat invite token, E2EE room key (`rk`), or Room PIN. When a viewer clicks **Join**, the chat host seals the invite URL with a single-use X25519 + AES-256-GCM key bound to `chatSessionId|reqId|targetPeerId`.
-- **First-Wins Enforcement & Auto-Cleanup:** Only one open party chat holds the Watch Party slot at a time; leaving, toggling off, or stopping the chat server automatically withdraws the announcement and frees the slot.
-- **Interactive Join / Deny Prompt:** Root-layered bottom-right glass card shown across Library, Movie/Series players, PiP, and fullscreen (clearing the transport bar), with inline 4–6 digit PIN input and persistent per-room dismissal on **Deny**.
+### Play/Pause Bezel Feedback & Gesture Stability
+- **Animated Bezel Overlay:** Added `PlayPauseBezelOverlay` showing a centered translucent circular Play/Pause icon (`56.dp` compact / `72.dp` fullscreen) with a GPU-accelerated `graphicsLayer` scale (`0.78x -> 1.48x`) and fade animation (`480ms`).
+- **Tap & Keyboard Support:** Triggered on both viewport single-tap and Spacebar toggle across Movie and Series players (inline and fullscreen). Viewport tap handlers now key on media ID using `rememberUpdatedState` to avoid restarting gesture detectors on player state changes, and wake controls/cursor on tap.
 
-### Accessibility & Watch Party Settings Workspace
-- **Live Chat Preview & Display Controls:** Added `AccessibilitySettingsWorkspace` in Settings with a live preview card, display mode (`Default` / `Compact`), message group spacing, text scale (`20%–200%`), timestamp badges toggle, backdrop opacity (`Subtle` / `Balanced` / `High Contrast`), auto-open on join, and preferred private adapter selection.
-- **Notification Modes & Custom Sounds:** Added `All Messages` / `Mentions Only` / `Off` notification modes, focus/minimized window gating via `AppLifecycleManager`, configurable viewer notification hold duration, and custom lossless notification sound picker (`.wav`, `.aiff`, `.aif`, `.au`).
+### Smooth Unfocused / Background Playback
+- **Playback-Scoped Windows Boost:** Added ref-counted `WindowsPlaybackBoost` in `LibMpvVideoPlayer` that requests 1 ms multimedia timer resolution (`timeBeginPeriod(1)`) and opts the process out of Windows EcoQoS execution-speed and timer-resolution throttling while actively playing (automatically restored on pause, disposal, or JVM shutdown, with fallback for older Windows builds).
+- **WGL Offscreen & Render Loop Tuning:** Moved `glFlush()` immediately after `glReadPixels` to kick off asynchronous PBO DMA readback sooner, disabled vsync on the hidden dummy WGL context via `wglSwapIntervalEXT(0)`, slightly raised `Clotube-MPV-Render` thread priority, and added throttled `[BgPerf]` diagnostics when unfocused frames take `>= 45ms`.
 
-### Server Simplification & Privacy Hygiene
-- Removed the experimental live Chat Server ownership transfer subsystem introduced in `v3.0.2` to simplify server maintenance and reliability.
-- Scrubbed personal Tailscale IP literals from unit tests in favor of synthetic RFC 6598 CGNAT test addresses.
+### Series Episode Rescan & Cache Integrity
+- **Manual Rescan Control:** Added a **Rescan series episodes** refresh button with tooltip, spinner animation, and inline auto-dismissing status banner (`+added / -removed` or `Up to date`) beside the Season selector pill on the Series detail screen (disabled offline and in guest mode).
+- **Force Refresh & Empty-Cache Protection:** Propagated `forceRefresh` across `DesktopDriveScanner` and `DesktopOnlineMetadataResolver` (bypassing stale caches and retrying empty TVMaze/TMDB lookups). Refused to overwrite `DesktopSeriesCache` with an empty episode list.
+- **Improved Quiet Background Revalidation:** Checks online status, pulls fresh OAuth credentials, detects episode/synopsis/poster changes cleanly, guards against stale screen navigation and disappeared episodes/seasons, and preserves coroutine cancellation.
+
+### Reliable Per-Episode "Skip Intro" Memory
+- **Persistent Intro Tracking:** Extended per-profile `SeriesSettingsEnvelope` with `maxPlayedMsByEpisodeId` and added `DesktopWatchHistoryManager.getRawSavedPositionMs` so **Skip Intro** reliably stays hidden after an episode passes its intro threshold.
+- **Player & Edge-Case Fixes:** Waits for Drive timestamp load, ready video frame, synced player state, and `>= 3s` playback position before showing **Skip Intro**. Tracks threshold crossings via `snapshotFlow` (persisting history and forcing cloud sync at `>= 90%` completion), handles episodes shorter than the skip duration safely, and keys `introDismissed` by `currentEpisode.id`.
         """.trimIndent()
 
         return CachedReleaseNoteEntry(
             version = targetVersion,
-            tagName = if (targetVersion == "3.0.4") "v3.0.4" else "v$targetVersion",
+            tagName = if (targetVersion == "3.0.5") "v3.0.5" else "v$targetVersion",
             title = title,
             body = body
         )

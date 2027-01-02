@@ -274,6 +274,8 @@ class WglOffscreenContext private constructor(
             bindPboArgs[1] = pboIds[writeIdx]
             glApi.glBindBuffer!!.invokeVoid(bindPboArgs)
             glApi.opengl32.glReadPixels(0, 0, width, height, GL_BGRA, GL_UNSIGNED_BYTE, Pointer.NULL)
+            // Kick off asynchronous DMA readback immediately so unfocused frames do not stall.
+            glApi.opengl32.glFlush()
 
             bindPboArgs[1] = pboIds[readIdx]
             glApi.glBindBuffer.invokeVoid(bindPboArgs)
@@ -300,7 +302,6 @@ class WglOffscreenContext private constructor(
 
             bindPboArgs[1] = 0
             glApi.glBindBuffer.invokeVoid(bindPboArgs)
-            glApi.opengl32.glFlush()
             pboIndex = readIdx
 
             if (copied) return true
@@ -556,6 +557,12 @@ class WglOffscreenContext private constructor(
 
                 // Ensure opengl32Module is resolved after opengl32.dll is loaded
                 opengl32Module
+                // Prevent hidden dummy context from ever blocking on vsync
+                optionalGlFunction("wglSwapIntervalEXT")?.let { swapIntervalFn ->
+                    try {
+                        swapIntervalFn.invokeInt(arrayOf<Any>(0))
+                    } catch (_: Throwable) {}
+                }
                 val procAddrFn = MpvOpenGlGetProcAddressFn { _, name -> resolveProcAddress(name) }
 
                 val glGenFbo = requireGlFunction("glGenFramebuffers")

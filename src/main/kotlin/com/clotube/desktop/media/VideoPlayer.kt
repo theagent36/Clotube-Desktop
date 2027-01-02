@@ -91,6 +91,16 @@ interface VideoPlayer {
         seekToTime(timeMs, isUserScrub)
     }
 
+    fun seekRelative(deltaMs: Long) {
+        val total = totalDurationMs
+        val target = if (total > 0L) {
+            (currentTimeMs + deltaMs).coerceIn(0L, total)
+        } else {
+            (currentTimeMs + deltaMs).coerceAtLeast(0L)
+        }
+        seekToTime(target, isUserScrub = true)
+    }
+
     fun play()
     fun pause()
     fun stop() {

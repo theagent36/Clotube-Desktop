@@ -1104,6 +1104,20 @@ object DesktopWatchHistoryManager {
 
     fun getPlaybackPosition(email: String, fileId: String): Long = getPlaybackPosition(fileId)
 
+    fun getRawSavedPositionMs(email: String, fileId: String): Long {
+        if (email.isBlank() || fileId.isBlank()) return 0L
+        return synchronized(stateLock) {
+            v3Items[fileId]?.let { rec ->
+                return@synchronized if (rec.del) 0L else rec.p.coerceAtLeast(0L)
+            }
+            if (volatileEntries.containsKey("${fileId}_pos")) {
+                return@synchronized ((volatileEntries["${fileId}_pos"]?.value as? Number)?.toLong() ?: 0L)
+                    .coerceAtLeast(0L)
+            }
+            archivedItems[fileId]?.positionMs?.coerceAtLeast(0L) ?: 0L
+        }
+    }
+
     fun getPlaybackPosition(fileId: String): Long {
         if (fileId.isBlank()) return 0L
 

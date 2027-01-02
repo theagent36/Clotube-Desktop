@@ -16,7 +16,8 @@ data class SeriesIntroSetting(
 
 data class SeriesSettingsEnvelope(
     val version: Int = 1,
-    val introSkipBySeriesId: MutableMap<String, SeriesIntroSetting> = mutableMapOf()
+    val introSkipBySeriesId: MutableMap<String, SeriesIntroSetting> = mutableMapOf(),
+    val maxPlayedMsByEpisodeId: MutableMap<String, Long> = mutableMapOf()
 )
 
 object DesktopSeriesSettingsManager {
@@ -53,6 +54,7 @@ object DesktopSeriesSettingsManager {
 
             val file = getFile(email)
             val normalizedMap = mutableMapOf<String, SeriesIntroSetting>()
+            val normalizedMaxPlayedMap = mutableMapOf<String, Long>()
             var version = 1
 
             if (file.exists() && file.length() > 0L) {
@@ -68,6 +70,13 @@ object DesktopSeriesSettingsManager {
                                 normalizedMap[key] = value.copy(skipSeconds = clampIntroSkip(value.skipSeconds))
                             }
                         }
+                        @Suppress("USELESS_ELVIS")
+                        val rawMaxPlayedMap: Map<String, Long?> = parsed.maxPlayedMsByEpisodeId ?: emptyMap()
+                        for ((key, value) in rawMaxPlayedMap) {
+                            if (key.isNotBlank() && value != null && value > 0L) {
+                                normalizedMaxPlayedMap[key] = value
+                            }
+                        }
                     }
                 } catch (e: Exception) {
                     System.err.println("[DesktopSeriesSettingsManager] Failed to read $SETTINGS_FILE_NAME: ${e.message}")
@@ -76,7 +85,8 @@ object DesktopSeriesSettingsManager {
 
             val envelope = SeriesSettingsEnvelope(
                 version = version,
-                introSkipBySeriesId = normalizedMap
+                introSkipBySeriesId = normalizedMap,
+                maxPlayedMsByEpisodeId = normalizedMaxPlayedMap
             )
             memoryCache[sanitized] = envelope
             envelope
@@ -171,5 +181,59 @@ object DesktopSeriesSettingsManager {
         if (changed) {
             settingsRevision.intValue++
         }
+    }
+
+    fun getEpisodeMaxPlayedMs(email: String, episodeId: String): Long {
+        if (email.isBlank() || episodeId.isBlank()) return 0L
+        val envelope = loadEnvelope(email)
+        return synchronized(getProfileLock(email)) {
+            @Suppress("USELESS_ELVIS")
+            val map = envelope.maxPlayedMsByEpisodeId ?: return@synchronized 0L
+            (map[episodeId] ?: 0L).coerceAtLeast(0L)
+        }
+    }
+
+    fun recordEpisodePosition(
+        email: String,
+        episodeId: String,
+        positionMs: Long,
+        introSkipSeconds: Int,
+        forcePersist: Boolean = false
+    ) {
+        if (email.isBlank() || episodeId.isBlank() || positionMs <= 0L) return
+        val sanitized = DesktopProfileManager.sanitizeEmail(email)
+        val skipMs = introSkipSeconds.coerceAtLeast(0) * 1000L
+        val crossedThresholdNow = synchronized(getProfileLock(email)) {
+            val envelope = loadEnvelope(email)
+            val existing = envelope.maxPlayedMsByEpisodeId[episodeId] ?: 0L
+            if (positionMs <= existing) return@synchronized false
+
+            envelope.maxPlayedMsByEpisodeId[episodeId] = positionMs
+            memoryCache[sanitized] = envelope
+
+            val crossed = skipMs > 0L && existing <= skipMs && positionMs > skipMs
+            if (forcePersist || crossed) {
+                writeAtomically(email, envelope)
+            }
+            crossed
+        }
+        if (crossedThresholdNow) {
+            settingsRevision.intValue++
+        }
+    }
+
+    fun hasPassedIntro(
+        email: String,
+        episodeId: String,
+        introSkipSeconds: Int,
+        historySavedPosMs: Long
+    ): Boolean {
+        if (introSkipSeconds <= 0) return true
+        val skipMs = introSkipSeconds * 1000L
+        val bestKnownMs = maxOf(
+            historySavedPosMs.coerceAtLeast(0L),
+            getEpisodeMaxPlayedMs(email, episodeId)
+        )
+        return bestKnownMs > skipMs
     }
 }

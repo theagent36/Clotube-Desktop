@@ -547,10 +547,16 @@ class DesktopDriveScanner(
      * Resolves complete TV Series metadata, season folders, and episode files from Google Drive
      * strictly adhering to the hierarchy: Series -> [Series Name] -> [Season No.] -> [Episode Files]
      */
-    suspend fun loadSeriesDetails(seriesFolderId: String, seriesTitle: String): DesktopSeries = withContext(Dispatchers.IO) {
-        // Fast-path: Check local disk cache first
-        val cached = DesktopSeriesCache.get(seriesFolderId)
-        if (cached != null) return@withContext cached
+    suspend fun loadSeriesDetails(
+        seriesFolderId: String,
+        seriesTitle: String,
+        forceRefresh: Boolean = false
+    ): DesktopSeries = withContext(Dispatchers.IO) {
+        // Fast-path: Check local disk cache first unless explicitly bypassing
+        if (!forceRefresh) {
+            val cached = DesktopSeriesCache.get(seriesFolderId)
+            if (cached != null) return@withContext cached
+        }
 
         if (!DesktopNetworkMonitor.isOnline.value) {
             System.err.println("[DesktopDriveScanner] Device is offline and series is not cached: $seriesTitle")
@@ -612,7 +618,8 @@ class DesktopDriveScanner(
                                         seriesName = seriesTitle,
                                         seasonNumber = sNum,
                                         episodeNumber = epNum,
-                                        rawFileName = rawEpName
+                                        rawFileName = rawEpName,
+                                        forceRefresh = forceRefresh
                                     )
                                 } else null
 
@@ -665,7 +672,8 @@ class DesktopDriveScanner(
                                 seriesName = seriesTitle,
                                 seasonNumber = 1,
                                 episodeNumber = epNum,
-                                rawFileName = rawEpName
+                                rawFileName = rawEpName,
+                                forceRefresh = forceRefresh
                             )
                         } else null
 
@@ -713,8 +721,12 @@ class DesktopDriveScanner(
                 seasons = seasons
             )
 
-            DesktopSeriesCache.save(resolved)
-            println("[DesktopDriveScanner] Indexed ${seasons.size} seasons and ${seasons.sumOf { it.episodes.size }} episodes for $seriesTitle in ~1.5s")
+            if (seasons.any { it.episodes.isNotEmpty() }) {
+                DesktopSeriesCache.save(resolved)
+                println("[DesktopDriveScanner] Indexed ${seasons.size} seasons and ${seasons.sumOf { it.episodes.size }} episodes for $seriesTitle")
+            } else {
+                System.err.println("[DesktopDriveScanner] Refusing to overwrite cache with empty episode list for $seriesTitle")
+            }
             resolved
         } catch (e: CancellationException) {
             throw e
@@ -746,9 +758,10 @@ class DesktopDriveScanner(
 
     suspend fun loadEpisodesForSeries(
         seriesFolderId: String,
-        seriesTitle: String
+        seriesTitle: String,
+        forceRefresh: Boolean = false
     ): List<DesktopSeriesEpisode> = withContext(Dispatchers.IO) {
-        val series = loadSeriesDetails(seriesFolderId, seriesTitle)
+        val series = loadSeriesDetails(seriesFolderId, seriesTitle, forceRefresh = forceRefresh)
         series.seasons.flatMap { it.episodes }
     }
 
